@@ -1,0 +1,1407 @@
+                                           KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+
+                                              Nina Wiedemann * 1 Quentin Leboutet * 1 Michael Paulitsch 1 Diana Wofk 1 Benjamin Ummenhofer 1
+
+
+                                                                 Abstract                                     Yet, efficient GPU implementations are often decisive for
+                                                                                                              a method’s success and adoption, as illustrated by FlashAt-
+                                             GPU kernel optimization challenges LLMs be-                      tention (Dao et al., 2022), which was instrumental to the
+                                             yond standard coding tasks, as it requires an under-             practical scalability of Transformers. Following the release
+                                             standing of hardware architecture, parallel com-                 of KernelBench (Ouyang et al., 2025b), a growing body
+arXiv:2603.12440v2 [cs.DC] 3 Sep 2026
+
+
+
+
+                                             puting optimization strategies, and profiling out-               of work has explored automating GPU kernel development
+                                             puts. However, most existing approaches lever-                   using LLMs. With few exceptions based on model fine-
+                                             aging LLMs for kernel generation apply stan-                     tuning (Li et al., 2025c; Baronio et al., 2025), most ap-
+                                             dard prompting and feedback loops, consider-                     proaches rely on an iterative generate→verify→measure
+                                             ing hardware only through profiling feedback.                    loop: kernels proposed by an LLM are compiled, validated,
+                                             We introduce KernelFoundry, an evolutionary                      benchmarked, and the resulting feedback is used to steer sub-
+                                             framework that efficiently explores the space of                 sequent generations. Variants of this paradigm have been
+                                             GPU kernels through (1) MAP-Elites quality-                      demonstrated across CUDA (Chen et al., 2025b; Zhang
+                                             diversity search with kernel-specific behavioral di-             et al., 2025; Lange et al., 2025b), Triton (Wang et al., 2025;
+                                             mensions to sustain exploration; (2) meta-prompt                 Li et al., 2025a), and Metal (Sereda et al., 2025), often
+                                             evolution that co-evolves prompts with kernels                   augmented with profiling tools (Zhang et al., 2025; Chen
+                                             to uncover task-specific optimization strategies,                et al., 2025b; Lange et al., 2025b; Sereda et al., 2025), multi-
+                                             and (3) a template-based parameter optimiza-                     agent architectures (Wei et al., 2025; Zhang et al., 2025;
+                                             tion approach to tune kernels to inputs and hard-                Lei et al., 2025), or evolutionary search techniques (Liao
+                                             ware. We evaluate this framework on Kernel-                      et al., 2025; Lange et al., 2025a; Yan et al., 2026). De-
+                                             Bench, robust-kbench and custom tasks, gener-                    spite known shortcomings in KernelBench that necessitate
+                                             ating SYCL kernels as a cross-platform GPU pro-                  careful interpretation of reported speedups (Lange et al.,
+                                             gramming paradigm, and CUDA kernels for com-                     2025b), these studies collectively demonstrate that LLMs
+                                             parison to prior work. Our approach consistently                 can produce correct and performant kernels when guided
+                                             outperforms the baseline methods and achieves                    by execution feedback. However, existing approaches rely
+                                             an average speedup of 2.3 on KernelBench for                     on general code-generation strategies that fail to address the
+                                             SYCL. Moreover, KernelFoundry is implemented                     unique challenges of kernel optimization. Unlike standard
+                                             as a distributed framework with remote access to                 programming tasks, kernel generation demands (1) knowl-
+                                             diverse hardware, allowing quick benchmarking                    edge of memory access patterns and an understanding of
+                                             and featuring a flexible user input layer to sup-                how parallelism maps to specific architectures, and (2) a sys-
+                                             port kernel generation for a wide range of real use              tematic exploration of optimization strategies. Furthermore,
+                                             cases beyond benchmarking.                                       iterative prompting and kernel validation loops suffer from
+                                                                                                              mode collapse – iterative refinement behaves as greedy local
+                                                                                                              search, with LLMs repeatedly proposing variants close to
+                                        1. Introduction                                                       recent successes, leading to premature convergence – and
+                                                                                                              context degradation – as optimization histories grow, failed
+                                        Writing high-performance GPU kernels requires deep ex-
+                                                                                                              attempts dominate the prompt context.
+                                        pertise in hardware architectures, memory hierarchies, and
+                                        parallel programming paradigms: knowledge that remains                To overcome these limitations, we propose KernelFoundry,
+                                        scarce even among experienced engineers (Li et al., 2025c).           an evolutionary framework that maintains a diverse archive
+                                           1
+                                                                                                              of kernel implementations and systematically explores
+                                             Intel Corporation * Equal contribution. Correspondence to:       optimization techniques. To counteract mode collapse,
+                                        Nina Wiedemann <nina.wiedemann@intel.com>.
+                                                                                                              KernelFoundry adapts a MAP-Elites evolutionary strat-
+                                        Proceedings of the 43 rd International Conference on Machine          egy (Mouret & Clune, 2015). Rather than defining
+                                        Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026          generic behavioral descriptors such as code length (Lehman
+                                        by the author(s).
+
+                                                                                                          1
+                         KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+et al., 2023), kernel implementations are indexed along            LLM-Based Kernel Generation. Large language mod-
+well-defined, domain-specific dimensions addressing hard-          els have sparked intense interest in automated kernel syn-
+ware system architecture, such as memory access patterns           thesis, yet generating correct GPU code remains challeng-
+or parallelism strategies. To mitigate context degradation,        ing, and generating fast code is harder still. Early stud-
+we leverage meta-prompt evolution, allowing prompts to co-         ies (Valero-Lara et al., 2023; Godoy et al., 2023) evaluated
+evolve with kernels and uncover task-specific optimization         Llama-2 and Codex on generating HPC kernels. The intro-
+strategies. Finally, we propose to repurpose templated ker-        duction of KernelBench (Ouyang et al., 2025b) established
+nels to allow the LLM to tune hardware-dependent values            the de facto benchmark, comprising 250 tasks spanning
+like tile and block sizes.                                         single operators, fusion patterns, and complete architec-
+                                                                   tures. Results showed that even frontier models achieve
+We evaluate KernelFoundry on KernelBench, robust-kbench,
+                                                                   correctness on merely ∼20% of problems with substantial
+and custom benchmark suites that span single-kernel opera-
+                                                                   gaps to cuBLAS/cuDNN baselines. Recent work has also
+tors, fusion patterns, and full model architectures. Unlike
+                                                                   highlighted validation challenges: spurious speedups of
+prior work that targets NVIDIA’s proprietary ecosystem
+                                                                   up to 50x can arise from incorrect kernels that pass test
+almost exclusively, we additionally use SYCL, an open-
+                                                                   cases (Lange et al., 2025b; Zhu et al., 2025), motivating
+standard C++ abstraction that is vendor-agnostic and more
+                                                                   more rigorous evaluation protocols. Despite these chal-
+expressive than other cross-platform GPU programming
+                                                                   lenges, KernelBench has inspired a plethora of follow-up
+frameworks such as Triton. Furthermore, our framework
+                                                                   approaches (see Table 5 for a comprehensive overview). The
+is not limited to standardized tasks or benchmarks. We
+                                                                   dominant paradigm is prompting with validation loop: cor-
+introduce a custom input format that allows users to opti-
+                                                                   rectness and profiling outputs guide successive refinements
+mize kernels based on arbitrary instructions (not restricted
+                                                                   of CUDA (Chen et al., 2025b; Zhang et al., 2025; Lange
+to PyTorch code) and to employ complex test frameworks,
+                                                                   et al., 2025b), Triton (Liao et al., 2025; Li et al., 2025a),
+provided they are compatible with pytest. As a case study,
+                                                                   and Metal (Sereda et al., 2025) kernels. PEAK (Tariq et al.,
+we showcase the optimization of a specific operation within
+                                                                   2025) expresses optimization strategies as natural language
+a LLama3 model, illustrating the practical utility of our
+                                                                   transformations, achieving up to 95% of cuBLAS perfor-
+pipeline for real-world, model-level tasks.
+                                                                   mance on MatMul across CUDA, HIP, and HLSL. Multi-
+                                                                   agent architectures decompose the task into specialized
+                                                                   roles: Astra (Wei et al., 2025) separates planning, coding,
+Conflict of Interest Disclosure. The authors declare no            testing, and profiling agents; STARK (Dong et al., 2025)
+financial conflicts of interest related to this work.              uses plan-code-debug agents; QiMeng (Zhu et al., 2026)
+                                                                   employs macro/micro coding agents; and PRAGMA (Lei
+2. Related Work                                                    et al., 2025) coordinates coder, verifier, and conductor roles.
+                                                                   SwizzlePerf (Tschand et al., 2025) stands out by inject-
+Traditional Kernel Optimization. High-performance                  ing detailed microarchitecture knowledge (bank conflicts,
+computing has long relied on separating algorithm spec-            warp operations, coalescing) into prompts, demonstrating
+ification from optimization schedules, as exemplified in           the value of hardware awareness. Despite their sophisti-
+Halide (Ragan-Kelley et al., 2013) or TVM (Chen et al.,            cation, these approaches share a common limitation: they
+2018a), whereas lower-level models like CUDA and SYCL              explore the kernel design space implicitly through generic
+require both to be handled together in code. Triton (Tillet        code generation, without mechanisms to preserve diversity
+et al., 2019) offers a middle ground with a Python-based           across optimization trajectories.
+DSL that simplifies custom GPU kernel development
+but still exposes scheduling control. Vendor libraries             An orthogonal direction is finetuning LLMs for kernel gener-
+(cuDNN (Chetlur et al., 2014), CUTLASS (NVIDIA Cor-                ation. CUDA-L1 (Li et al., 2025c) combines supervised fine-
+poration, 2017), oneDNN (Intel Corporation, 2016)) deliver         tuning (SFT) with “contrastive RL”; CUDA-L2 (Su et al.,
+peak performance but lack flexibility for novel operators.         2025) adds NCU profiler metrics and multi-stage RL, ex-
+Classical autotuners like ATLAS (Whaley et al., 2001) and          ceeding cuBLASLt by 11% on HGEMM, TritonRL (Woo
+FFTW (Frigo & Johnson, 1998) demonstrate that systematic           et al., 2025) presents good results with SFT and GRPO for
+search can match hand-tuned code. To avoid exhaustively            Triton, and Kevin (Baronio et al., 2025) uses multi-turn
+evaluating every schedule, systems like AutoTVM (Chen              RL to refine kernels across dialogue turns. These meth-
+et al., 2018b), AnsorAnsor (Zheng et al., 2020), and Ithe-         ods achieve promising results but often cannot match the
+mal (Mendis et al., 2019) use learned cost models to predict       performance of the latest closed-source LLMs.
+performance, but these require extensive training data and         Existing LLM kernel work targets CUDA almost exclusively.
+struggle to generalize across hardware. Despite these tools,       MultiKernelBench (Wen et al., 2025) addresses this with
+algorithmic kernel development remained a highly manual            benchmarks spanning NVIDIA GPUs, Huawei NPUs, and
+and expertise-driven process.
+                                                               2
+                             KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+ User Input     Prompt               Inference:             Evaluation       3. Method
+               Constructor     Large Language Model          Engine
+                                                                             3.1. System Architecture
+                                                                             We present KernelFoundry, an evolutionary framework for
+              Meta-Prompt            MAP-Elites Archive
+               Evolution            Selection & Evolution                    LLM-driven GPU kernel optimization. Figure 1 illustrates
+                                                                             the architecture, which comprises five tightly-coupled com-
+Figure 1. The KernelFoundry pipeline: evolutionary kernel opti-              ponents. The process begins with a task specification
+mization with multi-level feedback and meta-prompt co-evolution.             layer that accepts kernel generation problems in a flexi-
+                                                                             ble format, supporting PyTorch reference implementations,
+                                                                             high-level natural language descriptions, or existing kernels
+                                                                             requiring optimization. The system natively supports Ker-
+                                                                             nelBench (Ouyang et al., 2025b) tasks as well as custom
+Google TPUs, and NPUEval (Kalade & Schelle, 2025) pro-                       workloads with user-defined test frameworks. A prompt
+vides AMD NPU benchmarks. Translation systems like Ba-                       construction engine then assembles context-aware prompts
+belTower (Wen et al., 2022) and CodeRosetta (TehraniJam-                     by combining the task specification with hardware-specific
+saz et al., 2024) convert between CUDA and HIP/OpenCL                        optimization guidance, sampled parent programs and inspi-
+but preserve rather than optimize performance. Our work                      rations from the archive, gradient-derived mutation hints,
+contributes to this direction by targeting SYCL (Keryell                     and dynamically evolved prompt components (§3.5). The
+et al., 2015) and hence enabling portability across Intel,                   resulting prompt is served to an LLM inference backend,
+NVIDIA, and AMD accelerators.                                                which provides a unified interface to both API-based models
+                                                                             (OpenAI, Anthropic) and locally-hosted models via vLLM,
+                                                                             and generates multiple candidate kernels. Candidates are
+                                                                             processed by a compilation & evaluation pipeline that
+                                                                             compiles to the target backend (SYCL via Intel DPC++,
+LLM-Guided Evolutionary Search. Evolutionary algo-                           CUDA via nvcc, or Triton), validates numerical correctness
+rithms have a rich history in program synthesis (Koza, 1992).                against reference implementations, measures execution time,
+Quality-diversity (QD) methods (Pugh et al., 2016) shift                     and optionally collects profiling data via Intel unitrace or
+from single-objective optimization to maintaining diverse                    NVIDIA Nsight. Finally, an evolutionary archive imple-
+collections of high-performing solutions: a property par-                    ments MAP-Elites (Mouret & Clune, 2015) by organizing
+ticularly relevant for kernel optimization, where multiple                   kernels according to behavioral coordinates in an optimiza-
+valid implementation strategies exist. MAP-Elites (Mouret                    tion feature space (§3.2). It retains the best-performing
+& Clune, 2015) partitions the solution space by behavioral                   kernel (elite) for each occupied cell, thereby preserving
+descriptors, CMA-ME (Fontaine et al., 2020) adds continu-                    diversity across qualitatively different optimization strate-
+ous optimization, and PGA-MAP-Elites (Fontaine & Niko-                       gies. In a similar spirit, we evolve sections of the prompt
+laidis, 2021) integrates policy gradients. Recent work com-                  with meta-prompt evolution, which maintains a separate
+bines LLMs with evolutionary search: FunSearch (Romera-                      archive with successful guidance examples.
+Paredes et al., 2024) discovers mathematical programs be-                    The evolutionary loop proceeds as follows. At each iteration,
+yond human baselines, AlphaEvolve (Novikov et al., 2025)                     parent programs are sampled from the archive using selec-
+adds multi-objective optimization, and CodeEvolve (As-                       tion strategies informed by fitness, exploration potential,
+sumpção et al., 2025) evolves prompts rather than code                       and gradient estimates. The prompt constructor assembles
+directly. PACEvolve (Yan et al., 2026) characterizes three                   a generation prompt, incorporating parent code, feedback
+failure modes in LLM-assisted evolution: context pollu-                      from prior evaluations, and optimization guidance. The
+tion from accumulated failures, mode collapse from poor                      LLM generates candidate kernels, which are then compiled,
+exploration-exploitation balance, and weak collaboration                     correctness-tested, and performance-measured. Candidates
+in multi-island settings. While PACEvolve addresses these                    that run correctly are assigned behavioral coordinates via
+through hierarchical context management for general search,                  static code analysis; those improving upon existing elites
+kernel optimization presents a structured space where                        are inserted into the archive. Feedback from all outcomes
+domain-specific dimensions can be directly exploited. Our                    (including failures) informs subsequent iterations through
+approach leverages this structure: kernel-specific behavioral                the gradient estimator and meta-prompter.
+coordinates (memory patterns, parallelism strategies) inher-
+ently partition the solution space, preventing mode collapse                 3.2. Quality-Diversity Search with MAP-Elites
+by construction, while meta-prompt evolution (Agrawal
+                                                                             Standard evolutionary approaches optimize a single ob-
+et al., 2025) counteracts context degradation by enabling
+                                                                             jective (e.g., runtime), risking convergence to local op-
+prompts to specialize for different optimization regions.
+
+                                                                         3
+                          KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+tima and failing to explore alternative solution strategies.            3: Global coordination (atomics, multi-pass with sync)
+Quality-Diversity (QD) algorithms (Pugh et al., 2016) ad-
+dress this limitation by maintaining diverse collections of
+high-performing solutions in independent behavioral cells,           This three-dimensional grid yields 43 = 64 behavioral
+enabling discovery of stepping-stone solutions that facilitate       cells. The classifier employs weighted pattern matching
+escape from local optima.                                            with category-specific patterns to avoid double-counting re-
+                                                                     lated constructs (e.g., a kernel using group_barrier for SLM
+MAP-Elites Algorithm. MAP-Elites (Mouret & Clune,                    synchronization receives credit in dmem for SLM usage, not
+2015) partitions the solution space into a discrete grid based       additionally in dsync for the same barrier).
+on behavioral descriptors, which are low-dimensional fea-
+tures characterizing solution behavior independent of fitness.       Fitness Function. The fitness function prioritizes correct-
+Each cell maintains the highest-fitness solution discovered          ness while rewarding performance:
+for that behavioral region. The algorithm iterates in four
+                                                                               
+                                                                               0
+                                                                                                  if compilation fails,
+phases (selection, variation, evaluation, and insertion).
+                                                                       f (k) = 0.1                 if compiles but incorrect,
+During selection, the system samples parent kernel(s) from                     
+                                                                                 0.5 + 0.5 · snorm if correct,
+                                                                               
+the archive using a configurable strategy (uniform, fitness-
+proportionate, curiosity-driven, or island-based). During            where snorm = min(1, speedup/target) is the normalized
+variation, it produces offspring via LLM-based code modi-            speedup relative to a configurable target (default: 2× over
+fication guided by the parent kernel, optimization hints, and        PyTorch baseline). This design ensures that correctness is a
+meta-evolved prompt content. During evaluation, the off-             prerequisite for high fitness while providing a continuous
+spring is compiled, validated for correctness, benchmarked           gradient for performance optimization.
+for performance, and assigned behavioral coordinates via
+static code analysis. During insertion, the offspring replaces       Selection Strategies. We implement four parent selection
+the incumbent elite if it improves upon the existing elite (or       strategies, with configurable mixing ratios. Uniform se-
+if the target cell is empty); otherwise, it is discarded. This       lection samples randomly from occupied cells to maximize
+mechanism maintains diversity by construction: the archive           behavioral diversity. Fitness-proportionate selection weights
+cannot collapse because each cell evolves independently.             sampling by elite fitness to exploit high-performing regions.
+                                                                     Curiosity-driven selection prioritizes cells with high esti-
+Kernel-Specific Behavioral Descriptors. Adapting the                 mated improvement potential as inferred from the gradient
+MAP-Elites algorithm to kernel optimization requires defin-          signal. Island-based selection maintains K independent sub-
+ing behavioral descriptors that capture meaningful optimiza-         populations with periodic migration every M generations,
+tion characteristics. With KernelFoundry, we propose a               balancing isolated exploration with cross-pollination.
+three-dimensional optimization feature space with discrete
+levels reflecting increasingly sophisticated optimization pat-       3.3. Gradient-Informed Evolution
+terns. These coordinates are computed deterministically              While the archive structure prevents global mode collapse,
+from generated code via static pattern matching on SYCL              individual cells may stagnate if the LLM repeatedly pro-
+and CUDA constructs, ensuring reproducibility and reduc-             duces similar variants. Inspired by CMA-ME (Fontaine
+ing execution-time variability.                                      et al., 2020) and PGA-MAP-Elites (Fontaine & Nikolaidis,
+1. Memory Access Pattern (dmem ∈ {0, 1, 2, 3}):                      2021), we augment MAP-Elites with gradient-like signals
+   0: Scalar, strided, or uncoalesced access                         derived from evolutionary transition history. These gradi-
+                                                                     ents provide a soft steering mechanism that complements
+   1: Coalesced/vectorized (vec4, aligned loads)
+                                                                     the archive’s guarantees of structural diversity.
+   2: Shared/local memory with explicit tiling
+   3: Multi-lev. hierarchy (SLM + reg. blocking + prefetch)          Transition Tracking and gradient estimation. We main-
+                                                                     tain a circular buffer of recent parent→child transitions.
+2. Algorithmic Structure (dalgo ∈ {0, 1, 2, 3}):                     Each transition record stores the parent and child behavioral
+   0: Direct PyTorch translation                                     coordinates (bp , bc ), the fitness delta ∆f = fc − fp , the
+   1: Fused operations (single-pass over data)                       transition outcome (improvement when the child becomes
+   2: Reformulated algorithm (online norm., flash pattern)           an elite or discovers a new cell, neutral when it is compet-
+   3: Novel/asymptotically improved algorithm                        itive but does not update the archive, or regression when
+                                                                     fitness decreases), as well as a timestamp and iteration num-
+3. Parallelism Coordination (dsync ∈ {0, 1, 2, 3}):                  ber for temporal weighting.
+   0: No synchronization (embarrassingly parallel)                   From the accumulated transitions, we compute three gradi-
+   1: Work-group barriers (group::barrier)                           ent components for each occupied cell b. The Fitness gra-
+   2: Sub-group primitives (shuffles, reductions, broadc.)           dient ∇b F estimates which directions in behavioral space
+
+                                                                 4
+                           KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+
+                                                                                        Meta-Prompt
+                                                                                         Evolution                     Compile error
+     1
+
+
+
+
+                                                                      Elite                  Prompt
+                                                                                                           Inference LLM               Compile
+                                                                    Selection               Constructor
+                                                                         Sampling weights
+         Fitness
+
+
+
+
+                                                                                                                                      Execute &
+                                                                                                                                       Profile
+
+
+                                                                                                                                      Behavioral
+                                                                                                                                      Classifier
+     0
+
+
+
+
+                                                                                   Gradient               Transition       record
+                                                                                                                                    Archive Update
+                                                                                   Estimator               Tracker
+
+
+
+Figure 2. Gradient-informed MAP-Elites for kernel optimization. The archive partitions kernels by behavioral coordinates
+(dmem , dalgo , dsync ). Elites are shown in yellow. A Transition Tracker records parent→child transitions with behavioral coordinates
+and fitness deltas. The Gradient Estimator combines fitness gradients (∇F ), improvement-rate gradients (∇R), and exploration gradients
+(∇E) to produce sampling weights and natural-language mutation hints that guide subsequent generations.
+
+
+improve fitness. For each dimension d, we aggregate transi-             3.4. Templated Kernels for Parameter Tuning
+tions weighted by fitness delta and direction:
+                                                                        Beyond algorithmic transformations, kernel performance
+                 1 X                                                    depends critically on hardware-specific parameters such as
+         ∇d F ≈      ∆ft · sign(b(d)  (d)
+                                 c − bp ) · w(t)              (1)       work-group dimensions, tile sizes, and unroll factors. Rather
+                |T |
+                     t∈T                                                than requiring the LLM to guess optimal values, we enable
+                                                                        explicit parameter exploration through templated kernel gen-
+where T is the set of transitions originating from cell b, and
+                                                                        eration. The prompt instructs the LLM to optionally produce
+w(t) applies exponential time decay to prioritize recent ex-
+                                                                        a templated kernel with configurable parameters alongside
+perience. Improvement-rate gradient ∇b R estimates which
+                                                                        a dispatch function enumerating valid parameter combina-
+directions yield higher improvement probability, indepen-
+                                                                        tions. Our evaluation pipeline detects templated kernels,
+dent of improvement magnitude:
+                                                                        extracts parameter configurations, and evaluates each instan-
+                                                                        tiation independently. The best-performing configuration
+   ∇d R ≈ P (imp. | ∆bd > 0) − P (imp. | ∆bd < 0)             (2)
+                                                                        determines the kernel’s fitness, while all results are logged
+                                                                        to enable the LLM to refine parameter choices in subsequent
+Exploration gradient ∇b E points to empty or low-quality
+                                                                        iterations. This approach separates algorithmic optimization
+cells, weighted by inverse distance and improvement poten-
+                                                                        from parameter tuning, allowing the evolutionary search to
+tial:
+                    X (fmax − fc )                                      explore both dimensions efficiently.
+                                         c−b
+           ∇b E ∝                     ·                (3)
+                          ∥c − b∥1      ∥c − b∥1                        3.5. Meta-Prompting Against Context Degradation
+                     c∈E
+
+where E is the set of empty cells and low-quality occupied              As evolutionary search progresses, accumulated experiment
+cells. The combined gradient is a weighted average, ∇b =                histories can degrade generation quality as failed attempts
+α∇F + β∇R + γ∇E, with (α, β, γ) = (0.4, 0.4, 0.2).                      dominate the context: a phenomenon termed context pol-
+                                                                        lution (Yan et al., 2026). Inspired by CodeEvolve (As-
+Gradient-to-Prompt Translation. Gradients inform the                    sumpção et al., 2025) and GEPA (Agrawal et al., 2025), we
+optimization process at two levels. For parent selection,               introduce meta-prompt evolution: prompts are mutable
+cells with strong positive gradient magnitudes receive higher           and co-evolve with kernels, enabling successful optimiza-
+sampling probability, directing computational effort toward             tion strategies to propagate while unsuccessful guidance is
+productive regions. For prompt construction, gradient di-               pruned.
+rections are translated into natural-language mutation hints.
+For example, a positive gradient in dmem yields hints such              Evolvable Prompt Regions. The kernel generation
+as “consider adding shared memory tiling” or “implement                 prompt contains four evolvable sections, delimited by spe-
+register blocking for data reuse.” These hints are injected             cial markers. Specifically, we evolve (1) optimization phi-
+into the generation prompt, providing actionable guidance               losophy, which encodes high-level principles that shape
+grounded in empirical transition success (see example in                priorities (e.g., “prioritize memory bandwidth utilization
+Appendix E.3).                                                          before compute optimization”), (2) optimization strategies,
+
+                                                                    5
+                          KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+which enumerate concrete techniques organized by category            factors and conduct experiments across several benchmarks,
+(memory, compute, parallelism) together with canonical               using different hardware types and programming languages.
+code patterns and short explanations, (3) common pitfalls,           Programming paradigm and hardware. KernelFoundry
+which list anti-patterns and frequent mistakes to avoid (e.g.,       supports CUDA, SYCL, and Triton. Our primary focus is on
+“avoid bank conflicts by adding padding to shared memory             SYCL for Intel hardware. SYCL offers several advantages:
+arrays”), and (4) analysis guidance, which provides a pre-           (1) it is an open industry standard (Khronos Group) rather
+coding reasoning scaffold that prompts the LLM to identify           than a proprietary language; (2) it provides C++ abstractions
+likely bottlenecks before generating code.                           that are more amenable to LLM generation than low-level
+Meta-Prompter LLM. This dedicated LLM (distinct                      intrinsics; (3) it enables true cross-platform portability with
+from the kernel generator) analyzes generation outcomes              a single codebase. The experiments are conducted on an in-
+and proposes prompt modifications. Given the current evolv-          tegrated Intel Arc 140V GPU and a discrete Intel Battlemage
+able prompt sections together with the generated kernel code         B580 GPU, as well as an NVIDIA RTX A6000 GPU with
+and evaluation metrics (correctness, speedup, and error mes-         Ampere architecture (for CUDA comparisons). We imple-
+sages), the meta-prompter first diagnoses which guidance             ment a rigorous kernel performance benchmarking with
+was missing, misleading, or insufficiently specific for the          several improvements over prior work (see Appendix B).
+observed outcome. It then prescribes targeted updates as
+SEARCH/REPLACE diffs restricted to the evolvable re-                 Benchmarks. We evaluate on KernelBench (Ouyang et al.,
+gions. This two-LLM architecture separates analysis from             2025b) as the de-facto standard for LLM kernel generation,
+generation, allowing the meta-prompter to specialize in              comprising 250 tasks across three levels (L1: single oper-
+prompt refinement without conflating it with kernel syn-             ators, L2: fusion patterns, L3: full architectures). Follow-
+thesis.                                                              ing Lange et al. (2025b) and METR (2025), we filter out
+Prompt Archive and Co-Evolution. Evolved prompts                     flawed tasks prone to reward hacking or with inefficient
+are maintained in their own archive, with fitness defined by         baselines, resulting in a filtered set of 111 tasks (80 L1, 31
+the best kernel performance achieved using each prompt               L2). For most experiments, we use a representative subset
+variant. Kernels and prompts co-evolve in an interleaved             of 40 tasks (20 L1, 20 L2), that is selected based on related
+schedule: every N kernel generations (default N = 10), the           work (see Appendix D). Secondly, we utilize 12 tasks from
+meta-prompter proposes prompt updates based on recent                Robust-kbench (Lange et al., 2025b). They provide 19 tasks
+outcomes. This co-evolutionary dynamic enables the system            including forward-backward operations; however, they pub-
+to discover task-specific optimization strategies that would         lished their results (i.e., the best generated kernel, required
+be difficult to engineer manually.                                   for comparison) only for 12 of those.
+
+                                                                     Baselines. Following KernelBench, we compare to Py-
+3.6. Distributed Execution Framework for Scalability
+                                                                     torch eager execution and torch.compile. Unfortunately,
+Scalability is essential in adoption of kernel generation in         most related works only publish aggregated numbers such
+practice. To support efficient parallel evaluation across het-       as the average speedup per level, usually across all Kernel-
+erogeneous hardware, KernelFoundry employs a distributed             Bench problems, and not the generated kernels themselves.
+architecture with four worker types (see Appendix C Fig-             Since some KernelBench tasks are flawed and allow reward
+ure 4 for a graphical overview): (1) LLM server, (2) compi-          hacking, and the performance is highly hardware dependent,
+lation worker, (3) execution workers and (4) database server.        comparability to these results is inhibited. We thus compare
+While parallelization for (1) is common, separation and dis-         to prior work that publish their best-performing kernels:
+tribution of (2) and (3) makes KernelFoundry truly scale.            robust_kbench (Lange et al., 2025b), the AI CUDA Engi-
+The evaluation loop scales with flexible hardware allocation         neer (Lange et al., 2025a) and Kernelsseum (Ouyang et al.,
+as only execution workers require GPUs, and users can tar-           2025a;b). Due to model deprecation and access restrictions,
+get different backends (Intel, NVIDIA) by routing jobs to            we are limited to using only the available subset of the LLMs
+appropriate workers. Additionally, multiple workers with             used in the baselines, which presents additional challenges
+identical hardware can be used to speed up the pipeline to           for our method. For comparison with robust-kbench, we
+compile and evaluate kernels in parallel.                            utilize GPT-{o3,o4-mini,4.1}, excluding Sonnet 3.7 used
+                                                                     in their method. For comparing to the AI CUDA engineer
+4. Experimental setup                                                we could only use o3-mini (excluding DeepSeek-{v3,R1},
+                                                                     GPT-{o1-preview,o1-high}, and Sonnet 3.5). Further hyper-
+The field of kernel generation faces challenges in making            parameter settings are given in Appendix B.
+fair comparisons, because results depend heavily on the
+hardware used, the programming approach, and the abilities           Metrics. Following prior work, we report the correctness
+of the LLM. To address this, we carefully control these              rate (fraction of tasks with a kernel that compiles and yields
+
+                                                                 6
+                          KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+numerically correct outputs) and the fastp metric, defined           5.2. Evaluation on SYCL kernel generation
+as P
+   the proportion of tasks with a speedup greater than p:
+ 1    N                                                              Table 2 presents our results for SYCL kernel generation.
+N     i=1 1[speedupi > p] where N is the number of tasks
+                                                                     For comparison, we include robust-kbench CUDA perfor-
+and the speedup is the baseline time (pytorch eager if not
+                                                                     mance on the filtered KernelBench tasks, as reported in
+denoted otherwise) divided by the kernel execution time.
+                                                                     (Lange et al., 2025b). Although SYCL is less commonly
+For correctness, we apply stricter criteria than prior work
+                                                                     used and less familiar to LLMs than CUDA, our method
+since we noticed that the precision used by KernelBench
+                                                                     finds correct kernels in 97% of cases and achieves an aver-
+is very low, in particular the absolute precision of 10−2 ,
+                                                                     age speedup of 2.32. We further compare to OpenEvolve,
+allowing erroneous kernels to pass in cases of small output
+                                                                     the open-source implementation of AlphaEvolve (Novikov
+values which commonly appear with AI operations. We
+                                                                     et al., 2025), which uses an evolutionary algorithm but lacks
+thus rely on the relative precision ν = |y−ŷ|
+                                           |y|+ϵ , where y is        kernel-specific optimization strategies, meta-prompting, and
+the expected output, ŷ is the kernel output, and ϵ is a small       parameter optimization. While OpenEvolve achieves a com-
+value preventing division by zero. However, due to hardware          parable speedup to our method after 40 iterations, it requires
+imprecision, errors should be allowed in a small fraction of         substantially more iterations to reach this level, as indi-
+cases. Thus, we define a kernel as correct if ν < 0.01 in            cated by the notable performance gap after 10 iterations (see
+99% of the output values. As a second measure for kernel             Table 2). Ablation studies with 20 iterations show that the
+correctness, we propose the cosine similarity of the flattened       performance is reduced without prompt evolution or without
+output tensors as a measure of their angular divergence.             gradient guidance. Figure 3 illustrates how KernelFoundry
+                                                                     progressively improves kernel performance. Figure 6 shows
+5. Results                                                           two cases where meta-prompting becomes increasingly valu-
+                                                                     able with prolonged training, yielding consistent improve-
+We first evaluate KernelFoundry’s ability to generate CUDA           ments over 100 iterations. For reproducibility, we provide
+kernels in comparison to prior work, and then demonstrate            results obtained with GPT-OSS in Appendix G.
+its versatility by generating SYCL kernels. Furthermore,
+we showcase its adaptability to custom tasks and analyze
+hardware-specific aspects.
+
+5.1. Baseline comparison
+Table 1 compares our method to the kernels published by
+“AI CUDA Engineer” and the robust-kbench method on the
+respective task set for which the baseline kernels were avail-
+able. We reproduce the speedup of these kernels on our
+NVIDIA hardware for fair comparison; original results are
+listed for reference but are not directly comparable due to
+hardware-specific PyTorch execution times. We further in-
+clude the results originally published within KernelBench                Figure 3. Improvement over iterations (cumulative best)
+(“Kernelsseum”). Table 1 shows that the kernels generated
+with our approach consistently outperform the baselines,             5.3. Validating hardware awareness
+despite using only a subset of the LLMs. Specifically, our           To analyze whether our method produces hardware-aware
+approach leads to an average speedup of 1.24 on the Kernel-          kernels, we propose a crossover experiment: We run Ker-
+Bench subset L1 and 2.1 on L2, compared to 1.01 and 1.61             nelFoundry on two distinctly different GPUs, here Intel
+for the kernels published by Lange et al. (2025a). On the            Arc B580 and an integrated Intel Arc 140V GPU (LNL),
+12 robust-kbench tasks which include backward operations,            and then benchmark the performance of the best generated
+our approach also results in a 36% higher speedup com-               kernels on the respective other GPU. If KernelFoundry is
+pared to the best kernels published by Lange et al. (2025b).         successful in generating hardware-aware kernels, we expect
+While for many tasks the general evolutionary selection pro-         scenarios where the top-performing kernel of the LNL-run
+cedure already finds the suitable parameters (e.g. tile size),       outperforms the best kernel optimized on B580 when both
+our parameter optimization, applied only for 2 iterations            are benchmarked on LNL, and vice versa. To quantify this,
+(best@8), can push the performance in some cases, leading            we introduce the hardware-speedup metric hws, defined
+to a notable improvement. For results on a per-task level,           as the speedup of a kernel k A optimized on GPU A over
+see Appendix F. The cost per kernel is around $5.7 which             a kernel kB optimized on GPU B: hws(k A ) = ttA       (kB )
+                                                                                                                             A ,
+                                                                                                                         A (k )
+is comparable to related work (see Appendix I).
+                                                                     where tA is the runtime of a kernel on GPU A. hwsp is the
+                                                                     percentage of kernels for which hws > p. We again use
+
+                                                                 7
+                                  KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+ Task set                                                                                                            Correct                              Avg.     Geom.
+                Method                                                      LLMs                                                 fast1      fast2
+ n = count                                                                                                            rate                              speedup   speedup
+
+                Kernelsseum*                   GPT-{o1,4o}, DeepSeek-Coder, Sonnet-3.5, LLama-3.1-405B                  0.65    15 %        0%            0.765     0.600
+ KernelBench    AI CUDA Engineer original†     DeepSeek-{v3,R1}, GPT-{o1-preview,o1-high,o3-mini}, Sonnet-3.5            1.0    70 %       20 %           1.422     1.222
+ repr. set L1   AI CUDA Engineer re-eval       DeepSeek-{v3,R1}, GPT-{o1-preview,o1-high,o3-mini}, Sonnet-3.5            1.0    40 %       50 %           1.005     0.909
+ n = 20         Ours                           o3-mini                                                                   1.0    55 %       10 %           1.204     1.092
+                Ours + parameter optim.        o3-mini                                                                   1.0    55 %       15 %           1.241     1.124
+                Kernelsseum*                   GPT-{o1,4o}, DeepSeek-Coder, Sonnet-3.5                                  0.65    10 %        0%            0.874     0.854
+ KernelBench    AI CUDA Engineer original†     DeepSeek-{v3,R1}, GPT-{o1-preview,o1-high,o3-mini}, Sonnet-3.5            1.0    100%       10 %           1.589     1.524
+ repr. set L2   AI CUDA Engineer re-eval       DeepSeek-{v3,R1}, GPT-{o1-preview,o1-high,o3-mini}, Sonnet-3.5            1.0    85 %       25 %           1.606     1.515
+ n = 20         Ours                           o3-mini                                                                   1.0    90 %       40 %           2.051     1.680
+                Ours + parameter optim.        o3-mini                                                                   1.0    90 %       45 %           2.104     1.730
+                Robust-kbench original†        GPT-{o3,o4-mini,4.1}, Sonnet-3.7                                          1.0    92 %       50 %          15.622     2.591
+ Robust-
+                Robust-kbench re-eval          GPT-{o3,o4-mini,4.1}, Sonnet-3.7                                          1.0    92 %       58 %           8.865     3.499
+ kbench
+                Ours                           GPT-{o3,o4-mini,4.1}                                                      1.0   100 %       67 %          12.107     5.295
+ n = 12
+                Ours + parameter optim.        GPT-{o3,o4-mini,4.1}                                                      1.0   100 %       67 %          12.081     5.225
+Table 1. Comparison to baselines on CUDA kernel optimization. Best results per task set in bold. *Kernelsseum evaluated on Nvidia
+L40S. † AI CUDA Engineer original and Robust-kbench original both evaluated on Nvidia H100. All others evaluated on Nvidia A6000.
+
+
+ Task set                                                                                                            Correct                              Avg.     Geom.
+                         Method                                  Language                    LLMs                               fast1      fast2
+ n = count                                                                                                            rate                              speedup   speedup
+
+ KernelBench filtered    Ours                                    SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5           0.97   71 %        42 %            2.32      1.38
+ n = 111                 Robust-kbench                           CUDA           GPT-{o3, o4-mini, 4.1}, Sonnet-3.7         -       -           -           1.49         -
+                         OpenEvolve (40 iters)                   SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5            1.0   70 %       40 %            2.535     1.775
+                         Ours (40 iters + param. optim.)         SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5            1.0   80 %       45 %            2.732     2.119
+ KernelBench             OpenEvolve (10 iters)                   SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5            1.0   70 %       20 %            1.483     1.202
+ repr. set L2            Ours (10 iters)                         SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5            1.0   80 %       35 %            2.059     1.661
+ n = 20                  Ours (20 iters)                         SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5            1.0   70 %       50 %            2.539     1.833
+                         Ours (20 iters) w/o prompt evolution    SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5            1.0   70 %       55 %            2.505     1.600
+                         Ours (20 iters) w/o gradient guidance   SYCL           GPT-{4.1, 5-mini}, Sonnet-4.5            1.0   75 %       35 %            2.178     1.695
+                                            Table 2. Evaluating KernelFoundry on SYCL kernel generation.
+
+
+
+the representative subset of KernelBench L2 (20 tasks) and                              performance kernel library oneDNN. We benchmark our
+report average hws for all kernels and hwsp for p equal to                              framework on the operations shown in Table 4 implementing
+1.0 and 1.5, i.e. the relative amount of kernels being quicker                          them with the C++ API of oneDNN and use operator fusion
+and 1.5 times quicker, respectively.                                                    where possible. For the concat(x, layernorm(x)) operation
+                                                                                        we use an initial implementation as starting point using our
+  Kernels                      hws1       hws1.5    avg. hws     geom. hws              framework for kernel optimization. For the softmax op-
+  LNL-optimized k LN L         70 %        20 %         1.537           1.297           eration we provide additional high level user guidance to
+  BMG-optimized k B580         70 %        15 %         1.109           1.038           implement an optimization idea that reduces the load on
+Table 3. Evaluating hardware awareness. Kernels optimized for                           special function units inspired by Flash Attention 4.
+the target GPU outperform kernels optimized on another GPU.
+                                                                                        Table 4 shows that although the kernels in oneDNN are
+                                                                                        highly optimized, oftentimes implemented directly in assem-
+                                                                                        bly language, the generated SYCL kernels are competitive
+As shown in Table 3, 70% of kernels are faster than their                               and provide a speedup in three cases.
+counterpart optimized on another GPU, with average speed-
+up of 1.537 for LNL-optimized kernels and 1.109 for BMG-
+optimized kernels. See Appendix F.5 for per-task results.
+                                                                                          Operation                   Initial impl.      User instructions        Speedup
+5.4. Beyond Pytorch Eager - comparison to oneDNN                                          concat(x, layer_norm(x))         X                                       1.79
+                                                                                          Matmul with relu post-op                                                 0.35
+KernelBench and follow-ups usually just use Pytorch Eager                                 MaxPool + Linear                                                         0.72
+                                                                                          Sum Reduction                                                            1.10
+and torch.compile as baselines, which is a good common                                    Softmax                                                   X              1.70
+ground but adds additional factors, like CPU overhead for                               Table 4. Speedup compared to the oneDNN C++ implementation
+routing to specific kernels of a backend library or the effec-
+tiveness of the compiled graph. To eliminate these factors
+and demonstrate the flexibility of our framework beyond
+the KernelBench format, we directly compare to the high
+
+                                                                                    8
+                          KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+5.5. Case study: Accelerating an operation of Llama 3                Data and code availability
+A common use case for kernel optimization is accelerating            Code is available at https://github.com/isl-
+LMs on given hardware, often by allowing reduced preci-              org/kernelfoundry.
+sion as long as model performance is unaffected. As a case
+study, we target an operation in the Llama 3.2 1B model,
+                                                                     References
+the rotary positional embedding function, which presents
+a bottleneck on Intel hardware. We define a custom task              Agrawal, L. A., Tan, S., Soylu, D., Ziems, N., Khare, R.,
+(see Appendix C) with the PyTorch implementation (ap-                  Opsahl-Ong, K., Singhvi, A., Shandilya, H., Ryan, M. J.,
+ply_rotary_pos_emb, combining unsqueeze + rotate-half)                Jiang, M., Potts, C., Sen, K., Dimakis, A. G., Stoica, I.,
+as the reference. Correctness is tested by comparing our               Klein, D., Zaharia, M., and Khattab, O. GEPA: Reflective
+kernel’s output to the reference output, and by verifying that         prompt evolution can outperform reinforcement learning,
+a full Llama3 model pass with our kernel yields identical re-          2025.
+sults on a simple query. KernelFoundry discovers a correct
+kernel in just two iterations and achieves a 7.9× speedup            Assumpção, H., Ferreira, D., Campos, L., and Murai, F.
+within ten iterations. This accelerates the rotary embedding           CodeEvolve: An open source evolutionary coding agent
+operation, resulting in an 8% reduction in total forward pass          for algorithm discovery and optimization. arXiv preprint
+time (from 0.413 s to 0.38 s) on a B580 Intel GPU.                     arXiv:2510.14150, 2025.
+                                                                     Baronio, C., Marsella, P., Pan, B., Guo, S., and Alberti, S.
+6. Conclusion                                                          Kevin: Multi-turn RL for generating CUDA kernels. The
+                                                                       Exploration in AI Today Workshop at ICML, 2025.
+We presented KernelFoundry, an evolutionary framework
+for GPU kernel optimization with LLMs. We combine                    Chen, J., Wu, Q., Li, B., Ma, L., Si, X., Hu, Y., Yin, S.,
+kernel-specific quality-diversity search, meta-prompting and           and Yang, J. cuPilot: A strategy-coordinated multi-agent
+parameter optimization to generate high-performing CUDA                framework for CUDA kernel evolution. arXiv preprint
+and SYCL kernels, demonstrating cross-platform applica-                arXiv:2512.16465, 2025a.
+bility and outperforming SOTA methods. Our experiments
+                                                                     Chen, T., Moreau, T., Jiang, Z., Zheng, L., Yan, E., Shen, H.,
+highlight the need for open, reproducible benchmarks and
+                                                                       Cowan, M., Wang, L., Hu, Y., Ceze, L., et al. {TVM}: An
+kernel databases to advance the field.
+                                                                       automated {End-to-End} optimizing compiler for deep
+Future work includes templated kernel generation for
+                                                                       learning. In 13th USENIX Symposium on Operating Sys-
+speedups across input ranges and tensor shapes, improved
+                                                                       tems Design and Implementation (OSDI 18), pp. 578–594,
+formal verification to eliminate reward hacking, and deeper
+                                                                       2018a.
+hardware specialization. Despite the success of prompting-
+based frameworks, it remains a promising avenue to finetune          Chen, T., Zheng, L., Yan, E., Jiang, Z., Moreau, T., Ceze,
+models, in particular through RL with verifiable rewards. As           L., Guestrin, C., and Krishnamurthy, A. Learning to opti-
+LLMs and hardware evolve, frameworks like KernelFoundry                mize tensor programs. Advances in Neural Information
+will be essential for automated, robust kernel optimization            Processing Systems, 31, 2018b.
+– enabling rapid deployment of new language models and
+fast adaptation of kernels to new hardware platforms.                Chen, W., Zhu, J., Fan, Q., Ma, Y., and Zou, A. CUDA-
+                                                                       LLM: LLMs can write efficient CUDA kernels. arXiv
+                                                                       preprint arXiv:2506.09092, 2025b.
+Impact Statement
+                                                                     Chetlur, S., Woolley, C., Vandermersch, P., Cohen, J.,
+This work advances Machine Learning and High-
+                                                                       Tran, J., Catanzaro, B., and Shelhamer, E. cudnn:
+Performance Computing through automated kernel opti-
+                                                                       Efficient primitives for deep learning. arXiv preprint
+mization. By enabling efficient cross-platform GPU kernel
+                                                                       arXiv:1410.0759, 2014.
+generation, our work aims to democratize access to high-
+performance computing across diverse hardware ecosystems             Dao, T., Fu, D., Ermon, S., Rudra, A., and Ré, C. FlashAt-
+and improve sustainability through optimized energy effi-              tention: Fast and memory-efficient exact attention with
+ciency. While automated code generation raises questions               IO-awareness. Advances in Neural Information Process-
+about code quality and security, our framework includes                ing Systems, 35:16344–16359, 2022.
+rigorous correctness validation to mitigate these concerns.
+We do not foresee specific negative societal consequences            Dong, J., Yang, Y., Liu, T., Wang, Y., Qi, F., Tarokh,
+that must be highlighted beyond those common to advances              V., Rangadurai, K., and Yang, S. STARK: Strategic
+in AI-assisted programming.                                            team of agents for refining kernels. arXiv preprint
+                                                                       arXiv:2510.16996, 2025.
+
+                                                                 9
+                         KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+Du, J., Yuan, Q., Zhang, Z., Yi, Y., Hu, J., Chen, W., Zhu,          Lei, K., Yang, H., Zhang, H., You, X., Zhang, K., Luan, Z.,
+ Y., Zheng, Q., Zou, W., Chang, X., et al. AKG kernel                  Liu, Y., and Qian, D. PRAGMA: A profiling-reasoned
+  agent: A multi-agent framework for cross-platform kernel             multi-agent framework for automatic kernel optimization.
+  synthesis. arXiv preprint arXiv:2512.23424, 2025.                    arXiv preprint arXiv:2511.06345, 2025.
+
+Fontaine, M. C. and Nikolaidis, S. Differentiable quality            Li, H., Man, K., Kanuparthy, P., Chen, H., Sun, W., Tal-
+  diversity. In Advances in Neural Information Processing              lam, S., Zhu, C., Zhu, K., and Qian, Z. TritonForge:
+  Systems, volume 34, 2021.                                            Profiling-guided framework for automated triton kernel
+                                                                       optimization. arXiv preprint arXiv:2512.09196, 2025a.
+Fontaine, M. C., Togelius, J., Nikolaidis, S., and Hoover,
+  A. K. Covariance matrix adaptation for the rapid illumi-           Li, J., Li, S., Gao, Z., Shi, Q., Li, Y., Wang, Z., Huang,
+  nation of behavior space. In Proceedings of the Genetic              J., Wang, H., Wang, J., Han, X., et al. TritonBench:
+  and Evolutionary Computation Conference, pp. 94–102.                 Benchmarking large language model capabilities for gen-
+  ACM, 2020.                                                           erating triton operators. In Findings of the Association for
+                                                                       Computational Linguistics: ACL 2025, pp. 23053–23066,
+Frigo, M. and Johnson, S. G. Fftw: An adaptive software ar-            2025b.
+  chitecture for the fft. In Proceedings of the 1998 IEEE In-
+  ternational Conference on Acoustics, Speech and Signal             Li, X., Sun, X., Wang, A., Li, J., and Shum, C. CUDA-L1:
+  Processing, ICASSP’98 (Cat. No. 98CH36181), volume 3,                Improving CUDA optimization via contrastive reinforce-
+  pp. 1381–1384. IEEE, 1998.                                           ment learning. arXiv preprint arXiv:2507.14111, 2025c.
+
+Godoy, W., Valero-Lara, P., Teranishi, K., Balaprakash, P.,          Liao, G., Qin, H., Wang, Y., Golden, A., Kuchnik, M.,
+  and Vetter, J. Evaluation of OpenAI Codex for HPC                    Yetim, Y., Ang, J. J., Fu, C., He, Y., Hsia, S., et al.
+  parallel programming models kernel generation. In Pro-               KernelEvolve: Scaling agentic kernel coding for het-
+  ceedings of the 52nd International Conference on Parallel            erogeneous AI accelerators at meta. arXiv preprint
+ Processing Workshops, pp. 136–144, 2023.                              arXiv:2512.23236, 2025.
+
+                                                                     Mendis, C., Renda, A., Amarasinghe, S., and Carbin, M.
+Intel Corporation. oneAPI deep neural network library
+                                                                      Ithemal: Accurate, portable and fast basic block through-
+  (oneDNN). https://github.com/oneapi-src/
+                                                                      put estimation using deep neural networks. In Interna-
+   oneDNN, 2016.
+                                                                      tional Conference on machine learning, pp. 4505–4515.
+Kalade, S. and Schelle, G. NPUEval: Optimizing NPU                    PMLR, 2019.
+  kernels with LLMs and open source compilers. arXiv
+                                                                     METR.   Measuring automated kernel engineering,
+  preprint arXiv:2507.14403, 2025.
+                                                                      2025.  URL https://metr.org/blog/2025-
+Keryell, R., Reyes, R., and Howes, L. Khronos sycl for                02-14-measuring-automated-kernel-
+  opencl: a tutorial. In Proceedings of the 3rd International         engineering/.
+ Workshop on OpenCL, pp. 1–1, 2015.                                  Mouret, J.-B. and Clune, J. Illuminating search spaces by
+Koza, J. R. Genetic Programming: On the Programming                   mapping elites. arXiv preprint arXiv:1504.04909, 2015.
+  of Computers by Means of Natural Selection. MIT Press,             Novikov, A., Vũ, N., Eisenberger, M., Dupont, E., Huang,
+ 1992.                                                                 P.-S., Wagner, A. Z., Shirobokov, S., Kozlovskii, B., Ruiz,
+                                                                       F. J., Mehrabian, A., et al. AlphaEvolve: A coding agent
+Lange, R. T., Prasad, A., Sun, Q., Faldor, M., Tang, Y., and
+                                                                       for scientific and algorithmic discovery. arXiv preprint
+  Ha, D. The ai cuda engineer: Agentic cuda kernel dis-
+                                                                       arXiv:2506.13131, 2025.
+  covery, optimization and composition. Technical report,
+  Technical report, Sakana AI, 02 2025, 2025a.                       NVIDIA Corporation. CUTLASS: CUDA templates for
+                                                                      linear algebra subroutines. https://github.com/
+Lange, R. T., Sun, Q., Prasad, A., Faldor, M., Tang, Y.,
+                                                                      NVIDIA/cutlass, 2017.
+  and Ha, D. Towards robust agentic CUDA kernel bench-
+  marking, verification, and optimization. arXiv preprint            Ouyang, A., Guo, S., Arora, S., Zhang, A. L., Hu, W., Ré, C.,
+  arXiv:2509.14279, 2025b.                                             and Mirhoseini, A. Kernelsseum, 2025a. URL https:
+                                                                      //scalingintelligence.stanford.edu/
+Lehman, J., Gordon, J., Jain, S., Ndousse, K., Yeh, C.,                KernelBenchLeaderboard/.
+  and Stanley, K. O. Evolution through large models. In
+  Handbook of evolutionary machine learning, pp. 331–                Ouyang, A., Guo, S., Arora, S., Zhang, A. L., Hu, W., Re,
+  366. Springer, 2023.                                                 C., and Mirhoseini, A. Kernelbench: Can llms write
+
+                                                                10
+                          KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+  efficient gpu kernels? In International Conference on                 In International Workshop on Languages and Compilers
+  Machine Learning, pp. 47356–47415. PMLR, 2025b.                       for Parallel Computing, pp. 20–32. Springer, 2023.
+
+Pugh, J. K., Soros, L. B., and Stanley, K. O. Quality di-             Wang, J., Joshi, V., Majumder, S., Chao, X., Ding, B., Liu,
+  versity: A new frontier for evolutionary computation.                Z., Brahma, P. P., Li, D., Liu, Z., and Barsoum, E. GEAK:
+  Frontiers in Robotics and AI, 3:40, 2016.                            Introducing triton kernel AI agent & evaluation bench-
+                                                                       marks. arXiv preprint arXiv:2507.23194, 2025.
+Ragan-Kelley, J., Barnes, C., Adams, A., Paris, S., Durand,
+  F., and Amarasinghe, S. Halide: a language and compiler             Wang, L.    KernelFalcon: Autonomous GPU ker-
+  for optimizing parallelism, locality, and recomputation in           nel generation via deep agents, 2025.  URL
+  image processing pipelines. Acm Sigplan Notices, 48(6):              https://pytorch.org/blog/kernelfalcon-
+  519–530, 2013.                                                       autonomous-gpu-kernel-generation-via-
+                                                                       deep-agents/.
+Romera-Paredes, B., Barekatain, M., Novikov, A., Balog,
+  M., Kumar, M. P., Dupont, E., Ruiz, F. J., Ellenberg, J. S.,        Wei, A., Sun, T., Seenichamy, Y., Song, H., Ouyang, A.,
+  Wang, P., Fawzi, O., et al. Mathematical discoveries from            Mirhoseini, A., Wang, K., and Aiken, A. Astra: A multi-
+  program search with large language models. Nature, 625               agent system for GPU kernel performance optimization.
+  (7995):468–475, 2024.                                                In NeurIPS 2025 Fourth Workshop on Deep Learning for
+                                                                       Code, 2025.
+Sereda, T., Serrino, N., and Asgar, Z. Speeding up PyTorch
+  inference on Apple devices with AI-generated Metal ker-             Wen, Y., Guo, Q., Fu, Q., Li, X., Xu, J., Tang, Y., Zhao,
+  nels, 2025. URL https://gimletlabs.ai/blog/                          Y., Hu, X., Du, Z., Li, L., et al. BabelTower: Learn-
+  ai-generated-metal-kernels.                                          ing to auto-parallelized program translation. In Inter-
+                                                                       national Conference on Machine Learning, pp. 23685–
+Sharma, A. OpenEvolve: An open source implemen-                        23700. PMLR, 2022.
+  tation of Google DeepMind’s AlphaEvolve. https:
+  //github.com/codelion/openevolve, 2025.                             Wen, Z., Zhang, Y., Li, Z., Liu, Z., Xie, L., and Zhang, T.
+                                                                       MultiKernelBench: A multi-platform benchmark for ker-
+Su, S., Sun, X., Li, X., Wang, A., Li, J., and Shum, C.                nel generation. arXiv preprint arXiv:2507.17773, 2025.
+  Cuda-l2: Surpassing cublas performance for matrix mul-
+  tiplication through reinforcement learning. arXiv preprint          Whaley, R. C., Petitet, A., and Dongarra, J. J. Automated
+  arXiv:2512.02551, 2025.                                              empirical optimizations of software and the atlas project.
+                                                                       Parallel computing, 27(1-2):3–35, 2001.
+Tariq, M. U., Jangda, A., Moreira, A., Musuvathi, M.,
+  and Sorensen, T. Peak: A performance engineering ai-                Woo, J., Zhu, S., Nie, A., Jia, Z., Wang, Y., and Park, Y.
+  assistant for gpu kernels powered by natural language                TritonRL: Training LLMs to think and code triton without
+  transformations. arXiv preprint arXiv:2512.19018, 2025.              cheating. arXiv preprint arXiv:2510.17891, 2025.
+
+TehraniJamsaz, A., Bhattacharjee, A., Chen, L., Ahmed,                Yan, M., Peng, B., Coleman, B., Chen, Z., Xie, Z., He, Z.,
+  N. K., Yazdanbakhsh, A., and Jannesari, A. CodeRosetta:               Sachdeva, N., Ye, I., Wang, W., Wang, C., et al. Pace-
+  Pushing the boundaries of unsupervised code translation               volve: Enabling long-horizon progress-aware consistent
+  for parallel programming. Advances in Neural Informa-                 evolution. arXiv preprint arXiv:2601.10657, 2026.
+  tion Processing Systems, 37:100965–100999, 2024.
+                                                                      Zaeed, M., Islam, T. Z., and Indić, V. Opal: A modular
+Tillet, P., Kung, H.-T., and Cox, D. Triton: an intermediate            framework for optimizing performance using analytics
+   language and compiler for tiled neural network computa-              and LLMs. arXiv preprint arXiv:2510.00932, 2025.
+   tions. In Proceedings of the 3rd ACM SIGPLAN Interna-
+   tional Workshop on Machine Learning and Programming                Zhang, Z., Wang, R., Li, S., Luo, Y., Hong, M., and Ding, C.
+  Languages, pp. 10–19, 2019.                                           CudaForge: An agent framework with hardware feed-
+                                                                        back for CUDA kernel optimization. arXiv preprint
+Tschand, A., Awad, M., Swann, R., Ramakrishnan, K., Ma,                 arXiv:2511.01884, 2025.
+  J., Lowery, K., Dasika, G., and Reddi, V. J. SwizzlePerf:
+  Hardware-aware LLMs for GPU kernel performance op-                  Zheng, L., Jia, C., Sun, M., Wu, Z., Yu, C. H., Haj-Ali, A.,
+  timization. arXiv preprint arXiv:2508.20258, 2025.                    Wang, Y., Yang, J., Zhuo, D., Sen, K., et al. Ansor: Gen-
+                                                                        erating {High-Performance} tensor programs for deep
+Valero-Lara, P., Huante, A., Al Lail, M., Godoy, W. F.,                 learning. In 14th USENIX symposium on operating sys-
+  Teranishi, K., Balaprakash, P., and Vetter, J. S. Comparing           tems design and implementation (OSDI 20), pp. 863–879,
+  Llama-2 and GPT-3 LLMs for HPC kernels generation.                    2020.
+
+                                                                 11
+                         KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+Zhu, X., Peng, S., Guo, J., Chen, Y., Guo, Q., Wen, Y., Qin,
+  H., Chen, R., Zhou, Q., Gao, K., et al. Qimeng-kernel:
+  Macro-thinking micro-coding paradigm for llm-based
+  high-performance gpu kernel generation. In Proceed-
+  ings of the AAAI Conference on Artificial Intelligence,
+  volume 40, pp. 29168–29176, 2026.
+Zhu, Y., Jin, T., Pruksachatkun, Y., Zhang, A., Liu, S., Cui,
+  S., Kapoor, S., Longpre, S., Meng, K., Weiss, R., et al.
+  Establishing best practices for building rigorous agentic
+  benchmarks. arXiv preprint arXiv:2507.02825, 2025.
+
+
+
+
+                                                                12
+                                       KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+A. Summary of the Related Works
+Table 5. Overview of related work on LLM-based kernel generation and optimization. Methods are grouped by approach: benchmarks,
+prompting-validation loops, multi-agent, and finetuning. Hardware is GPU unless denoted otherwise.
+ Reference                             Language                  Hardware                      Benchmark [Count]            Method                         Key Features
+                                                                                    Benchmarks
+ KernelBench (Ouyang et al., 2025b)    CUDA / Triton             NVIDIA                        KernelBench [250]            Repeated prompting             De-facto standard
+ MultiKernelBench (Wen et al., 2025)   CUDA / Pallas / AscendC   NVIDIA / TPU / NPU            KernelBench revised [285]    Prompting                      Multi-platform
+ TritonBench (Li et al., 2025b)        Triton                    NVIDIA                        TritonBench [184]            Prompting                      Triton-specific
+ NPUEval (Kalade & Schelle, 2025)      C++ AIE                   AMD NPU                       Custom [102]                 Prompting + RAG                NPU focus
+                                                                   Approaches based on inference-validation loops
+ Robust-kbench (Lange et al., 2025b)   CUDA                      NVIDIA                        KernelBench + Custom [269]   Evolve                         Robustness focus
+ cuPilot (Chen et al., 2025a)          CUDA                      NVIDIA                        KernelBench L1 [100]         Evolve                         Strategy coordination
+ KernelFalcon (Wang, 2025)             Triton                    NVIDIA                        KernelBench [250]            Repeated prompting             100% correctness
+ Opal (Zaeed et al., 2025)             CUDA / HIP                NVIDIA / AMD                  Custom [8]                   Prompting + 3 profilers        Modular profiling
+ SwizzlePerf (Tschand et al., 2025)    HIP                       AMD                           Custom [10]                  HW-aware prompting             Microarch knowledge
+ TritonForge (Li et al., 2025a)        Triton                    NVIDIA                        TritonBench [185]            Profiling-guided               Automated profiling
+ KernelEvolve (Liao et al., 2025)      Triton / CuTE             NVIDIA / AMD                  KernelBench [250]            Tree search                    Meta scaling
+ Geak (Wang et al., 2025)              Triton                    AMD                           TritonBench-revised          Prompting + Reflection         AI agent
+ PEAK (Tariq et al., 2025)             CUDA / HIP / HLSL         NVIDIA / AMD / Qualcomm       MatMul                       Natural transformations        Iterative + Modular
+                                                                              Multi-Agent Approaches
+ Astra (Wei et al., 2025)              CUDA                      NVIDIA                        Custom [3]                   Multi-agent                    Plan/Code/Test/Profile
+ CudaForge (Zhang et al., 2025)        CUDA                      NVIDIA                        KernelBench [25]             Coder + Judge                  Hardware feedback
+ STARK (Dong et al., 2025)             CUDA                      NVIDIA                        KernelBench [250]            Plan + Code + Debug            Strategic agents
+ QiMeng (Zhu et al., 2026)             Triton                    NVIDIA                        KernelBench + TritonBench    Macro/Micro coding             Two-stage thinking
+ PRAGMA (Lei et al., 2025)             Triton / C++              NVIDIA / Intel CPU            KernelBench                  Coder + Verifier + Conductor   Profiling-reasoned
+ AKG Agent (Du et al., 2025)           Triton                    NVIDIA / Ascend NPU           KernelBench L1 [100]         Coder + Designer               Cross-platform
+                                                                              Finetuning Approaches
+ Kevin (Baronio et al., 2025)          CUDA                      NVIDIA                        KernelBench [100]            Multi-turn RL                  Turn-level rewards
+ CUDA-L1 (Li et al., 2025c)            CUDA                      NVIDIA                        KernelBench [250]            Contrastive RL                 3.12× speedup
+ CUDA-L2 (Su et al., 2025)             CUDA                      NVIDIA (A100)                 HGEMM [1000]                 Multi-stage RL + NCU           Beats cuBLAS (+11%)
+ TritonRL (Woo et al., 2025)           Triton                    NVIDIA                        KernelBench [200]            SFT + GRPO                     No reward hacking
+ KernelFoundry (Ours)                  SYCL / CUDA / Triton      Intel / NVIDIA                KernelBench + Custom         MAP-Elites + Meta-prompt       QD + Parameter optim.
+
+
+
+
+B. Implementation Details
+B.1. System Configuration
+KernelFoundry is implemented in Python with the following core dependencies:
+
+    • LLM inference: OpenAI API, Anthropic API, vLLM for local models
+    • Compilation: Intel oneAPI DPC++ 2025.2, NVIDIA CUDA Toolkit 12.8, Triton 3.5
+    • Profiling: Profiling Tools Interfaces for GPU (unitrace 2.3) for SYCL, NVIDIA Nsight Compute 2025.3.0.0 for CUDA
+    • Testing: PyTorch 2.9
+
+B.2. Benchmarking kernel runtime
+In contrast to prior work, we implement several improvements in the kernel benchmarking to reduce the variance of runtime
+measurements. Our implementation proceeds as follows: First, we run a fixed number of initial trials to determine the rough
+runtime of the kernel. This initial measurement informs the number of warmup trials and main trials, which are set based on
+a minimal total time rather than a fixed amount of trials (if the kernel is slow, less warmup trials and main trials are required).
+Furthermore, we noticed that for very fast kernels, the torch.cuda.synchronize or torch.xpu.synchronize
+operation has a significant overhead. We reduce this overhead by running an inner loop within the main trials, such that
+multiple trials are executed before each synchronize.
+For all experiments, we set the minimum warmup time to 1 second, the mininum warmup iterations to 10, the inner-loop
+minimum time to 0.01 seconds, the minimum number of main iterations to 10 and the minimum runtime of the main
+performance measurement to 1s. This ensures that measured durations are comfortably larger than the timer precision and
+synchronization overhead while guaranteeing enough measurements to compute runtime statistics.
+Furthermore, we noticed that the runtime measurement of backward operations in robust-kbench has a significant over-
+head due to using torch.autograd, rather than measuring the kernel execution time directly. We found a way to
+measure the isolated runtime of the kernel which is more stable. However, for the reference we still need to measure
+
+                                                                                        13
+                         KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+torch.autograd.grad. This leads to high speedups for backward operations as can be seen in Table 7; however, this
+appeared as a minor drawback to us compared to an incorrect kernel runtime measurement.
+
+B.3. Profiler Feedback
+For correct kernels, optional profiling provides performance insights. We collect and provide the following information:
+
+  • Execution time: Wall-clock runtime
+  • Memory bandwidth: Achieved vs. theoretical peak (via unitrace or Nsight Compute)
+  • Compute utilization: ALU occupancy, instruction throughput
+  • Bottleneck identification: Memory-bound vs. compute-bound classification
+
+Profiler feedback is structured into natural language summaries (e.g., “Kernel is memory-bound at 45% of peak bandwidth.
+Consider shared memory tiling to improve data reuse.”).
+
+B.4. Hyperparameters
+Table 6 lists the default hyperparameters used in our experiments. The number of iterations depends on the experiment: For
+a fair comparison to The AI CUDA Engineer (Lange et al., 2025a), we set the number of iterations to 40 and the population
+size to 4 to align with their experimental setup. Robust-kbench (Lange et al., 2025b) sample 8 suggestions from the LLM
+in each iteration and show the results over 40 iterations, so we use the same (40 x 8) as used for SYCL kernel generation
+(Table 2). As explained in section 4, we also align the LLMs to the ones in the baseline papers. For the SYCL experiment,
+we chose to prompt a powerful language model (Claude Sonnet 4.5) in the first iteration to avoid getting trapped in a local
+minimum at the beginning. After the first iteration, we use an ensemble of GPT 5 mini and GPT 4.1 (equal weights). After
+the 40 iterations, we run 2 iterations of parameter optimization.
+
+                                    Parameter                           Value
+                                    Evolution
+                                    Max generations                     40 (*)
+                                    Population per generation           8 (*)
+                                    Selection strategy             Curiosity-driven
+                                    Archive dimensions                    4
+                                    Bins per dimension                    4
+                                    Evaluation
+                                    Warmup iterations                      10
+                                    Timing iterations                     100
+                                    Target speedup                       2.0×
+                                    Meta-prompting
+                                    Prompt update frequency      Every 10 generations
+                                    Max prompt mutations             3 per update
+                                    Prompt archive size                   16
+                                    LLM
+                                    Temperature                           0.3
+                                    Max tokens                           8000
+                                    Top-p                                  1
+Table 6. Hyperparameters for KernelFoundry. (*) number of operations, population size, and LLM model vary dependent on the
+experiment.
+
+
+C. Distributed System & Custom Task Input
+Infrastructure As shown in Figure 4, the KernelFoundry pipeline utilizes a lightweight main thread that interacts with four
+servers. The server processes can run on a single machine or on multiple remote machines in the same network.
+
+                                                            14
+                               KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+                                            Database server
+                                                                                                  Compile worker
+                                        Tasks             Kernels                                                                              NVIDIA H100
+                                                                                  Write
+                                                Write         RAG
+                                                                                                                                               NVIDIA A100
+                         Custom
+                                                                              Main thread                                Parallel execution
+                          task
+                                                                                                                        on selected hardware
+                                                                                                                                               Intel BMG 1
+                                                                    prompt                  Proposed                          e.g. BMG
+                                                                                             kernels
+    config.yaml      Test.py             kernel.sycl
+                                         <Model Code>                                                                                          Intel BMG 2
+    language: SYCL   * Reference code    // EVOLE START
+                                                                             LLM server                      Execution worker
+    gpu_arch: bmg    * Pytest tests      // EVOLVE END
+                     * Performance       <Further model                                                                                        Intel BMG 3
+                     measurement         code>
+
+
+
+                          Figure 4. Overview of the KernelFoundry infrastructure and the custom task format
+
+  1. LLM Server: Hosts the generation model (Cloud services with REST-API or local vLLM instances).
+  2. Compilation Workers: Executes compiler toolchains (DPC++, nvcc). Does not need a GPU.
+  3. Execution Workers: Run correctness tests and benchmarks on GPU nodes. Connected via a task queue ensuring
+     single-task-per-GPU isolation.
+  4. Database Server: Stores all generated kernels, evaluation results, and evolutionary state for reproducibility and
+     analysis.
+
+The LLM server, compile worker, and execution worker are connected via a load balancer and queue system and allows to
+scale the number of workers and increase parallelism.
+
+Custom task Tasks are defined by a set of files with special markers, making them highly customizable and easy to integrate
+into existing projects. A task is defined by a config file in YAML format containing hyperparameters; a python module with
+a build function and correctness and performance tests defined in the pytest framework; and a language specific file for the
+generated code. Special markers are used to define sections for the reference code, optional user instructions, and optional
+initial kernel implementations passed to the model.
+
+D. KernelBench task filtering
+We follow Lange et al. (2025b) and METR (2025) and filter out KernelBench tasks that are flawed. Lange et al. (2025b)
+propose 5 criteria: (1) small output value range, (2) small output StD, (3) small output StD across any axis, (4) small impact
+of inputs on the output, (5) baseline inefficiencies. For our experiments, we select the same task set as (Lange et al., 2025b)
+to ensure full consistency.
+However, it is worth noting that we generally believe that criterion (3) is too strict, as we did not observe issues with the
+kernels generated for such tasks, and e.g. for outputs with shape 2 along one axis the StD can naturally be low. Tasks with
+baseline inefficiencies (5) do not necessarily need to be removed either, as the comparison is still fair. Lange et al. (2025b)
+used an LLM to identify these tasks which sometimes gave wrong responses on closer inspection. Filtering according to
+criteria (1), (2) and (4) would retain 223 tasks across level 1, 2 and 3.
+The set of representative tasks (20 L1, 20 L2, see Section 4) was selected based on the following criteria:
+
+  1. Diversity: 20 tasks from level 1, 20 from level 2, covering all kind of operations (matmul, conv, conv transpose,
+     activation functions, etc.)
+
+  2. Uncompromised: We only select tasks that comply with criteria (1)-(5) by Lange et al. (2025b), i.e. tasks that are not
+     listed as “compromised tasks” in (Lange et al., 2025b) Appendix A.2 and A.3.
+
+  3. Availability of correct baseline kernels: For a fair comparison to (Lange et al., 2025a), we select only tasks for which
+     they publish a kernel as part of their Huggingface dataset, and filtering only for the ones where their fastest kernel (per
+     task) passes our correctness tests. Since our tests are more strict than the test used in (Lange et al., 2025a), 53 out of
+     the 229 kernels failed our tests.
+
+                                                                               15
+                       KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+E. Prompts
+E.1. Main prompt
+
+ You are a <language> programming expert specializing in GPU kernel optimization. Given a reference <reference-
+ language> implementation, your objective is to create a performant kernel with identical functionality. The code
+ you generate will be pasted into an existing project. Make sure to follow the existing code structure and function
+ signatures. The <language> code you generate will be saved in < kernel.cpp / kernel.cu > and loaded using
+ torch.utils.cpp_extension.load():
+ ‘‘‘load(name=task_name, sources=[<kernel.cpp / kernel.cu>]‘‘‘
+ Later, the function will be called via load(name=task_name, ...).forward and thoroughly tested.
+ Examples:
+ Here is an example of a correct <language> kernel for a given <reference-language> reference:
+ <example-reference-code>
+ <example-kernel-code>
+ Reference code / Task:
+ This is the reference <reference-language> implementation:
+ <reference-code>
+ Top performing kernel:
+ This is the best kernel tested so far (Runtime: <top-kernel-runtime>):
+ <top-kernel-code>
+ Last tested kernel:
+ Here is the last kernel we tested (Runtime: <last-kernel-runtime>):
+ <last-kernel-code>
+ Console output from running this kernel:
+ <last-kernel-log>
+ Hardware specification:
+ Your code will run on the following hardware:
+ <hardware-specs>
+ Please consider the hardware specifications when improving the code.
+ Main Instructions:
+   1. Provide a functional kernel that matches the reference implementation.
+   2. Use constructs to efficiently run the code on GPU.
+   3. Provide the complete code in a code block.
+
+ Optimization strategies:
+ <evolvable-optimization-strategies>
+ Critical Requirements:
+   1. The kernel must exactly match the reference’s functionality.
+   2. The code must compile and run properly on the GPU.
+   3. Do not cache or reuse previous results; ensure the code executes fully on each run.
+ Response Format:
+ Please structure your response as follows:
+   1. Analysis: Summarize the issues found in the previous kernel and log. Explain your proposed changes and
+      optimizations.
+   2. Code: Provide the complete, improved <language> code in code blocks:
+ ‘‘‘
+ Your code here
+ ‘‘‘
+
+
+                                                          16
+                              KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+     E.2. Templated kernels for parameter optimization
+     To guide the model towards converting parameters to template parameters which can then be tuned with our pipeline, we use
+     the following prompt and code example:
+
+       You are a <language> programming expert specializing in GPU kernel optimization. Your task is to optimize a given
+       <language> kernel.
+       Given kernel:
+       Here is the <language> kernel that we tested:
+       <Code of best generated kernel>
+       To optimize this kernel for specific hardware, please propose a templated kernel with some template parameters that
+       can be tuned. To do so, you need to write an extension for PyTorch that implements a templated <language> kernel
+       and a forward function for dispatching. Select suitable parameter options by adding them as dispatch-options in the
+       forward function.
+
+       Requirements:
+          • The kernel should be templated on suitable parameters, e.g., block size, etc.
+          • The forward_templated function should launch the kernel with the given parameter values.
+
+          • The forward function should have standard arguments corresponding to the template parameters of
+            forward_templated, and should select the correct instantiation based on the input values.
+          • The code must match the given kernel in functionality.
+          • The code should include a Pybind11 interface exposing forward.
+
+       Here is an example of a templated kernel in the correct format:
+
+                                        Listing 1. Example SYCL kernel with parameter dispatch
+ 1 #include <sycl/sycl.hpp>
+ 2 #include <torch/extension.h>
+ 3 #include <c10/xpu/XPUStream.h>
+ 4
+ 5 // Kernel name struct at namespace scope
+ 6 template <int BX, int BY>
+ 7 struct ElementwiseMulKernel {};
+ 8
+ 9 template <int BLOCK_X, int BLOCK_Y>
+10 void elementwise_mul_sycl_kernel(
+11     torch::Tensor A,
+12     torch::Tensor B,
+13     torch::Tensor C,
+14     int N,
+15     int M
+16 ) {
+17     auto a_data = A.data_ptr<float>();
+18     auto b_data = B.data_ptr<float>();
+19     auto c_data = C.data_ptr<float>();
+20
+21        sycl::queue& q = c10::xpu::getCurrentXPUStream().queue();
+22
+23        sycl::range<2> global_range(
+24            ((N + BLOCK_Y - 1) / BLOCK_Y) * BLOCK_Y,
+25            ((M + BLOCK_X - 1) / BLOCK_X) * BLOCK_X
+26        );
+27        sycl::range<2> local_range(BLOCK_Y, BLOCK_X);
+28
+29        q.submit([&](sycl::handler& cgh) {
+30            cgh.parallel_for<ElementwiseMulKernel<BLOCK_X, BLOCK_Y>>(
+
+                                                                 17
+                              KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+31                   sycl::nd_range<2>(global_range, local_range),
+32                   [=](sycl::nd_item<2> item) {
+33                       int row = item.get_global_id(0);
+34                       int col = item.get_global_id(1);
+35                       if (row < N && col < M) {
+36                           int idx = row * M + col;
+37                           c_data[idx] = a_data[idx] * b_data[idx];
+38                       }
+39                   }
+40            );
+41        }).wait();
+42   }
+43
+44 // 2. Templated forward function
+45 template <int BLOCK_X, int BLOCK_Y>
+46 torch::Tensor forward_templated(torch::Tensor A, torch::Tensor B) {
+47     int N = A.size(0);
+48     int M = A.size(1);
+49     auto C = torch::empty({N, M}, A.options());
+50     elementwise_mul_sycl_kernel<BLOCK_X, BLOCK_Y>(A, B, C, N, M);
+51     return C;
+52 }
+53
+54 // 3. Dispatcher - must have arguments corresponding to the template parameters of
+       forward_templated
+55 torch::Tensor forward(torch::Tensor A, torch::Tensor B, int block_x, int block_y) {
+56     TORCH_CHECK(A.scalar_type() == torch::kFloat, "Only float32 supported in this example"
+           );
+57     TORCH_CHECK(A.dim() == 2 && B.dim() == 2, "Only 2D tensors supported");
+58     TORCH_CHECK(A.sizes() == B.sizes(), "Input sizes must match");
+59
+60        if (block_x == 16 && block_y == 16) {
+61            return forward_templated<16, 16>(A, B);
+62        } else if (block_x == 32 && block_y == 8) {
+63            return forward_templated<32, 8>(A, B);
+64        } else if (block_x == 8 && block_y == 32) {
+65            return forward_templated<8, 32>(A, B);
+66        } else {
+67            TORCH_CHECK(false, "Unsupported block size combination");
+68        }
+69   }
+70
+71 // 4. Pybind11 interface
+72 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+73     m.def("forward", &forward, "Elementwise multiplication with block size dispatch");
+74 }
+
+
+
+
+     E.3. Example of optimization-aware prompting
+     To make optimization-aware prompting more tangible, consider the following example: A parent kernel achieved a runtime
+     of 0.021 ms. The framework identified a positive fitness gradient along the memory dimension and injected the following
+     natural-language hint into the next generation prompt: “Use register tiling: each thread computes an M×N output block in
+     registers. Apply #pragma unroll to keep intermediate values in registers and avoid spilling. Combine with shared memory
+     tiling for multi-level memory hierarchy optimization.” The child kernel acted on this hint by replacing a flat accumulator
+     array with an explicit 2×2 register tile, restructuring the inner loop to accumulate all four overlapping convolution outputs
+     simultaneously, and adding #pragma unroll across all inner loops. This yielded a runtime of 0.0195 ms, a 7% improvement.
+
+     F. Per-task results
+     F.1. Robust-kbench comparison
+
+
+
+                                                                 18
+                               KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+                                                   Robust-kbench original   Robust-kbench re-evaluated     Ours    Ours + parameter optim.
+                Operation
+                layernorm_forward                                165.678                        55.116   55.625                      55.625
+                llama_ffw                                          1.011                         1.010    1.014                       1.012
+                llama_rmsnorm_forward                              3.920                         2.911    3.529                       3.517
+                mnist_conv_relu_pool_forward                       2.790                         3.947    5.068                       5.007
+                mnist_cross_entropy_backward                       0.958                        10.388   23.905                      23.905
+                mnist_cross_entropy_forward                        1.933                         0.400    1.434                       1.389
+                mnist_linear_backward                              1.200                         9.700   22.000                      22.000
+                mnist_linear_forward                               2.517                         1.558    1.669                       1.520
+                mnist_linear_relu_backward                         1.226                        15.446   22.233                      22.233
+                mnist_linear_relu_forward                          2.494                         1.345    2.726                       2.675
+                mnist_pool_backward                                1.116                         3.354    4.761                       4.761
+                resnet_block                                       2.625                         1.205    1.325                       1.328
+                Average                                           15.622                         8.865   12.107                      12.081
+                                                   Table 7. Comparison on robust-kbench by task
+
+
+
+F.2. Comparison to AI CUDA Engineer
+
+                                                         Level   AI CUDA Engineer original   AI CUDA Engineer re-evaluated   Ours    Ours + parameter optim.
+ Operation
+ 20_LeakyReLU                                                1                       1.134                           0.621   0.910                    0.955
+ 21_Sigmoid                                                  1                       1.109                           0.554   0.805                    0.805
+ 25_Swish                                                    1                       1.562                           1.016   1.349                    1.402
+ 30_Softsign                                                 1                       2.474                           1.724   2.895                    2.895
+ 33_BatchNorm                                                1                       0.619                           0.975   1.017                    1.017
+ 44_Average_Pooling_1D                                       1                       1.238                           0.643   0.769                    0.824
+ 48_Mean_reduction_over_a_dimension                          1                       1.760                           0.567   0.887                    0.887
+ 4_Matrix_vector_multiplication_                             1                       0.939                           0.897   0.985                    0.990
+ 53_Min_reduction_over_a_dimension                           1                       2.187                           0.981   1.317                    1.317
+ 5_Matrix_scalar_multiplication                              1                       0.999                           0.999   1.003                    1.008
+ 64_conv_transposed_1D                                       1                       1.021                           0.578   1.017                    1.213
+ 67_conv_standard_1D                                         1                       1.411                           1.199   1.566                    1.576
+ 72_ConvTranspose3d_BatchNorm_AvgPool_AvgPool                1                       1.047                           1.030   0.315                    0.319
+ 76_conv_standard_1D_dilated_strided__                       1                       1.883                           1.209   1.325                    1.325
+ 7_Matmul_with_small_K_dimension_                            1                       0.670                           0.612   1.095                    1.135
+ 82_conv_depthwise_2D_square_input_square_kernel             1                       1.239                           1.530   0.794                    0.794
+ 86_conv_depthwise_separable_2D                              1                       0.808                           0.574   0.940                    0.961
+ 87_conv_pointwise_2D                                        1                       0.249                           0.499   1.000                    1.000
+ 89_cumsum                                                   1                       2.214                           1.319   1.824                    2.127
+ 99_TripletMarginLoss                                        1                       3.873                           2.570   2.278                    2.278
+ Average                                                     1                       1.422                           1.005   1.204                    1.241
+ 16_ConvTranspose2d_Mish_Add_Hardtanh_Scaling                2                       1.689                           1.684   0.466                    0.469
+ 17_Conv2d_InstanceNorm_Divide                               2                       1.786                           2.036   1.920                    2.022
+ 1_Conv2D_ReLU_BiasAdd                                       2                       1.170                           1.626   3.322                    3.444
+ 21_Conv2d_Add_Scale_Sigmoid_GroupNorm                       2                       1.786                           1.982   2.891                    2.834
+ 24_Conv3d_Min_Softmax                                       2                       1.001                           1.026   1.013                    1.013
+ 32_Conv2d_Scaling_Min                                       2                       1.767                           1.537   2.398                    2.655
+ 35_Conv2d_Subtract_HardSwish_MaxPool_Mish                   2                       1.932                           2.331   1.624                    1.669
+ 37_Matmul_Swish_Sum_GroupNorm                               2                       1.499                           1.804   1.256                    1.443
+ 46_Conv2d_Subtract_Tanh_Subtract_AvgPool                    2                       1.393                           2.333   5.560                    5.622
+ 47_Conv3d_Mish_Tanh                                         2                       1.086                           1.192   1.361                    1.379
+ 50_ConvTranspose3d_Scaling_AvgPool_BiasAdd_Scaling          2                       1.000                           1.019   3.039                    3.099
+ 59_Matmul_Swish_Scaling                                     2                       1.911                           0.954   1.412                    1.408
+ 5_ConvTranspose2d_Subtract_Tanh                             2                       1.092                           1.153   0.199                    0.200
+ 67_Conv2d_GELU_GlobalAvgPool                                2                       1.634                           2.000   1.464                    1.526
+ 70_Gemm_Sigmoid_Scaling_ResidualAdd                         2                       1.713                           0.781   1.592                    1.881
+ 73_Conv2d_BatchNorm_Scaling                                 2                       1.024                           0.924   1.739                    1.741
+ 82_Conv2d_Tanh_Scaling_BiasAdd_Max                          2                       1.999                           2.712   3.883                    3.744
+ 85_Conv2d_GroupNorm_Scale_MaxPool_Clamp                     2                       1.241                           1.322   2.037                    2.077
+ 97_Matmul_BatchNorm_BiasAdd_Divide_Swish                    2                       2.277                           1.688   1.662                    1.726
+ 99_Matmul_GELU_Softmax                                      2                       2.778                           2.020   2.183                    2.124
+ Average                                                     2                       1.589                           1.606   2.051                    2.104
+                          Table 8. Comparison to the AI CUDA Engineer (Lange et al., 2025a) by KernelBench task
+
+
+
+
+                                                                            19
+                           KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+F.3. Comparison to OpenEvolve
+
+                                                                                             Ours     OpenEvolve
+                             Operation
+                             16_ConvTranspose2d_Mish_Add_Hardtanh_Scaling                    1.786           1.792
+                             17_Conv2d_InstanceNorm_Divide                                   3.550           1.851
+                             1_Conv2D_ReLU_BiasAdd                                           2.917           3.295
+                             21_Conv2d_Add_Scale_Sigmoid_GroupNorm                           3.045           6.612
+                             24_Conv3d_Min_Softmax                                           1.207           1.211
+                             32_Conv2d_Scaling_Min                                           7.871          10.296
+                             35_Conv2d_Subtract_HardSwish_MaxPool_Mish                       1.972           1.985
+                             37_Matmul_Swish_Sum_GroupNorm                                   1.928           0.520
+                             46_Conv2d_Subtract_Tanh_Subtract_AvgPool                        5.005           3.446
+                             47_Conv3d_Mish_Tanh                                             0.834           0.747
+                             50_ConvTranspose3d_Scaling_AvgPool_BiasAdd_Scaling              1.667           1.684
+                             59_Matmul_Swish_Scaling                                         0.913           0.674
+                             5_ConvTranspose2d_Subtract_Tanh                                 1.262           1.237
+                             67_Conv2d_GELU_GlobalAvgPool                                    2.498           4.061
+                             70_Gemm_Sigmoid_Scaling_ResidualAdd                             0.615           0.767
+                             73_Conv2d_BatchNorm_Scaling                                     0.904           0.748
+                             82_Conv2d_Tanh_Scaling_BiasAdd_Max                              7.955           2.023
+                             85_Conv2d_GroupNorm_Scale_MaxPool_Clamp                         3.031           3.043
+                             97_Matmul_BatchNorm_BiasAdd_Divide_Swish                        1.441           0.471
+                             99_Matmul_GELU_Softmax                                          4.234           4.239
+                             Average                                                         2.732            2.535
+                              Table 9. Comparison to OpenEvolve (Sharma, 2025) by KernelBench task
+
+
+
+F.4. Ablation study with respect to prompt evolution and gradient guidance
+
+                                                      W/o prompt evolution   Prompt evolution (every 10)   Prompt evolution (every 2)   W/o gradient
+ Operation
+ 16_ConvTranspose2d_Mish_Add_Hardtanh_Scaling                       0.294                         1.638                        1.654          1.633
+ 17_Conv2d_InstanceNorm_Divide                                      3.249                         3.293                        1.636          2.866
+ 1_Conv2D_ReLU_BiasAdd                                              2.500                         2.015                        3.296          1.968
+ 21_Conv2d_Add_Scale_Sigmoid_GroupNorm                              3.169                         2.807                        2.810          2.144
+ 24_Conv3d_Min_Softmax                                              1.504                         1.089                        1.098          1.103
+ 32_Conv2d_Scaling_Min                                              9.541                         9.196                        6.446          8.455
+ 35_Conv2d_Subtract_HardSwish_MaxPool_Mish                          2.759                         6.831                        8.717          1.723
+ 37_Matmul_Swish_Sum_GroupNorm                                      1.452                         0.775                        1.727          1.983
+ 46_Conv2d_Subtract_Tanh_Subtract_AvgPool                           4.747                         3.592                        1.774          1.728
+ 47_Conv3d_Mish_Tanh                                                1.368                         0.649                        0.525          0.646
+ 50_ConvTranspose3d_Scaling_AvgPool_BiasAdd_Scaling                 2.617                         1.221                        2.972          1.565
+ 59_Matmul_Swish_Scaling                                            0.653                         0.656                        0.831          0.647
+ 5_ConvTranspose2d_Subtract_Tanh                                    0.111                         0.729                        1.176          0.617
+ 67_Conv2d_GELU_GlobalAvgPool                                       3.247                         3.868                        2.591          2.971
+ 70_Gemm_Sigmoid_Scaling_ResidualAdd                                0.328                         0.976                        0.692          0.660
+ 73_Conv2d_BatchNorm_Scaling                                        0.696                         1.670                        2.057          1.698
+ 82_Conv2d_Tanh_Scaling_BiasAdd_Max                                 3.661                         3.844                        4.760          4.175
+ 85_Conv2d_GroupNorm_Scale_MaxPool_Clamp                            2.159                         2.809                        2.674          3.142
+ 97_Matmul_BatchNorm_BiasAdd_Divide_Swish                           0.723                         0.462                        0.627          0.623
+ 99_Matmul_GELU_Softmax                                             5.324                         2.657                        2.787          3.208
+ Average                                                            2.505                         2.539                        2.542          2.178
+ Geometric mean                                                     1.600                         1.833                        1.944          1.695
+                          Table 10. Ablation studies with respect to prompt evolution and gradient guidance.
+
+
+
+F.5. Evaluation of hardware-awareness
+
+
+
+
+                                                                     20
+                            KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+                                                              Runtime [ms] on LNL                          Runtime [ms] on B580
+ Operation                                            Optimized on LNL Optimized on B580    hws    Optimized on LNL Optimized on B580    hws
+ 16_ConvTranspose2d_Mish_Add_Hardtanh_Scaling                   3.130              3.140   1.003             0.850              0.866   0.982
+ 17_Conv2d_InstanceNorm_Divide                                  0.269              0.401   1.491             0.090              0.071   1.268
+ 1_Conv2D_ReLU_BiasAdd                                          0.253              0.214   0.846             0.055              0.025   2.228
+ 21_Conv2d_Add_Scale_Sigmoid_GroupNorm                          0.532              0.525   0.987             0.073              0.050   1.474
+ 24_Conv3d_Min_Softmax                                          6.130              6.150   1.003             1.820              1.840   0.989
+ 32_Conv2d_Scaling_Min                                          0.088              0.454   5.142             0.041              0.040   1.010
+ 35_Conv2d_Subtract_HardSwish_MaxPool_Mish                      0.465              0.476   1.024             0.053              0.048   1.109
+ 37_Matmul_Swish_Sum_GroupNorm                                  0.075              0.110   1.473             0.033              0.055   0.608
+ 46_Conv2d_Subtract_Tanh_Subtract_AvgPool                       0.199              0.527   2.648             0.076              0.071   1.075
+ 47_Conv3d_Mish_Tanh                                            1.630              1.160   0.712             0.420              0.263   1.597
+ 50_ConvTranspose3d_Scaling_AvgPool_BiasAdd_Scaling            50.500             36.700   0.727            16.100             10.400   1.548
+ 59_Matmul_Swish_Scaling                                        0.127              0.128   1.008             0.051              0.044   1.155
+ 5_ConvTranspose2d_Subtract_Tanh                                0.959              0.977   1.019             0.199              0.196   1.015
+ 67_Conv2d_GELU_GlobalAvgPool                                   0.265              0.211   0.796             0.090              0.085   1.056
+ 70_Gemm_Sigmoid_Scaling_ResidualAdd                            0.182              0.180   0.989             0.056              0.055   1.013
+ 73_Conv2d_BatchNorm_Scaling                                    0.960              1.200   1.250             0.537              0.473   1.135
+ 82_Conv2d_Tanh_Scaling_BiasAdd_Max                             0.132              0.530   4.015             0.048              0.094   0.510
+ 85_Conv2d_GroupNorm_Scale_MaxPool_Clamp                        0.485              0.652   1.344             0.055              0.141   0.391
+ 97_Matmul_BatchNorm_BiasAdd_Divide_Swish                       0.102              0.126   1.235             0.055              0.057   0.974
+ 99_Matmul_GELU_Softmax                                         0.009              0.018   2.027             0.009              0.009   1.038
+ Average                                                        3.325              2.694   1.537             1.036              0.744   1.109
+Table 11. Crossover-experiment: Kernels are optimized in two separate runs on an Intel B580 and Intel LNl GPU, and then benchmarked
+on the respective other hardware as well. The hardware-speedup hws is the ratio of both runtimes. In most cases, the kernel optimized for
+the target GPU outperforms the kernel that was optimized on the other GPU (lower runtime on the target GPU, hws > 1)
+
+
+
+G. Results for open-source model (GPT-OSS 20B)
+For the sake of reproducibility, we provide results of running KernelFoundry with GPT-OSS 20B in Table 12. We use the
+representative subset of 20 kernels of KernelBench level 2 and prompt the model to generate SYCL kernels. Unfortunately,
+the model’s lower capabilities led to failure in generating correct kernels in 7 out of 20 cases, even after 40 iterations and
+using a population of 4 per generation. However, in the successful cases, the kernels were optimized, achieving, for instance,
+a speedup of 1.775 for operation 16 on an Intel LNL GPU.
+
+
+
+
+                                                                        21
+                          KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+                              Operation                                                        Speedup
+                              16_ConvTranspose2d_Mish_Add_Hardtanh_Scaling.py                    1.775
+                              17_Conv2d_InstanceNorm_Divide.py                                       -
+                              1_Conv2D_ReLU_BiasAdd.py                                           1.708
+                              21_Conv2d_Add_Scale_Sigmoid_GroupNorm.py                               -
+                              24_Conv3d_Min_Softmax.py                                           0.989
+                              32_Conv2d_Scaling_Min.py                                           2.106
+                              35_Conv2d_Subtract_HardSwish_MaxPool_Mish.py                       0.865
+                              37_Matmul_Swish_Sum_GroupNorm.py                                   0.043
+                              46_Conv2d_Subtract_Tanh_Subtract_AvgPool.py                        1.576
+                              47_Conv3d_Mish_Tanh.py                                             0.304
+                              50_ConvTranspose3d_Scaling_AvgPool_BiasAdd_Scaling.py                  -
+                              5_ConvTranspose2d_Subtract_Tanh.py                                 1.223
+                              59_Matmul_Swish_Scaling.py                                             -
+                              67_Conv2d_GELU_GlobalAvgPool.py                                    0.714
+                              70_Gemm_Sigmoid_Scaling_ResidualAdd.py                                 -
+                              73_Conv2d_BatchNorm_Scaling.py                                     0.031
+                              82_Conv2d_Tanh_Scaling_BiasAdd_Max.py                              1.085
+                              85_Conv2d_GroupNorm_Scale_MaxPool_Clamp.py                             -
+                              97_Matmul_BatchNorm_BiasAdd_Divide_Swish.py                        0.069
+                              99_Matmul_GELU_Softmax.py                                              -
+                                          Table 12. Results for GPT-OSS for reproducibility.
+
+
+
+H. Convergence curves
+Figure 5 shows convergence over trials corresponding to the heatmap in Figure 3, but reports the best speedup per iteration
+rather than the cumulative best. This reveals that some iterations are more exploratory, yielding lower speedups as the system
+searches broader regions of the solution space. Figure 6 presents two examples of convergence behavior when scaling to
+100 iterations. Even after 80 iterations, KernelFoundry continues to discover higher-performing kernels, particularly when
+using meta-prompting.
+
+
+
+
+                                                   Figure 5. Speedup per iteration
+
+
+I. Cost estimation
+We measured token usage for five KernelBench level 2 problems using the same experimental configuration as Table 1 (40
+iterations, 4 branches, o3-mini). Average token consumption per kernel was 11,102 input tokens and 5,377 output tokens.
+Using OpenAI’s pricing model (o3-mini: $1.10 per 1M input tokens, $4.40 per 1M output tokens), the cost to generate 160
+kernels (40 iterations × 4 branches) amounts to approximately $5.74 per kernel. With more recent models (gpt-5.4), costs
+increase to $17.34 per kernel. These costs are comparable to related work: robust-kbench reports $5 API cost per kernel,
+while METR demonstrates convergence with costs up to $20 per kernel for o3-mini. Higher costs are justified when tools
+substantially reduce manual engineering effort.
+
+                                                                 22
+                           KernelFoundry: Hardware-Aware Evolutionary GPU Kernel Optimization
+
+
+
+
+Figure 6. Convergence of the cumulative speedup over 100 iterations, shown for two examples, with and without prompt evolution
+activated.
+
+
+J. Qualitative analysis of prompt evolution
+To better understand how prompts evolve during the training process, we analyzed the changes in prompts generated
+across training iterations. Figure 7 visualizes pairwise similarities between prompts generated at different training steps for
+randomly selected problems, computed using difflib’s SequenceMatcher.
+The analysis reveals distinct patterns in prompt evolution. While prompts change substantially for some problems, others
+exhibit clustering behavior where prompts remain similar across multiple iterations. Notably, we observe recurring patterns,
+with similarities appearing between prompts generated early in training and those generated substantially later, suggesting
+convergence toward stable prompt structures.
+Manual inspection indicates that the “optimization strategies” and “common pitfalls” sections undergo the most frequent
+modifications, while “optimization philosophy” and “analysis guidance” remain relatively stable (see Section 3.5). Observed
+additions to prompts include specific anti-patterns and their fixes, such as “Reinterpreting host pointers to vector types
+inside kernels is unsafe unless the pointer is device-USM and properly aligned. Anti-pattern seen in generated code
+reinterpret_castsycl::float4*(conv_out_ptr)[i]. Fix: . . . ”. Furthermore, additions include context-
+aware recommendations such as “Use direct convolution with shared memory when kernel sizes are small (3×3, 5×5)
+and memory reuse within a tile is high”. These findings suggest that the training process effectively learns to refine
+domain-specific guidance based on problem characteristics.
+
+
+
+
+       Figure 7. Prompt similarity (of evolvable prompt regions) between iterations. Prompts are modified but patterns reoccur.
+
+
+                                                                 23
+

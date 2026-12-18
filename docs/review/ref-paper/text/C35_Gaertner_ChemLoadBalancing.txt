@@ -1,0 +1,766 @@
+                                                              Computer Physics Communications 305 (2024) 109322
+
+
+                                                                     Contents lists available at ScienceDirect
+
+
+                                                       Computer Physics Communications
+                                                             journal homepage: www.elsevier.com/locate/cpc
+
+
+Computational Physics
+
+A chemistry load balancing model for OpenFOAM ✩
+Jan Wilhelm Gärtner ∗ , Ali Shamooni, Thorsten Zirwes, Andreas Kronenburg
+Institute for Combustion Technology, University of Stuttgart, Pfaﬀenwaldring 31, 70569 Stuttgart, Germany
+
+
+
+
+A R T I C L E             I N F O                           A B S T R A C T
+
+Dataset link: https://github.com/ITV-                       Eﬃcient simulation tools are crucial for studying complex systems such as reacting ﬂows where computational
+Stuttgart/loadBalancedChemistryModel                        costs of computing chemical reaction rates can vastly exceed the costs for the integration of the convective
+                                                            and diﬀusive transport terms. Load imbalance in parallel computing poses a signiﬁcant challenge for massively
+Keywords:
+OpenFOAM                                                    parallel reacting ﬂow simulations. In response, a novel load balancing library has been developed to enhance
+Load balancing                                              OpenFOAM’s solver performance in parallel environments. This library seamlessly integrates with OpenFOAM,
+Combustion                                                  oﬀering ease of use and applicability to any OpenFOAM reacting solver incorporating ﬁnite-rate chemistry. In
+TDAC                                                        addition, it supports the standard and the dynamic adaptive chemistry model (TDAC) of OpenFOAM.
+Finite-rate chemistry                                       The newly developed load-balanced standard and TDAC models address signiﬁcant load imbalances by
+                                                            exchanging information between processes via MPI calls and tracking ODE solution times on a cell level.
+                                                            The TDAC model introduces dual tables on each core and enables immediate addition of computed solutions,
+                                                            enhancing computational eﬃciency. Validation on various test cases, including simulations on the HLRS Hawk
+                                                            supercomputer with up to 8000 cores, conﬁrms identical results compared to the original unbalanced models,
+                                                            with notable speed-up factors of up to 6 for the standard and 5 for the TDAC model. Despite non-linear scaling at
+                                                            lower cell count per processor, load-balanced models consistently outperform unbalanced counterparts, making
+                                                            them the preferred choice for reacting ﬂow simulations in OpenFOAM.
+
+
+
+
+1. Introduction                                                                                   ical kinetics are ascertainable [28]. However, this information is rarely
+                                                                                                  available or, in the cases of an advancing ﬂame front, a pulsating ﬂame
+    Eﬃcient Computational Fluid Dynamics (CFD) simulation tools are                               or an ignition study, not applicable. Consequently, load balancing tech-
+essential for studying complex systems such as reacting ﬂows in applica-                          niques leveraging Message Passing Interface (MPI) to eﬃciently redis-
+tion of engineering interest. High-ﬁdelity numerical simulations of reac-                         tribute cell level computations from heavily burdened cores to those
+tive systems usually involve detailed chemical kinetics with hundreds of                          with lighter computational loads have been proposed [30,28,23,17].
+chemical species and thousands of elementary reactions, and numerical                             Although these approaches demonstrate notable acceleration, the avail-
+integration of reaction rates is computationally very demanding. This                             able open-source implementations either lack versatility due to tight
+results in the computational cost of chemistry-related computations of-                           integration with the bespoke solvers or remain untested in massively
+ten being magnitudes larger than that of solving the transport equations.
+                                                                                                  parallel simulations spanning thousands of cores.
+While modern CFD codes utilize parallel computation quite eﬃciently,
+                                                                                                      Addressing these challenges, we present a novel load balancing li-
+the commonly used approach of domain decomposition leads to a high
+                                                                                                  brary designed to improve the performance of OpenFOAM chemistry
+load imbalance in reacting solvers [28]. This is mostly due to the typ-
+ically rather conﬁned locations of a ﬂame where reaction occurs. This                             models within parallel computing environments. This library oﬀers a
+leads to large inhomogeneities in terms of requirements on the chemistry                          robust solution that can seamlessly integrate with the default structure
+solver, as outside of the ﬂame equilibrium conditions or non-ﬂammable                             of OpenFOAM, providing eﬃcient means to mitigate computational load
+mixtures prevail and computing times will be negligible.                                          imbalances. Key advantages of this library are its ease of use and general
+    One eﬀective strategy to alleviate load imbalances involves custom                            applicability for any OpenFOAM solver which requires chemical kinetics
+domain decomposition, particularly when the spatial dynamics of chem-                             integration. Moreover, it extends support not only to the standard chem-
+
+
+ ✩
+   The review of this paper was arranged by Prof. Andrew Hazel.
+ * Corresponding author.
+   E-mail address: jan-wilhelm.gaertner@itv.uni-stuttgart.de (J.W. Gärtner).
+
+https://doi.org/10.1016/j.cpc.2024.109322
+Received 9 April 2024; Received in revised form 3 July 2024; Accepted 15 July 2024
+Available online 18 July 2024
+0010-4655/© 2024 The Author(s). Published by Elsevier B.V. This is an open access article under the CC BY license (http://creativecommons.org/licenses/by/4.0/).
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                     Computer Physics Communications 305 (2024) 109322
+
+
+istry model of OpenFOAM but also to advanced methodologies such as
+in-situ adaptive tabulation and dynamic adaptive chemistry (TDAC) [7].
+    To validate the eﬃcacy of the novel load-balanced standard and
+TDAC chemistry models, we conduct simulations across three distinct
+test cases encompassing a spectrum of scenarios ranging from small-
+scale cases with extensive reaction mechanisms on a single node to
+large-scale simulations featuring small and large reaction mechanisms.
+In addition, the strong scaling behavior of the two models is investi-
+gated on the super-computer Hawk at the HLRS in Stuttgart using up to
+64 nodes and 8192 cores.
+    The remainder of this paper is organized as follows: Section 2 pro-
+vides a comprehensive exposition of the load-balanced standard and
+TDAC algorithms within OpenFOAM and their implementation details.
+Subsequently, Sec. 3 presents the validation and scaling analyses of the
+                                                                                Fig. 1. Sketch of load balancing to solve chemical reactions for diﬀerent pro-
+chemistry models across the three test cases.
+                                                                                cesses and their overheads. Here, the load of the ﬁrst process is distributed to
+                                                                                the other three to achieve an equal load for all four processes.
+2. Load balancing algorithm
+
+                                                                                 6. Update the total computational load on each process as the sum of
+    Reactive simulations with ﬁnite-rate chemistry integration often suf-
+                                                                                    all computational cells (including the ones sent to other processes).
+fer from high load imbalance due to varying computational demands
+across computational cells, driven by factors such as temperature, pres-
+                                                                                This approach, which was proposed in Shamooni et al. [26] is straight-
+sure, and species composition. Unlike solving the transport and con-
+                                                                                forward, and similar to the one employed in the published DLBFoam
+servation equations, which exhibit uniform computational loads per
+                                                                                solver [28].
+cell and scale linearly with the cell count, solving ordinary diﬀeren-
+                                                                                    One critical challenge of this approach lies in the inter-processor
+tial equations (ODEs) for reactive simulations presents disparities. To
+                                                                                MPI communication. In the load-balanced standard chemistry model,
+achieve load balancing for reactive simulations, the computational time
+                                                                                MPI communication occurs in three instances, see Fig. 2. The ﬁrst oc-
+required for each cell must be known. Once this information is avail-
+                                                                                currence is when the load imbalance is calculated and all processes
+able, cells can be distributed among the MPI processes to ensure equal
+                                                                                need to know about the computational load on all others, necessitat-
+computational loads. While various methods exist for load balancing,
+                                                                                ing an all-to-all communication. The two other MPI communications are
+such as mesh decomposition adjustments and cell redistribution, these
+                                                                                required for sending/receiving the cell list for computation and the sub-
+can signiﬁcantly impact solving the primary partial diﬀerential trans-
+                                                                                sequent reversed “send and receive” once they have been computed. In
+port equations (PDEs) and exacerbate computational overhead. Thus,
+                                                                                OpenFOAM, the required exchange of the computational load of all pro-
+we adopt a lightweight approach: selectively transmitting essential cell
+                                                                                cesses can be achieved by built-in gather and scatter functions. For the
+information for ODE integration to other processes and receiving com-
+                                                                                exchange of the cell lists between individual processes, the cells to send
+puted results.
+                                                                                are streamed to a char array, which is then sent and received using MPI
+    OpenFOAM provides two distinct methods to solve the chemistry re-
+                                                                                commands. OpenFOAM provides a native solution called Pstream-
+action rates. The ﬁrst model is called the standard model, solving the
+                                                                                Buffers for this task. However, despite the idea of sending the buﬀers
+ODEs sequentially for each cell. In addition, OpenFOAM provides a sec-
+                                                                                to distinct processes, the PstreamBuffers class requires an all-to-all
+ond model which uses a combined tabulation and reduction algorithm
+                                                                                communication to exchange the buﬀer sizes prior to sending and receiv-
+with in-situ adaptive tabulation and dynamic adaptive chemistry, the
+                                                                                ing. This step is required as the PstreamBuffers class does not know
+so-called TDAC model [7–10]. Note that OpenFOAM uses the syntax of
+                                                                                which processor sends and receives data prior to this step. Although the
+processors to refer to the MPI processes of a simulation. However, in
+                                                                                size exchange process involves merely a few hundred bytes, the all-to-
+this paper we use the term “process” to refer to a single running entity
+                                                                                all communication emerges as a bottleneck, particularly once multiple
+of a program, corresponding to a single MPI rank.
+                                                                                nodes are used. For instance, in scenarios involving approximately 4000
+                                                                                cores, the exchange of buﬀer sizes alone consumes over 30% of compu-
+2.1. Standard chemistry model                                                   tational time, dwarﬁng the actual buﬀer exchange, which accounts for
+                                                                                less than 1%.1
+    In the standard chemistry model of OpenFOAM, ODEs are solved se-                In the case of the load-balanced chemistry model the connection of
+quentially in each cell. The adaptive ODE solvers tend to use sub-steps         sending and receiving processes is known from the computational load
+for the solution procedure, and the number of sub-steps is dependent            calculation. Therefore, we propose a novel point-to-point buﬀer class
+on the local stiﬀness of the ODE system. This causes a high computa-            which uses this information to circumvent the all-to-all MPI calls and
+tional load in regions with high reactivity, such as ﬂame fronts. These         only exchanges the buﬀers and their sizes with the set send and receive
+regions, however, typically comprise a low fraction of the total simu-          processor IDs.
+lation domain. Therefore, a high load imbalance is generated at each                The importance of this novel process-to-process communication ap-
+time step/iteration over the course of the simulation. Here, we propose         proach is shown in Fig. 3, which depicts the mean CPU time required
+a load-balanced algorithm comprising the following steps:                       on all processes to solve the ODEs for varying intervals of updating the
+                                                                                computational load balance for a case of premixed combustion with a
+ 1. Determine the load imbalance of the processes and calculate the             moving ﬂame front run on 32 nodes (4096 cores). If the computational
+    percentage of CPU time to be sent to one or multiple processes to           load is updated in each iteration, the mean and maximum CPU time
+    achieve an equal load, see Fig. 1.                                          required to solve the ODEs are much higher than updating the compu-
+ 2. Determine the cell lists based on the individual cell CPU time to           tational load every 50th step. However, for the other extreme, when
+    send to or receive from other processes.                                    the computational load is only set once and never updated, the load
+ 3. Send and receive the cell information required to solve the ODEs
+ 4. Solve the ODEs for all local and received cells.
+                                                                                 1
+ 5. Send the computed results back to the original processes.                        MPI performance and load balance measured with ScoreP, see here.
+
+                                                                            2
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                        Computer Physics Communications 305 (2024) 109322
+
+
+                                                                                     is generated among these partitions. Moreover, the partitioning requires
+                                                                                     prior knowledge of the load distribution, e.g., where the ﬂame is located,
+                                                                                     which is not applicable in scenarios where the load has an unsteady
+                                                                                     nature e.g. in ﬂame propagation simulations where the ﬂame front en-
+                                                                                     ters/exits process boundaries during the simulation period. Here, we
+                                                                                     propose an alternative distribution strategy to avoid costly all-to-all
+                                                                                     communications which is suitable for both stationary and transient load
+                                                                                     scenarios by adapting the algorithm explained in the previous section
+                                                                                     to the TDAC environment.
+                                                                                         First, the load-balanced TDAC model checks if the solution for the
+                                                                                     local cells can be retrieved from the table. Cells for which the solution
+                                                                                     could not be found in the table are then ﬂagged for computation. The
+                                                                                     computational load imbalance is computed, and the amount of CPU time
+                                                                                     to be sent to other processes is set. Following this, the cells are added to
+                                                                                     the list of cells to send until the CPU time determined in the previous step
+                                                                                     is reached. However, in contrast to the load-balanced standard model,
+                                                                                     not only the computational time to solve the ODE is considered, but also
+                                                                                     the time required to add the new solution to the table. Considering the
+                                                                                     time to add the solution to the table is important. Depending on the
+                                                                                     reaction mechanism and table settings, this can be of the order of the
+                                                                                     time to solve the ODE itself. Now, the cell data is sent to the processes
+                                                                                     for computation using the novel point-to-point buﬀer presented in the
+                                                                                     previous section. The ODEs for the local and remote cells are then solved
+Fig. 2. Flow chart of the load balanced chemistry model for the standard chem-       on each MPI rank. Hereby, the solution of the ODE is added to the table
+istry model of OpenFOAM, using the novel point-to-point buﬀer.                       directly after computing a cell. This has the advantage that subsequent
+                                                                                     cells can potentially use the previously computed solution. However,
+imbalance increases over time as the ﬂame front moves from one pro-                  the load-balanced algorithm uses two tables, one for the local cells and
+cessor to the next, requiring an update of the load balancing. At the                one for cells received from other processes. The reasoning is that the
+time of writing, the proposed library allows the user to set the update              local cells are closer to the solution space, allowing for a more eﬃcient
+frequency, which needs to be adjusted to the given case. However, fu-                table, whereas the remote cells may be located far away in the solution
+ture work shall include an automatic update frequency detection based                space. Once all cells are computed, the solution of the remote cells is
+on the current load imbalance.                                                       sent back to the original process. As a ﬁnal step, the local tables have
+                                                                                     to be updated with the remotely calculated solution, and the CPU time
+2.2. TDAC chemistry model                                                            required to solve and add the cells to the table is updated. This process
+                                                                                     is also visualized in the ﬂow chart of Fig. 5.
+    The in-situ adaptive tabulation (ISAT) [25] is a storage-retrieval al-               The importance of storing the received cell solution in a table dur-
+gorithm which stores the ODE solutions and the data needed to retrieve               ing computation is shown in Fig. 6 depicting the speed-up for the new
+them in memory and reuses them during the simulation. When com-                      load-balanced model as presented above for the standard counterﬂow
+bined with on-the-ﬂy kinetics reduction algorithms such as dynamic                   ﬂame case of the OpenFOAM tutorial. For comparison, the orange line
+adaptive chemistry (DAC) [21], the computational cost of ODE inte-                   provides the speed-up for cases where the table is not updated by the
+grations in reactive solvers can be signiﬁcantly reduced [7–10]. Since               solution received from the remotely computed chemistry integration.
+the previously computed results can be retrieved from the table and do               The results show clearly how the performance of the model deteriorates
+not need to be recomputed, the computational load for the chemistry                  if the received cells are only computed but the solution is not stored
+solution is signiﬁcantly reduced. However, it can also introduce signiﬁ-             in the table of the computing process. For more than 5000 cells per
+cant load imbalance, as solutions within the reaction zone typically need            core, the load-balanced TDAC model, without adding the received cell
+to be recomputed whereas results outside the reaction zone can be re-                solution to it’s own table, performs worse than the unbalanced TDAC
+trieved from the table. A distribution of the computational load can be
+                                                                                     model.
+split up into retrieving results from the table, solving the ODE, and stor-
+ing in the table. This is displayed in Fig. 4 for the jet in hot co-ﬂow DLR
+burner test case of the exaFOAM benchmark set with 11 million cells                  2.3. Compilation and usage of the load-balanced chemistry models
+run on 64 cores.
+    Attempts have been made by designing parallel ISAT strategies to
+circumvent the above described issue [22,15,16]. These include ran-                      A key advantage of the new library is that it is not tied to any spe-
+dom and uniform distribution of ODE solution tasks among all the                     ciﬁc solver of OpenFOAM so that it can be dynamically selected for
+processes (URAN) [22], the URAN distribution but among user-deﬁned                   any OpenFOAM solver that uses a chemistry model. To use the load-
+process groups/partitions (P-URAN) [15,16], and preferential distribu-               balanced chemistry model, the user has to compile the library with the
+tion (PREF) where tasks are preferentially distributed among processes               OpenFOAM compilation framework, called wmake. Once the library has
+that have already seen/not seen the data during the previous/current                 been compiled, it can be selected in the chemistryProperties ﬁle by set-
+step [22]. Apart from the fact that these strategies are not available in            ting the method of the chemistry type to load-balanced. In addition, the
+OpenFOAM, it has been already shown in a relatively large SandiaD                    user has the option to set the iteration count to update the load balance.
+ﬂame simulation with particle methods using a 16 species chemical                    Listing 1 gives a typical dictionary entry. The library, unit-tests and in-
+mechanism on 1024 cores that URAN and PREF are not eﬃcient enough,                   structions for compilation are publicly available at https://github.com/
+mainly due to the required high communication times [15]. Further,                   ITV-Stuttgart/loadBalancedChemistryModel. Further, a static version of
+while the P-URAN strategy attempts to reduce the communication times                 the code is available at the data repository of the University of Stuttgart
+by restricting the communications among process groups, an imbalance                 (DaRUS) at https://doi.org/10.18419/darus-4121.
+
+                                                                                 3
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                            Computer Physics Communications 305 (2024) 109322
+
+
+
+
+Fig. 3. Mean computational load on all processes for each time step for a case involving a propagating ﬂame front (Case B in Sec. 3) with varying computational
+load update frequencies. The minimum and maximum time required to solve the reaction sub-step on all processes are marked by the shaded area. The maximum
+time of all processes is the determining factor for overall computational speed of the solver and is marked by a gray line.
+
+
+
+
+Fig. 4. Load distribution for TDAC computation of the JHC DLR burner case, run
+on 64 cores. The bars denote the unbalanced time required to retrieve, solve, and
+store the ODE solution for each process. The black dashed line marks the MPI
+wait-all required to compute the computational load, see Fig. 5. The black point-
+dashed line is the total load-balanced time for each process, and the blue solid
+line marks the mean value of the total time of all processes. (For interpretation
+of the colors in the ﬁgure(s), the reader is referred to the web version of this
+article.)
+
+
+  1        chemistryType
+  2        {
+  3            solver                  ode;
+  4            method            LoadBalancedStandardChemistryModel;
+  5            //or
+  6            method            LoadBalancedTDAC;
+  7        }
+  8
+  9        LoadBalancedTDACCoeffs
+ 10        {
+ 11            updateIter 10; // update the load balancing
+ 12            // distribution every 10 iterations
+ 13        }
+
+             Listing 1: Example chemistryProperties dictionary.
+
+3. Test cases
+
+    The new load-balanced standard and TDAC models are applied to
+three test cases. All test cases involve detailed (but of variable size)
+ﬁnte-rate chemical kinetics which is the main bottleneck in the solu-
+tion algorithm as described in the previous section. The ﬁrst test case is
+the 2D counterﬂow ﬂame test case from the OpenFOAM tutorial and
+is examined in Sec. 3.1. This test case features a small mesh and a
+large chemistry mechanism, where the time needed for chemistry in-
+tegration accounts for a large portion of the total computational load
+of each solution step. To simulate large-scale reactive ﬂows, the de-                   Fig. 5. Flow chart of the standard load-balanced chemistry model and the TDAC
+veloped load-balanced algorithms have to scale up to several thousand                   load-balanced chemistry model.
+cores to allow the use of HPC resources. To examine the behavior of the
+
+                                                                                    4
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                      Computer Physics Communications 305 (2024) 109322
+
+
+
+
+                                                                                            Fig. 7. Sketch of the 2D counterﬂow ﬂame domain setup.
+Fig. 6. Comparison of the speed-up of the load-balanced TDAC model for the
+counterﬂow ﬂame case of the OpenFOAM tutorial decomposed for 64 cores. The
+blue line denotes the new load-balanced model and the orange line the load-
+balanced model with the modiﬁcation of not adding the received cells to the
+table. The black dashed line marks a no speed-up compared to the unbalanced
+TDAC model.
+
+solver under HPC relevant conditions, two further test cases are investi-
+gated on the supercomputer Hawk at the HLRS in Stuttgart. The second
+case examined in Sec. 3.2 is a Large Eddy Simulation (LES) of an H2 -air
+ﬂame acceleration in an obstructed channel [11]. The test case accounts
+for a large mesh, small chemical mechanism. The unsteady character-
+istic of the evolving ﬂame, which causes the load to constantly move
+among the individual process domains, makes the case a challenging
+test for any load balancing algorithm. The ﬁnal test case which will be
+investigated in Sec. 3.3 is a 3D LES of the DLR jet-in-hot-coﬂow (JHC)
+[4,3,12] conﬁguration listed among Grand Challenges in the exaFoam                Fig. 8. Line plot along the y-axis of the counterﬂow ﬂame. To distinguish be-
+project [1]. The test case constitutes a large mesh and a large chemi-            tween the four data sets, the reference solution of the unbalanced methods uses
+cal mechanism, which is typical for engineering relevant applications.            half-ﬁlled diamond markers, whereas the load-balanced methods use lines with-
+In the following these three cases are investigated and the scaling be-           out a marker. Further, note that only every 8th data point is marked with a
+havior and speed-up for the load-balanced standard and TDAC models                marker to allow visibility of the other data sets.
+are reported. The scaling behavior always compares the scaling of the
+chemistry solution only; thus, it does not consider the parts that are            setup consists of a 2D slice with opposing oxidizer and fuel inlets with a
+unaﬀected by the load-balancing algorithm, such as solving the trans-             ﬂow velocity of 0.1 m∕s, creating a stable ﬂame front in the center of the
+port equations for momentum and energy. Hence, settings such as the               domain, see Fig. 7. The simplicity of the 2D setup with no turbulence
+ODE solver and its tolerances will not directly aﬀect the load balancing,         allows to scale up the original base mesh of 4000 cells to investigate
+except for slightly shifting the balance of compute vs. communication             the eﬀect of the number of cells per core on the solution, similar to a
+times. However, they aﬀect the solver’s overall scaling. If the ODE toler-        weak-scaling test. The standard reactingFoam solver of OpenFOAM is
+ances are set very low, e.g., to 1E-15, the computational eﬀort to solve          then used with an adaptation to report the total time required to solve
+the chemistry increases; hence, the overall share of the chemistry solu-          the ODEs for each process.
+tion on the total run-time of the solver increases as well. In contrast, if           In this section, the load-balanced standard and TDAC chemistry mod-
+lower accuracies in the ODE integration are acceptable and the toler-             els are tested on a single node equipped with two AMD Epyc 7543
+ances are set very high, e.g., 1E-3, the computational eﬀort decreases,           processors, each with 32 cores. All investigated cases are decomposed
+which will lead to a reduction of the chemistry share of the overall run-         into 64 domains using the scotch mesh decomposition algorithm. Ex-
+time of the solver. As only the load of the chemistry can be balanced, the        cept for the chemistry model, all other settings are kept as given by the
+maximum performance increase of a solver is limited by the share of the           tutorial.
+chemistry load and thus case dependent. Therefore, we kept the oﬃcial
+ODE settings for each case. For the counterﬂow case, the settings are             3.1.2. Model validation
+kept the same as those provided by the oﬃcial OpenFOAM tutorial. The                  To validate the novel load-balanced standard and TDAC models, the
+ODE tolerances of the “ﬂame propagation and acceleration” case are the            temperature, fuel (CH4 ) mass fraction, heat release, and OH mass frac-
+highest tolerances that can be used with the Rosenbrock34 ODE solver,             tion ﬁelds are sampled along the y-axis of the domain and compared to
+which gives an acceptable agreement with the reference case [11]. The             the standard OpenFOAM models without load balancing. The results are
+settings for the “DLR JHC burner” case are the ones set in the exaFoam            depicted in Fig. 8 and show no deviation between the diﬀerent models,
+benchmark set [1].                                                                proving that the load-balanced models return the correct chemical reac-
+                                                                                  tion rates. In addition to this test, the library is equipped with a unit-test
+3.1. 2D counterﬂow ﬂame                                                           framework that checks the calculation of the reaction rate for a single
+                                                                                  time step and compares it to the standard OpenFOAM models. The ad-
+3.1.1. The case description                                                       vantage of the unit tests is that they can be executed within seconds,
+   The ﬁrst test case investigated is the 2D methane-air counterﬂow               allowing frequent execution during the code development.
+ﬂame from OpenFOAM tutorials. It employs the GRI chemical mecha-
+nism comprising 53 species and 325 reactions [2]. The computational               3.1.3. Standard chemistry model
+load predominantly arises from solving the ODEs for the chemical source              The performance of the load-balanced standard chemistry model is
+terms, accounting for over 90% of the computational time. The case                compared with the default unbalanced standard chemistry model in this
+
+                                                                              5
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                      Computer Physics Communications 305 (2024) 109322
+
+
+
+
+Fig. 9. 2D counterﬂow case using a single node with 64-cores: (a) speed-up of the load-balanced standard chemistry model. (b) The required CPU time to solve the
+ODEs in the reaction sub-step per time step for the unbalanced and load-balanced standard chemistry models. The error bars denote the minimum and maximum
+time required to solve the ODEs over all 64 processes.
+
+
+sub-section. Note that in the standard chemistry model no tabulation/re-           the total computational time required to solve the chemical reaction is
+duction is performed. An additional comparison to the DLBFoam [28]                 signiﬁcantly reduced.
+can be found in Appendix A. Fig. 9a shows the speed-up gained by en-                    The speed-up of the load-balanced TDAC model is plotted in Fig. 10a.
+abling the load balancing algorithm compared to the unbalanced model               It can be seen that a speed-up factor of about 1.6 can be obtained for this
+versus the number of cells per core. The speed-up by enabling the load             case as well. However, compared to the load-balanced standard chem-
+balancing algorithm is deﬁned by                                                   istry model, the overall speed-up is lower. This is not surprising as the
+       𝑡                                                                           solution can now be retrieved from the table for the majority of the
+SPLB = unbalanced ,                                                      (1)       cells. Hence, a minor fraction of the cells requires direct chemistry inte-
+         𝑡LB
+                                                                                   gration, which signiﬁcantly decreases the load required to be balanced.
+where SPLB is the speed-up by enabling the load balancing algorithm,               This can be observed by comparing the mean, minimum, and maximum
+𝑡unbalanced is the average CPU time per time step to solve the chemistry           time on all processes to solve the ODEs shown in Fig. 10b with the cor-
+reaction mechanism of the unbalanced model and 𝑡LB is the one of the               responding results in Fig. 9b. While this is an unfavorable condition for
+load-balanced model. It can be seen that over the entire investigated              the load-balancing algorithm, it is shown that the load-balanced TDAC
+range, a speed-up factor above 5.5 is achieved. Note that here and for             still achieves a computational gain.
+the following test cases, only the scaling of the chemistry solution sub-               As mentioned before, it can be seen in Fig. 10b that the mean time
+step is analyzed. We chose this approach to exclude the eﬀect of solving           over all processes of the load-balanced model is higher than for the
+the PDEs and all auxiliary functions that are highly dependent on the              standard TDAC model. However, for the performance of the chemistry
+selected solver and the speciﬁcs of the setup and ﬂow conﬁguration.                model, only the maximum time of all processes is important, as the sub-
+    To reiterate, starting from the base mesh of 4000 cells, the mesh is           sequent solution of the convective and diﬀusive terms in the PDEs can
+increased in each step by multiplying the number of cells in the x and             only start once all processes have ﬁnished. Further, a larger spread of
+y axis by a scaling factor. This factor starts from 1.0, retaining the base        the minimum and maximum times of all processes is observed for the
+mesh resolution, and is then increased by a counter of 1.0 in each step.           load-balanced model compared to the load-balanced standard chemistry
+The number of cores is, however, kept constant throughout.                         model presented in Fig. 9b. This larger spread is caused by the chal-
+    The load imbalance is visualized in Fig. 9b, showing the mean, min-            lenge of determining the computational load required to solve the ODEs.
+imum, and maximum time of all processes to solve the ODEs. For the                 Whereas for the standard model, the CPU times of the previous time step
+unbalanced standard model, the large spread of the computational load              are available for all cells, the TDAC model has to use the CPU time re-
+is apparent. In contrast, the load-balanced model (denoted by “LB Stan-            quired to solve the ODE from the last computation of that cell, which
+dard” in the ﬁgure) shows a very narrow band displaying a load balance             does not need to be the previous time step. In fact, as the result of the
+of nearly 90%. Here, it shall be stressed that determining the compu-              previous time step is likely to be found in the table, the CPU time to
+tational load on each core cannot be easily achieved by tracking the               solve the ODE stored in the cell is likely to be diﬀerent than the one
+computational time required for each process. While this approach is               required for the current composition. Hence, the estimation of the ex-
+used in several publications to estimate the load balance [17,28], it              pected computational load on each process is not as precise as for the
+neglects the eﬀect that the load-balanced algorithms use MPI communi-              standard chemistry model, leading to the observed spread between min-
+cations which mandates in most cases a ﬁnal MPI_Waitall, particularly              imum and maximum times in Fig. 10b.
+if native OpenFOAM MPI wrappers are used. The often hidden MPI wait                     The diﬀerence between the load-balanced standard and TDAC model
+then forces all processes to report the same time, even though the load            is also shown in Fig. 11a, which shows the time spent solving the ODEs
+balance is not equal. Therefore, more advanced tools are required to               and waiting for MPI communication for a case with 13 500 cells per core,
+investigate this behavior. One possibility is the use of the open-source           decomposed in 24 domains. The MPI wait and communication times are
+software Score-P [19]. With this library the source code can be instru-            obtained with a ScoreP trace of the simulation over ﬁve time steps.
+mented to distinguish between MPI wait and code execution. This tool                    The load-balanced TDAC model has, in contrast to the standard
+reports a load-balancing of 87% for the case of 1000 cells per core and            chemistry model, a small ﬁxed part required for retrieving the solution
+an overall parallel performance of 86% in the current study.                       and adding it to the table, which cannot be load-balanced. Further, a sig-
+                                                                                   niﬁcant increase in the MPI wait and communication times is observed
+3.1.4. TDAC chemistry model                                                        for the TDAC model. This increase in MPI wait times can be attributed to
+    The test case with a stable ﬂame front is ideally suited for the use           two factors: First, the aforementioned diﬃculty in predicting the com-
+of the TDAC model. Due to the nearly stationary ﬂame, the majority of              putational load of a cell, leading to a load imbalance and MPI wait times.
+the ODE solutions can be stored and retrieved from the tables. Hence,              Second, the TDAC model has to transfer four times as many bytes over
+
+                                                                               6
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                         Computer Physics Communications 305 (2024) 109322
+
+
+
+
+Fig. 10. 2D Counterﬂow Case using a single node with 64-cores: (a) Speed-up of the load-balanced TDAC chemistry model. (b) Required CPU time to solve the
+reaction per time step for the TDAC chemistry model. The error bars denote the minimum and maximum time required to solve the ODEs over all 64 processes.
+
+
+
+
+Fig. 11. (a) CPU time per time step to solve the ODEs with the MPI wait times and times to add and retrieve a solution from the table. (b) Bytes transferred via MPI
+in each time step to solve the ODEs. The presented data is obtained by tracing with ScoreP and analyzing the data with Vampir [18].
+
+
+MPI than the standard chemistry model, see Fig. 11b. The reason for                  boundary conditions are used for all transported variables except for the
+the increased MPI traﬃc of the TDAC model is that only cells located                 pressure which uses a wave transmissive outlet boundary condition. An
+within the ﬂame front will need to be solved, whereas the solution for               eddy viscosity sub-grid scale model using a modeled balance equation
+cells outside the ﬂame front can be retrieved from the tables. Therefore,            for turbulent kinetic energy [29] is employed for turbulence modeling,
+a few processes send most of their cells for computation to the other                while no sub-grid combustion model is applied. Further details can be
+processes. This gives an explanation for the observed drop in speed-up               found in [11]. The Rosenbrock34 ODE solver [27] with absolute and
+of the load-balanced TDAC model (cf. Fig. 10a) compared to the load-                 relative tolerances of 1.0 ⋅ 10−12 and 1.0 ⋅ 10−2 is selected to solve the
+balanced standard model (cf. Fig. 9a).                                               ODEs. The solver is a modiﬁed version of the rhoReactingFoam solver of
+                                                                                     OpenFOAM. The modiﬁcations include solving a modiﬁed species and
+3.2. Flame propagation and acceleration                                              sensible enthalpy transport equations to account for correction diﬀusion
+                                                                                     velocities in mass and heat transport equations [24]. Further, diﬀerent
+3.2.1. The case description                                                          Lewis numbers are applied for the species involved to account for the
+    In this section, the performance of the load balancing algorithm is              diﬀerential diﬀusion eﬀects in hydrogen-air combustion. The list of ap-
+analyzed with the simulation of hydrogen-air ﬂame propagation and                    plied Lewis numbers is given in Table 1. An snapshot of the results at
+acceleration in an obstructed channel [11,13,14]. The schematic of the               1.75 ms showing the heat release contours and vorticity structures is il-
+simulation domain is shown in Fig. 12. The 2D channel has a length of                lustrated in Fig. 13.
+48.8 cm and a width of 𝑑 = 4 cm. Starting with 𝑑∕2 from the closed                       All simulations are run on the supercomputer Hawk, starting from
+end, the channel is obstructed by rectangular objects of width 𝑑∕16                  8 nodes, each with 128 cores, up to 64 nodes corresponding to a total
+every 4 cm, blocking half of the channel width. The mesh consists of                 of 8192 cores. The scotch decomposition method is chosen for all cases.
+cubic cells with a cell size of 25 μm, resulting in a total of 15 million            Further, due to the small time step of 5 × 10−9 s the computational load
+cells. In contrast to the counterﬂow ﬂame case, this test uses a small               is recalculated every 50 iterations, signiﬁcantly reducing the required
+hydrogen-air reaction mechanism with 9 species and 27 reactions [20].                CPU time for the all-to-all communication.
+The domain is initially ﬁlled with a premixed stoichiometric H2 -air mix-
+ture. A cylindrical ignition patch consisting of hot combustion products             3.2.2. Speed-up and strong scaling behavior
+with a radius of 5 mm is placed at the top closed end. A symmetric plane                The computational times required to solve the chemistry reaction
+boundary condition is applied at the symmetry plane, while at the walls              mechanism are shown in Fig. 14a displaying the results for the standard
+zero-gradient and no-slip boundary conditions are applied for scalars                chemistry model and Fig. 14b showing the corresponding values for the
+and velocity, respectively. At the open end of the channel zero-gradient             TDAC model. In both cases the number of nodes (cores) varies between
+
+                                                                                 7
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                                     Computer Physics Communications 305 (2024) 109322
+
+
+                                              Table 1
+                                              Lewis numbers of diﬀerent species employed in the simulation.
+
+                                               Species         H2     H2 O    H         O         H 2 O2   OH     HO2    O2       N2
+
+                                               Lewis number    0.35   0.99    0.22      0.79      1.23     0.81   1.22   1.21     1.01
+
+
+
+                                                                                                ter scaling performance for the unbalanced case explains the reduction
+                                                                                                in speed-up depicted in Fig. 14c and Fig. 14d for larger numbers of
+                                                                                                nodes. For the unbalanced chemistry model, near perfect scaling is ob-
+                                                                                                served up to 64 nodes. This is the expected behavior as the chemistry
+                                                                                                load is local, i.e., solution of ODEs does not require any MPI commu-
+                 Fig. 12. Sketch of the advancing ﬂame case setup.                              nication. Hence, the standard chemistry model scales directly with the
+                                                                                                number of cells. The load-balanced chemistry model starts to deviate
+                                                                                                from the ideal scaling for more than 16 nodes or less than 7300 cells
+                                                                                                per core. This observed behavior is in alignment with typical mesh de-
+                                                                                                composition suggestions for OpenFOAM, which determine a lower cell
+                                                                                                limit of around 10 000 cells per core, at which point MPI communica-
+                                                                                                tions start to outweigh the performance increase. Still, some scaling is
+                                                                                                seen up to 64 nodes and 1800 cells per core. Despite the observed non-
+                                                                                                linear strong scaling of the load-balanced model, it shows a speed-up
+                                                                                                factor of at least 2 compared to the unbalanced model, see Fig. 14c.
+                                                                                                    For the TDAC model, the strong scaling behavior of the load-
+                                                                                                balanced TDAC model is comparable to the load-balanced standard
+                                                                                                model, see Fig. 15b. Further, as the computational load of the TDAC
+Fig. 13. Flame propagation at 1.75 ms showing the heat release [J∕s] contours                   model is not directly linear with the cell count, as some cells are tabu-
+and vorticity magnitude [1∕s] as a gray scale background image for the ﬁrst part                lated whereas others require solving the ODEs, the strong scaling be-
+of the computational domain.                                                                    havior of the standard TDAC model deviates as well from the ideal
+                                                                                                line, see the orange TDAC line in Fig. 15b. Again a cell limit of about
+8 (1024) and 64 (8192). The values are calculated by considering the                            7000 cells per core can be identiﬁed for the linear strong scaling of the
+maximum wall clock time for solving the chemistry reaction among all                            load-balanced model which also halves the required computational time
+processes at each time step, averaged over the simulation time. The ratio                       compared to the unbalanced model (see Fig. 14d).
+of the computational times for unbalanced and load-balanced models,
+i.e., the speed-up gained by enabling the load-balancing algorithm com-                         3.3. DLR JHC burner
+pared to the unbalanced models, are shown in Fig. 14c and Fig. 14d as
+well.
+                                                                                                3.3.1. The case description
+     In comparison to the counterﬂow case, the chemistry load reduces
+                                                                                                    The last test case investigated is the jet in hot co-ﬂow DLR burner
+signiﬁcantly due to the relatively small reaction mechanism. This can be
+                                                                                                which is part of the exaFoam benchmark set [1]. The test case setup
+inferred by comparing the CPU times in Fig. 9b (the case ran with ≈3000
+                                                                                                provides three diﬀerent meshes with 1, 4 and 11 million cells, i.e. small,
+cells per core) with the approximately equivalent case in Fig. 14a (the
+                                                                                                medium and large cases. Each setup consists of a 90 degree wedge of the
+case ran with 32 nodes i.e., 3600 cells per core). Hence, the overall gain
+                                                                                                simulation domain with symmetry boundary conditions.
+by enabling the load balancing is reduced. However, it is interesting to
+                                                                                                    In the following, the large case is selected for the scaling investiga-
+see in Fig. 14c that the load-balanced model can still halve the required
+                                                                                                tion, whereas the small case is chosen to validate the correct behavior
+solution times even when using 64 computational nodes, corresponding
+                                                                                                of the load-balanced model. The small case is chosen for the validation
+to 8192 cores. The plot in Fig. 14c shows a drop of the speed-up from
+3 in the case of 8 nodes (14 600 cells per core) to about 2 in the case                         as running a simulation from 0 to 5 ms requires a considerable amount
+of 8 nodes (1800 cells per core) which is due to the prevalence of the                          of CPU hours. Therefore, the result of the 1 million cells mesh is then
+required MPI communications required for load balancing with respect                            mapped to the 11 million cells case and ran for 0.05 ms to generate
+to the total available load to be balanced. Similar behavior is observed                        a good starting solution for the scaling investigations. The large case is
+when TDAC is enabled in Fig. 14b and Fig. 14d. The speed-up of the                              then decomposed starting from 1 node (128 cores) up to 24 nodes (4800
+load-balanced TDAC model compared to the unbalanced TDAC is at ﬁrst                             cores) using the scotch decomposition method. All scaling results pre-
+in the range determined in the counterﬂow ﬂame case, see Fig. 14d.                              sented were run on the supercomputer Hawk at the HLRS in Stuttgart.
+However, as the total load to be balanced decreases and the MPI load                                This test case uses a large reaction mechanism with 36 species
+increases with the increasing number of nodes, the speed-up reduces to                          and 218 reactions, which is the GRI mechanism without the NO𝑥 sub-
+a factor of about 1.2 for 64 nodes (8192 cores).                                                mechanism [2]. For the sake of brevity, only the results with TDAC are
+     The strong scaling behavior of the load-balanced and default stan-                         discussed. Based on the results in the previous section, the load bal-
+dard chemistry model is plotted in Fig. 15a. The speed-up in the strong                         ancing of the chemistry load with tabulation is challenging due to the
+scaling test is deﬁned by                                                                       dynamic nature of the tabulation method. Therefore, TDAC and load-
+                                                                                                balanced TDAC models are investigated. For the chemistry model, the
+          𝑡
+𝑆𝑃 =         ,                                                                    (2)           TDAC and load-balanced TDAC models are investigated, with the reduc-
+        𝑡𝑟𝑒𝑓                                                                                    tion of the chemical mechanism switched oﬀ for the large case.
+where SP is the Strong scaling speed-up, 𝑡 is the average CPU time per                              A similar turbulence model as with the previous case is employed
+time step and 𝑡𝑟𝑒𝑓 is the one of the reference case, which is the sim-                          [29] while a partially stirred reactor (PaSR) model [6] is applied for tur-
+ulation with 8 nodes corresponding to 1024 cores. Here we want to                               bulent combustion modeling. The Rosenbrock34 ODE solver [27] with
+emphasize, that the strong scaling speed-up shown here does not re-                             absolute and relative tolerances of 1.0 ⋅ 10−12 and 1.0 ⋅ 10−7 , respec-
+late unbalanced with balanced implementations, but show scaling of                              tively, is applied. Further details can be found in [1]. In analogy to the
+the unbalanced and balanced implementations to themselves. The bet-                             counterﬂow ﬂame, the adapted reactingFoam solver is utilized.
+
+                                                                                            8
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                       Computer Physics Communications 305 (2024) 109322
+
+
+
+
+Fig. 14. The ﬂame propagation case: (a) & (b) Bar plots of the maximum time on all processes required time (per time step) to solve the ODEs averaged over the
+total simulation time. (c) & (d) Speed-up of the load-balanced standard and TDAC chemistry models compared to the unbalanced models of OpenFOAM.
+
+
+
+
+Fig. 15. The ﬂame propagation case: strong scaling of the load-balanced and unbalanced standard and TDAC chemistry model, considering only the time spent on
+solving the reaction rate. The top x-axis description shows the number of nodes with each 128 cores and the bottom x-axis description denotes the number of cells
+per core.
+
+
+3.3.2. Model validation                                                            model returns the same results as the unbalanced model and that the
+    Four sampling positions are available for model validation, see                load-balanced TDAC model supports the on-the-ﬂy mechanism reduc-
+Fig. 16, and are used in the following to serve for validation of the load-        tion option as well.
+balanced algorithm. The resulting temperature and OH distribution at
+these four sampling lines is plotted in Fig. 17, exhibiting a perfect agree-       3.3.3. Speed-up and strong scaling behavior
+ment between the load-balanced and unbalanced TDAC models. Here,                       After the validation of the new load-balanced model, we analyze in
+both tabulation and dynamic adaptive reduction of the TDAC have been               this sub-section the performance of the model for large-scale parallel
+utilized, and the results with and without load balancing are compared             simulations, selecting the case with 11 million cells for this investi-
+with the experimental data. It can be seen that the load-balanced TDAC             gation. In Fig. 18a, the averaged CPU time per time step required for
+
+                                                                               9
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                        Computer Physics Communications 305 (2024) 109322
+
+
+                                                                                     node to larger cases incorporating both small and large reaction mecha-
+                                                                                     nisms, simulations are conducted on the Hawk supercomputer at HLRS
+                                                                                     in Stuttgart. Results demonstrate the correct implementation of load-
+                                                                                     balanced models by reporting identical results to those of unbalanced
+                                                                                     default versions of OpenFOAM. Noteworthy speed-up factors of up to
+                                                                                     6 for the standard model and up to 5 for the TDAC model are ob-
+                                                                                     served across various scenarios, while case-dependent, consistent speed-
+                                                                                     up beneﬁts are evident across all investigated scenarios. Regarding
+                                                                                     strong-scaling behavior, linear scaling is observed up to approximately
+                                                                                     10 000 cells per core, a recognized limit for OpenFOAM applications
+                                                                                     [5]. Despite non-linear scaling for cell counts below this threshold, load-
+Fig. 16. A 2D sketch of the 3D computational domain of the DLR JHC burner            balanced models still outperform unbalanced counterparts in terms of
+with the positions of the four sampling lines A, B, C, and D. Taken from [1].        computational eﬃciency, establishing them as the preferred choice for
+                                                                                     all tested scenarios.
+load-balanced and unbalanced TDAC models for solving the chemistry                       Nevertheless, opportunities for reﬁnement persist, including the im-
+sub-step using up to 3072 cores, i.e., 24 computational nodes on HAWK                plementation of automatic detection mechanisms for updating load im-
+HPC are shown. Here, the mesh size is held constant. It can be seen                  balances and enhancements to load estimation for TDAC models. These
+that for this case the times to solve the ODE with the large chemical                avenues constitute part of ongoing and future research work.
+mechanism are much higher than for the small hydrogen mechanism
+of the ﬂame propagation case (compare the orange bars). Such a large                 CRediT authorship contribution statement
+computational time can be eﬀectively decreased by the load balancing
+algorithm (see the blue bars) even in large-scale parallel simulations. In               Jan Wilhelm Gärtner: Writing – original draft, Validation, Soft-
+Fig. 18b the ratio of the computational times for unbalanced and load-               ware, Methodology, Conceptualization. Ali Shamooni: Writing – origi-
+balanced TDAC models are depicted showing the gained speed-up by                     nal draft, Methodology, Conceptualization. Thorsten Zirwes: Writing –
+the load balancing algorithm. It can be seen that a speed-up of a factor             review & editing, Conceptualization. Andreas Kronenburg: Writing –
+of 5 to 6 compared to the unbalanced model can be achieved in solving                review & editing, Supervision, Resources, Project administration, Fund-
+the chemistry sub-step.                                                              ing acquisition, Conceptualization.
+    The strong scaling behavior of the load-balanced and unbalanced
+TDAC models is plotted in Fig. 19 for 1, 2, 4, 8, 16, and 24 nodes with              Declaration of competing interest
+each 128 cores per node. The load-balanced and default unbalanced
+TDAC models both show a linear scaling up to 4 nodes or approximately                    The authors declare that they have no known competing ﬁnancial
+20 000 cells per core. Below this threshold i.e., by using less cells per            interests or personal relationships that could have appeared to inﬂuence
+core corresponding to using a higher number of cores with ﬁxed mesh                  the work reported in this paper.
+size, the strong scaling for the load-balanced and unbalanced model de-
+viates from the ideal line. Thus, for the large reaction mechanism a                 Data availability
+strong-scaling threshold of about 10 000 cells can be determined which
+is in the range of best-practice values for the mesh decomposition con-                 The code repository is available on GitHub: https://github.com/ITV-
+sidering the solution of the transport PDEs. However, even for higher                Stuttgart/loadBalancedChemistryModel – And as a static version on the
+mesh decompositions with fewer than 10 000 cells per core a speed-up                 data repositorium of the University of Stuttgart DaRUS.
+is observed up to 5300 cells per core. Beyond this threshold, the MPI
+communications required for the load-balancing surpass the beneﬁts of                Acknowledgements
+an increased number of cores, leading to a constant strong scaling.
+                                                                                        All HPC resources are provided by HLRS Stuttgart under the project
+4. Conclusion and outlook                                                            “MULTIPHASE”. The authors acknowledge the ﬁnancial support by the
+                                                                                     German Research Foundation (DFG) project No. 513858356.
+    Two novel load-balanced chemistry models for OpenFOAM, the stan-
+dard and the TDAC models, have been developed. The signiﬁcant load                   Appendix A. Comparison of the Load-Balancing to DLBFoam
+imbalances caused by the large disparities in solving the ODEs, depend-
+ing on composition, temperature, and pressure, are tackled by balancing                  The DLBFoam [28] and the presented load-balancing library share
+the chemistry load without modifying the mesh. Instead, the required                 similarities in the high-level algorithms. Both libraries use the same
+information is directly exchanged between the processes via MPI calls.               algorithm to balance the load as presented in Sec. 2.1, both libraries
+To estimate the load and achieve a high load balance, the time to solve              also use some form of a container to send and receive the data be-
+the ODE is tracked on a cell level. In the case of the TDAC model, this              tween processors. The main diﬀerences between the DLBFoam and the
+information is expanded by adding the time to add the solution to the                new load-balancing libraries are (i) the adaption to the TDAC model
+in-situ tables. In addition, the load-balanced TDAC model introduces two             of OpenFOAM, which DLBFoam v1.0 does not support (although later
+key enhancements. Firstly, it implements dual tables on each core, one               versions for the foundation version of OpenFOAM do support it), and
+for local cell solutions and another for solutions computed from received            (ii) a signiﬁcant eﬀort made in the current work to improve MPI com-
+cells. Secondly, the load-balanced TDAC model promptly adds computed                 munications on the low-level implementation. Further, both libraries
+solutions to tables post-computation, enabling subsequent cells to bene-             target diﬀerent OpenFOAM platforms. The presented load-balancing li-
+ﬁt from previously computed results within the same time step. Notably,              brary is designed for OpenFOAM v2306, whereas DLBFoam focuses on
+both models oﬀer the ﬂexibility to update load balancing information                 the OpenFOAM Foundation version.
+every 𝑛th time step, eﬀectively reducing MPI overheads associated with                   At the time of writing, two main DLBFoam projects exist publicly: the
+the required all-to-all communication.                                               DLBFoam v1.1 project, which uses external libraries for a fully analytical
+    To validate the load-balanced models and to assess their speed-up                chemistry Jacobian, and the older DLBFoam v1.0, which does not rely
+and strong-scaling behavior, three test cases are investigated. Rang-                on external libraries. Adding the capability to use analytical solutions is
+ing from a small mesh with a large reaction mechanism on a single                    quite powerful and useful for the chemistry solution. However, the focus
+
+                                                                                10
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                            Computer Physics Communications 305 (2024) 109322
+
+
+
+
+                      Fig. 17. The DLR JHC burner case: averaged temperature and OH mass fraction at the sample lines A, B, C, and D of Fig. 16.
+
+
+
+
+Fig. 18. The DLR JHC burner case: (a) bar plots of the averaged required time (per time step) to solve the ODEs. (b) The ratio of the computational times for unbalanced
+and load-balanced TDAC models, i.e., the speed-up gained by enabling the load-balancing algorithm compared to the unbalanced TDAC model of OpenFOAM.
+
+
+                                                                                       library, which focuses on the ESI version of OpenFOAM. DLBFoam v1.0
+                                                                                       does provide a branch for the OpenFOAM ESI version v2006, which was
+                                                                                       selected at ﬁrst to use the same OpenFOAM platform for testing. How-
+                                                                                       ever, when testing the counterﬂow benchmark case it crashes with an
+                                                                                       error in the LoadBalancedChemistryModel::solveSingle() function after
+                                                                                       the second iteration, which we did not further investigate, as the focus
+                                                                                       of DLBFoam is on the OpenFOAM Foundation version. Therefore, the
+                                                                                       main branch of DLBFoam v1.0 for the OpenFOAM Foundation version
+                                                                                       is selected. However, the inconsistent treatment of the ODE integration
+                                                                                       of OpenFOAM-8 and OpenFOAM-v2306 does not allow a direct compar-
+                                                                                       ison. Therefore, here, the speed-up of the DLBFoam library is calculated
+                                                                                       as the speed-up compared to the reference case of OpenFOAM-8, not
+                                                                                       the reference case of OpenFOAM-v2306. Fig. A.20 shows the respective
+Fig. 19. The DLR JHC burner case: strong scaling of the load-balanced and un-          speed-up for the DLBFoam library and the novel load-balancing library
+balanced TDAC chemistry models, considering only the time spent on solving             for the counterﬂow case presented in Sec. 3.1. The comparison shows
+the chemistry sub-step. The top x-axis description shows the number of nodes           that the present load-balancing library has a higher speed-up of about
+with each 128 cores and the bottom x-axis description denotes the number of            35% to 55% compared to the DLBFoam library for this benchmark case.
+cells per core.                                                                        The reduction in speed-up of the DLBFoam library for higher cell counts,
+                                                                                       and therefore a larger amount of data transferred via MPI, indicates that
+here is on the load-balancing aspects. Other features, such as reference               the improved MPI communications of the novel load-balancing library
+mapping or the analytical solution, can be added at a later stage as a                 bear fruit. However, a detailed investigation would require using proﬁl-
+new chemistry model, using the load-balancing algorithm as a platform.                 ers such as ScoreP, and therefore, it is only one potential, even though
+Hence, as only the load-balancing aspect, and not the chemistry solution,              likely, theory. Finally, the authors want to point out that only the load-
+is considered, the DLBFoam v1.0 with reference mapping switched oﬀ is                  balancing aspect, not the overall workload, is compared. The DLBFoam
+used for all the following results. To reiterate, DLBFoam is written with              library can activate features such as reference mapping or eﬃcient ODE
+a focus on the OpenFOAM Foundation version, in contrast to the current                 integration using third-party libraries to reduce the workload, signiﬁ-
+
+                                                                                  11
+J.W. Gärtner, A. Shamooni, T. Zirwes et al.                                                                                           Computer Physics Communications 305 (2024) 109322
+
+
+                                                                                                  [12] A. Fiolitakis, C.M. Arndt, Transported PDF simulation of auto-ignition of a turbu-
+                                                                                                       lent methane jet in a hot, vitiated coﬂow, Combust. Theory Model. 24 (2) (2020)
+                                                                                                       326–361, https://doi.org/10.1080/13647830.2019.1682197.
+                                                                                                  [13] V.N. Gamezo, T. Ogawa, E.S. Oran, Numerical simulations of ﬂame propagation and
+                                                                                                       DDT in obstructed channels ﬁlled with hydrogen–air mixture, Proc. Combust. Inst.
+                                                                                                       31 (2) (2007) 2463–2471, https://doi.org/10.1016/j.proci.2006.07.220.
+                                                                                                  [14] V.N. Gamezo, T. Ogawa, E.S. Oran, Flame acceleration and DDT in channels with ob-
+                                                                                                       stacles: eﬀect of obstacle spacing, Combust. Flame 155 (1) (2008) 302–315, https://
+                                                                                                       doi.org/10.1016/j.combustﬂame.2008.06.004.
+                                                                                                  [15] V. Hiremath, S.R. Lantz, H. Wang, S.B. Pope, Computationally-eﬃcient and scalable
+                                                                                                       parallel implementation of chemistry in simulations of turbulent combustion, Com-
+                                                                                                       bust. Flame 159 (10) (2012) 3096–3109, https://doi.org/10.1016/j.combustﬂame.
+                                                                                                       2012.04.013.
+                                                                                                  [16] V. Hiremath, S.R. Lantz, H. Wang, S.B. Pope, Large-scale parallel simulations of tur-
+                                                                                                       bulent combustion using combined dimension reduction and tabulation of chemistry,
+                                                                                                       Proc. Combust. Inst. 34 (1) (2013) 205–215.
+                                                                                                  [17] Z. Huo, M.J. Cleary, K. Wu, A.R. Masri, X. Fan, A dynamic load balancing model
+Fig. A.20. 2D counterﬂow case using a single node with 64-cores: speed-up of                           coupled with DAC and ISAT for a stochastic turbulent combustion model, Combust.
+the load-balanced standard chemistry model compared to the DLBFoam library                             Theory Model. (ISSN 1364-7830) 27 (3) (Jan. 2023) 1–29, https://doi.org/10.1080/
+[28].                                                                                                  13647830.2023.2165967.
+                                                                                                  [18] A. Knüpfer, H. Brunst, J. Doleschal, M. Jurenz, M. Lieber, H. Mickler, M.S. Müller,
+                                                                                                       W.E. Nagel, The vampir performance analysis tool-set, in: M. Resch, R. Keller, V.
+cantly reducing the overall run-time. These features may be added to
+                                                                                                       Himmler, B. Krammer, A. Schulz (Eds.), Tools for High Performance Computing,
+the current library at a later stage.                                                                  Springer, Berlin Heidelberg, Berlin, Heidelberg, 2008, pp. 139–155.
+                                                                                                  [19] A. Knüpfer, C. Rössel, D.A. Mey, S. Biersdorﬀ, K. Diethelm, D. Eschweiler, M. Geimer,
+References                                                                                             M. Gerndt, D. Lorenz, A. Malony, W.E. Nagel, Y. Oleynik, P. Philippen, P. Saviankou,
+                                                                                                       D. Schmidl, S. Shende, R. Tschüter, M. Wagner, B. Wesarg, F. Wolf, Score-P: a joint
+ [1] Grand challenges, exaFoam project, 2024.                                                          performance measurement run-time infrastructure for periscope, scalasca, TAU, and
+ [2] GRI-Mech 3.0, the gas research institute, 2024.                                                   vampir, in: H. Brunst, M.S. Müller, W.E. Nagel, M.M. Resch (Eds.), Tools for High Per-
+ [3] C.M. Arndt, W. Meier, Inﬂuence of boundary conditions on the ﬂame stabilization                   formance Computing 2011, Springer, Berlin Heidelberg, Berlin, Heidelberg, 2012,
+     mechanism and on transient auto-ignition in the DLR jet-in-hot-coﬂow burner, Flow                 pp. 79–91.
+     Turbul. Combust. 102 (4) (Apr. 2019) 973–993, https://doi.org/10.1007/s10494-                [20] J. Li, Z. Zhao, A. Kazakov, F.L. Dryer, An updated comprehensive kinetic model of
+     018-9991-6.                                                                                       hydrogen combustion, Int. J. Chem. Kinet. 36 (2004) 566–575.
+ [4] C.M. Arndt, M.J. Papageorge, F. Fuest, J.A. Sutton, W. Meier, Experimental investi-          [21] L. Liang, J.G. Stevens, J.T. Farrell, A dynamic adaptive chemistry scheme for reactive
+     gation of the auto-ignition of a transient propane Jet-in-Hot-Coﬂow, Proc. Combust.               ﬂow computations, Proc. Combust. Inst. 32 (1) (2009) 527–534.
+     Inst. 37 (2) (2019) 2117–2124, https://doi.org/10.1016/j.proci.2018.06.195.                  [22] L. Lu, S.R. Lantz, Z. Ren, S.B. Pope, Computationally eﬃcient implementation of
+ [5] G. Axtmann, U. Rist, Scalability of OpenFOAM with large eddy simulations and dns                  combustion chemistry in parallel PDF calculations, J. Comput. Phys. 228 (15) (2009)
+     on high-performance systems, in: High Performance Computing in Science and En-                    5490–5525.
+     gineering ’16: Transactions of the High Performance Computing Center Stuttgart               [23] I. Morev, B. Tekgül, M. Gadalla, A. Shahanaghi, J. Kannan, S. Karimkashi, O. Kaario,
+     (HLRS), 2016, 2016.                                                                               V. Vuorinen, Fast reactive ﬂow simulations using analytical Jacobian and dynamic
+ [6] J. Chomiak, Combustion a Study in Theory, Fact and Application, Abacus Press,                     load balancing in OpenFOAM, Phys. Fluids 34 (2) (Feb. 2022) 021801, https://doi.
+     Philadelphia, PA (USA), 1990.                                                                     org/10.1063/5.0077437.
+ [7] F. Contino, H. Jeanmart, T. Lucchini, G. D’Errico, Coupling of in situ adaptive tab-         [24] T. Poinsot, D. Veynante, Theoretical and Numerical Combustion, 2nd ed. edition,
+     ulation and dynamic adaptive chemistry: an eﬀective method for solving combus-                    Edwards, ISBN 1-930217-10-2, 2005.
+     tion in engine simulations, Proc. Combust. Inst. 33 (2) (2011) 3057–3064, https://           [25] S. Pope, Computationally eﬃcient implementation of combustion chemistry using
+     doi.org/10.1016/j.proci.2010.08.002.                                                              in situ adaptive tabulation, Combust. Theory Model. 1 (1) (1997) 41–63.
+ [8] F. Contino, T. Lucchini, G. D’Errico, C. Duynslaegher, V. Dias, H. Jeanmart, Sim-            [26] A. Shamooni, K. Mazaheri, M. Timaji, A novel strategy for computationally eﬃcient
+     ulations of advanced combustion modes using detailed chemistry combined with                      implementation of detailed chemistry in parallel simulation of reactive ﬂows, in: 8th
+     tabulation and mechanism reduction techniques, SAE International Journal of En-                   Mediterranean Combustion Symposium (MCS8), 2013.
+     gines 5 (2) (Apr. 2012) 185–196, https://doi.org/10.4271/2012-01-0145.                       [27] L.F. Shampine, Implementation of Rosenbrock methods, ACM Trans. Math. Softw.
+ [9] F. Contino, F. Foucher, P. Dagaut, T. Lucchini, G. D’Errico, C. Mounaïm-Rousselle,                8 (2) (1982) 93–113.
+     Experimental and numerical analysis of nitric oxide eﬀect on the ignition of iso-            [28] B. Tekgül, P. Peltonen, H. Kahila, O. Kaario, V. Vuorinen, DLBFoam: an open-source
+     octane in a single cylinder HCCI engine, Combust. Flame 160 (8) (Aug. 2013)                       dynamic load balancing model for fast reacting ﬂow simulations in OpenFOAM,
+     1476–1483, https://doi.org/10.1016/j.combustﬂame.2013.02.028.                                     Comput. Phys. Commun. 267 (Oct. 2021) 108073, https://doi.org/10.1016/j.cpc.
+[10] F. Contino, J.-B. Masurier, F. Foucher, T. Lucchini, G. D’Errico, P. Dagaut, CFD sim-
+                                                                                                       2021.108073.
+     ulations using the TDAC method to model iso-octane combustion for a large range
+                                                                                                  [29] A. Yoshizawa, Statistical theory for compressible turbulent shear ﬂows, with the
+     of ozone seeding and temperature conditions in a single cylinder HCCI engine, Fuel
+                                                                                                       application to subgrid modeling, Phys. Fluids 29 (7) (July 1986) 2152–2164, https://
+     137 (Dec. 2014) 179–184, https://doi.org/10.1016/j.fuel.2014.07.084.
+                                                                                                       doi.org/10.1063/1.865552.
+[11] S. Emami, K. Mazaheri, A. Shamooni, Y. Mahmoudi, LES of ﬂame acceleration and
+                                                                                                  [30] T. Zirwes, F. Zhang, P. Habisreuther, J.A. Denev, H. Bockhorn, D. Trimis, Optimizing
+     DDT in hydrogen–air mixture using artiﬁcially thickened ﬂame approach and de-
+                                                                                                       load balancing of reacting ﬂow solvers in OpenFOAM for high performance comput-
+     tailed chemical kinetics, Int. J. Hydrog. Energy 40 (23) (June 2015) 7395–7408,
+                                                                                                       ing, in: Proceedings of 6th ESI OpenFOAM User Conference, vol. 6, 2018.
+     https://doi.org/10.1016/j.ijhydene.2015.03.165.
+
+
+
+
+                                                                                             12
+

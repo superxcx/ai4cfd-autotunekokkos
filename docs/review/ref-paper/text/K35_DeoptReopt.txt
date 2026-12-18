@@ -1,0 +1,1126 @@
+                                           LLM-Based Porting of Optimized C++ to CUDA
+                                             Through Deoptimization and Reoptimization
+                                                     Daichi Mukunoki, Ryo Mikasa, Shunichiro Hayashi, Tetsuya Hoshino and Takahiro Katagiri
+                                                                                                 Nagoya University
+                                                                                   Furo-cho, Chikusa-ku, Nagoya 464-8601, Japan
+                                                                                     mukunoki.daichi.p2@f.mail.nagoya-u.ac.jp
+
+
+                                           Abstract—When porting high-performance computing (HPC)              deoptimization before LLM-based GPU porting has not been
+                                        code from CPU to GPU, CPU-oriented optimizations may                   sufficiently investigated.
+                                        obstruct LLM-based CUDA translation. We design and eval-
+                                                                                                                  This paper studies the effectiveness of deoptimization
+                                        uate a Deopt-Reopt workflow that first simplifies the input
+arXiv:2606.06063v1 [cs.DC] 4 Jun 2026
+
+
+
+
+                                        C++ code and then retranslates and reoptimizes it for CUDA,            in LLM-based GPU porting of CPU code from C++ to
+                                        comparing it against direct translation (Direct) on twelve             CUDA. We compare two workflows: Direct, which trans-
+                                        HPC kernels with two LLMs (gpt-oss-120b (O120) and                     lates the CPU code straight to CUDA, and Deopt-Reopt,
+                                        qwen-3-235b-a22b-instruct-2507 (Q235)) in Single-shot                  which first deoptimizes and then translates and reopti-
+                                        (one pass) and Iterative (repeated refinement) settings. In Single-
+                                                                                                               mizes. We evaluate both in a Single-shot (one pass) and
+                                        shot, among 18 testable cases Deopt-Reopt was significantly faster
+                                        among successful trials (after BH-FDR correction) in five —            an Iterative (repeated repair and selection) setting, using
+                                        most clearly for conv2d, where CPU- and GPU-oriented designs           two LLMs, OpenAI’s gpt-oss-120b (O120) and Alibaba
+                                        diverge — but Direct was faster in three, so removing CPU-             Cloud’s qwen-3-235b-a22b-instruct-2507 (Q235),
+                                        specific optimizations is not universally beneficial. An exploratory   on twelve HPC kernels. The analysis focuses on when deop-
+                                        Direct-3 control that equalizes the LLM-call count left Deopt-
+                                                                                                               timization helps, when reoptimization recovers performance,
+                                        Reopt ahead in only four of nineteen testable cases, with Direct-
+                                        3 ahead in four others. In Iterative, repeated generation and          and when Iterative refinement narrows the gap between the
+                                        repair narrow the mode gap — markedly so for O120 — while              workflows. We use feasibility for the property that translated
+                                        Q235 retains large Deopt-Reopt advantages on conv2d, ddgemm,           code compiles, runs, and passes validation, and report per-
+                                        and bgemm. Deopt-Reopt’s effect on feasibility is also mixed —         formance only over successful trials (successful-trial perfor-
+                                        sharply higher for some kernels Direct rarely compiles, lower
+                                                                                                               mance), separately from feasibility.
+                                        for others. Because performance is conditioned on successful
+                                        trials, the benefit is conditional rather than a guaranteed end-to-       We find that deoptimization is effective but not universal:
+                                        end gain. Overall, Deopt-Reopt is an effective but non-universal       it helps most when CPU- and GPU-oriented designs diverge,
+                                        technique for LLM-based GPU porting, with gains that depend            yet offers little or even hurts where direct translation already
+                                        on the kernel, the model, the search budget, and the success rate.     preserves a usable structure, so it is best applied selectively
+                                          Index Terms—Large Language Models, Code Translation,
+                                                                                                               rather than by default. Iterative refinement narrows the gap
+                                        CUDA, HPC, Deoptimization                                              between the workflows for some models while leaving large
+                                                                                                               Deopt-Reopt advantages on a few kernels, and an exploratory
+                                                               I. I NTRODUCTION                                call-count-matched control suggests that part of the Single-
+                                                                                                               shot benefit reflects the extra LLM calls rather than deopti-
+                                           Scientific computing code is often developed from a simple          mization itself.
+                                        implementation and then optimized for a specific architecture,            The rest of this paper is organized as follows. Section II
+                                        but the simple version may be lost or never maintained. When           reviews related work on LLM-based code translation and GPU
+                                        such CPU-oriented code is ported to a GPU, handwritten                 porting. Section III describes the common evaluation setting
+                                        optimizations such as SIMD expansion, blocking, and data-              — the porting task, hardware and software environment,
+                                        layout transformations may obscure the algorithmic structure           models, metrics, and benchmark kernels. Section IV presents
+                                        needed for a different parallelization strategy. In such cases,        the Single-shot workflow and its results, and Section V the
+                                        deoptimization (removing architecture-specific optimizations           Iterative workflow. Section VI concludes.
+                                        before translation) may improve portability, although it may
+                                        also discard structure that direct translation could have pre-                              II. R ELATED W ORK
+                                        served.
+                                           In recent years, the code generation capability of large               CPU-to-CUDA porting has long been studied through
+                                        language models (LLMs) has improved rapidly, and their                 compiler- and directive-based approaches such as OpenMP-
+                                        application to automatic translation and optimization of HPC           to-GPGPU [4] and PPCG [5], which rely on analyzable
+                                        code has been actively studied [1]–[3]. Most existing work,            dependences or annotations rather than LLM-based translation
+                                        however, focuses on direct translation from CPU code to GPU            of simplified CPU code. LLM-based GPU code generation
+                                        code or on one-way optimization. The effectiveness of such             is also active: omniCUDA [6] targets OpenMP-to-CUDA,
+KernelBench [7] evaluates kernel generation, and CUDA-            seed (O120 uses reasoning_effort=medium, the gpt-
+LLM [8] and CudaForge [9] use iterative generation and            oss default); serving-side numerical precision is provider-
+hardware feedback for CUDA optimization.                          controlled and was not recorded.
+   LLMs have also been studied for HPC code translation,
+including Fortran→C++ translation data and multi-turn trans-      C. Metrics and Statistical Analysis
+lation [3], [10], cross-language and C-to-CUDA translation           Input and generated code are normalized by removing
+corpora [2], [11], and Fortran→C++/C++→CUDA dialogue-             C/C++ comments and blank lines while preserving string
+based data generation with compilation, execution, and unit-      literals; all reported lines-of-code (LOC) values use this nor-
+test feedback [12]. These demonstrate LLM-based porting but       malized code.
+do not evaluate removing CPU-specific optimizations before           Performance differences between Direct and Deopt-Reopt
+retranslation and reoptimization. LLMs have been studied for      are tested by a two-sided Mann-Whitney U test (α=0.05)
+general-purpose code refactoring [13]–[15]: they reduce code      over successful trials, separately from feasibility; cases with
+size and cyclomatic complexity on programming-exercise sub-       fewer than three successes are not tested. Unadjusted p-value
+missions [13] and can identify and recommend refactorings in      marks are exploratory, while primary significance uses the
+real-world projects [14], though with notable limitations [15];   Benjamini–Hochberg false discovery rate (BH-FDR) correc-
+relatedly, they exhibit a natural simplification bias even when   tion [22] (α=0.05) separately for Single-shot and Iterative.
+the prompt asks for the opposite [16]. LLM-driven refac-          The Direct-3 control is auxiliary, so D+R vs Direct-3 uses
+toring has also been applied to parallel scientific codes for     unadjusted p-values only. Feasibility is reported separately, as
+energy-aware optimization [17]. Related work on LLM-based         per-mode success rates in Table II.
+deobfuscation [18] and input-token reduction [19] further
+motivates simplification before translation; we evaluate LLM-     D. Benchmark Kernels
+based deoptimization specifically for C++→CUDA porting.              We use the twelve HPC kernels in Table I. B denotes
+                                                                  batch size, M, N, K principal dimensions, C input channels,
+             III. C OMMON E VALUATION S ETTING                    H, W spatial sizes, BS block size, and T iterations. Before
+                                                                  observing results, we group kernels by how CPU-oriented
+A. Task and Environment
+                                                                  structure relates to the natural GPU strategy: divergent-
+   The task is LLM-based porting of heavily CPU-optimized         style (CPU optimizations obscure a different GPU mapping),
+C++ HPC kernels to CUDA: each input is a hand-optimized           dependency/convention-dominated (constrained by algorith-
+C++ implementation for aarch64/Neoverse-V2 using NEON             mic dependences or numerical conventions), and shared-style
+intrinsics or other CPU-oriented optimizations, which we          (CPU-side structural hints still help on the GPU). This is
+translate to CUDA and evaluate for feasibility and perfor-        an author-defined interpretive framework, not a deterministic
+mance.                                                            predictor.
+   Experiments were performed on a GH200 system                      Table I reports LOC, input/reference performance, units, and
+with a 72-core Arm Neoverse-V2 CPU and an NVIDIA                  the per-kernel validation tolerance. Input perf is the measured
+H100 GPU. The software stack is NVHPC 25.9, CUDA                  performance of the hand-optimized CPU C++ input (the
+12.6, cuDNN 9.5.1, NVPL 25.9, and ArmPL 25.07.1.                  porting source); Ref. perf is the vendor-library or hand-coded
+CPU C++ is compiled with nvc++ (-O3 -fopenmp                      reference on the CPU and the GPU. These references are
+-tp=neoverse-v2 -std=c++17) and CUDA with                         correctness oracles (and rough performance landmarks), not
+nvcc (-O3 -arch=sm_90 -std=c++17).                                performance-tuned, same-precision competitors, so a reference
+   Each run uses all CPU cores with threads pinned and their      can be slower than the hand-optimized input. For example, the
+memory bound to the local NUMA node. Each candidate has           DDGEMM reference runs in binary128 as a precision oracle,
+one warm-up and five timed runs (minimum reported); GPU           and the Conv2D reference builds an unvectorized im2col
+timings use CUDA events after data placement and exclude          buffer before calling a library GEMM, rather than fusing the
+host-device transfers and validation.                             convolution like the hand-tuned input. Outputs are validated
+                                                                  against vendor libraries where available (NVPL/ArmPL on
+B. Models and Inference                                           the CPU; cuDNN/cuFFT/cuBLAS/cuSPARSE on the GPU)
+   We evaluate two open-weight LLMs independently in              and otherwise against high-precision or hand-coded references
+all workflows: gpt-oss-120b (O120) [20], a 117B-                  (e.g., binary128 for DDGEMM and an FP64 reference for
+parameter MoE (∼5.1B active) with controllable reasoning,         DFSpMM). Correctness is checked by benchmark-specific val-
+and qwen-3-235b-a22b-instruct-2507 (Q235) [21],                   idation drivers at the benchmarking problem sizes, using per-
+a ∼235B-parameter MoE (∼22B active) general-purpose non-          element relative error |x − xref |/ max(|xref |, 10−12 ) against
+thinking instruct model. For inference, both models are served    the listed tolerance; Conv2D additionally accepts a maximum
+through the Cerebras inference API1 with temperature 0.5,         absolute error of 10−4 . DFSpMM and DDGEMM use double-
+max_completion_tokens=16384, and no fixed random                  word arithmetic [23], representing a value as an unevaluated
+                                                                  sum of two native words: double-double (DD) uses two
+ 1 https://www.cerebras.ai/inference                              FP64 words (a ∼106-bit significand) and double-float (DF)
+                                                                   TABLE I
+ B ENCHMARK KERNELS AND EVALUATION SETTINGS . G ROUPS ARE DIVERGENT- STYLE (D IV.), DEPENDENCY / CONVENTION - DOMINATED (D OM .), AND
+       SHARED - STYLE (S HR .); ‘*’ DENOTES HAND - CODED OR DIFFERENT- PRECISION REFERENCE PERFORMANCE . T OL . IS THE PER - ELEMENT
+                                 RELATIVE - ERROR TOLERANCE ; C ONV 2D ALSO ACCEPTS A 10−4 ABSOLUTE ERROR .
+
+
+Group   Kernel        Problem                      CPU-input structure and                        LOC    Unit    Input      Ref. perf       Tol.
+                                                   GPU-side interpretation                                        perf     CPU      GPU
+Div.    Conv2D        2D convolution (FP32),       Filter-transpose cache, blocking, NEON         142   GFlops   2328     474.9   24647    10−3
+                      N=16, C=32, K=64,            SIMD; GPU tiles with shared memory.
+                      H=W=96
+Div.    BFFT          Batched complex FP64         Radix-4 butterflies, bit reversal, twiddles;   123   GFlops   598.9    596.4    4907    10−8
+                      FFT, B=8192, N=1024          small FFTs remap differently on GPU.
+Div.    Softmax       Row-wise FP64 softmax,       Handwritten NEON exp, SIMD,                     67   GB/s     185.6   210.3*    1235    10−8
+                      M=1024, N=32768              buffering; maps to warp/block reductions.
+Div.    BGEMM         Batched FP64 GEMM,           NEON FP64 microkernel, blocking,               210   GFlops   1935     159.4   32848    10−10
+                      B=1024, M=N=K=128            prepacking; GPU uses batch/tile
+                                                   parallelism.
+Dom.    DFSpMM        Sparse–dense, double-float   Sparse access and DF arithmetic dominate;      148   GFlops    17.3   735.3*   2181*    10−7
+                      (DF) arithmetic (48-bit      structure constrains the GPU mapping.
+                      significand), CSR, 32
+                      nnz/row, M=K=24576,
+                      N=128
+Dom.    FFT           Single large complex FP64    Radix-4 butterflies, bit reversal, twiddles,   519   GFlops   209.8    170.0    3154    10−8
+                      FFT, N=4194304               NEON wrapper; stage dependences
+                                                   dominate.
+Dom.    BTDMA         Batched FP64 tridiagonal     Parallel Thomas, two-element elimination;       92   GB/s     295.7    159.4    141.1   10−8
+                      solve, B=32768, N=256        forward/backward dependences dominate.
+Dom.    DDGEMM        Dense GEMM,                  DD arithmetic dominates runtime over            86   GFlops    44.1     4.3*   569.9*   10−22
+                      double-double (DD)           parallelization.
+                      arithmetic (106-bit
+                      significand), M=N=K=256
+Shr.    Stencil       5-point FP64 Jacobi          NEON SIMD, buffering, locality                 116   GB/s     1404    970.8*   2789*    10−8
+                      stencil, N=3072, T=100       optimization; grid-update strategy reusable
+                                                   on GPUs.
+Shr.    SpMM          Sparse–dense (FP64), CSR,    p-loop unrolling, output tiling; CSR            98   GB/s     414.6   203.9*    752.7   10−10
+                      32 nnz/row, M=98304,         row-wise processing is a useful GPU hint.
+                      K=524288, N=128
+Shr.    GEMM          Dense FP64 GEMM,             NEON FP64 microkernel, blocking,               259   GFlops   305.5    2653    40895    10−8
+                      M=N=K=1024                   prepacking; data-movement intent stays
+                                                   useful.
+Shr.    SpMV          FP64 BSR banded sparse       Block-sparse format, expansion,                 63   GB/s     1508     685.6    2527    10−10
+                      matrix–vector,               vectorization are useful GPU hints.
+                      M=K=524288, BS=4
+
+
+
+is the FP32-word counterpart. DDGEMM and DFSpMM use                         calls; it gives Direct an extra reoptimization pass and serves
+the operation-count definitions of their GEMM and SpMM                      as an auxiliary call-count control for successful-trial perfor-
+counterparts. Except for FP32 Conv2D, interfaces are FP64.                  mance, not a success-rate control. Because Direct-3 spends its
+                  IV. S INGLE - SHOT W ORKFLOW                              extra call on reoptimization rather than retrying translation,
+                                                                            it does not test whether the same budget used for additional
+A. Method                                                                   translation or repair attempts would close Direct’s feasibility
+  We first use a one-pass Single-shot workflow to observe the               gap. The deoptimization phase removes architecture-specific
+basic effect of LLM-based deoptimization under three modes.                 optimizations while preserving the function signature, prob-
+  • Deopt-Reopt (D+R): input code → deoptimization →                        lem sizes, and numerical results within tolerance; only code
+     CUDA translation → reoptimization, using three LLM                     passing the same validation driver and tolerance (Table I) as
+     calls.                                                                 the input C++ is accepted. The translation phase converts the
+  • Direct (D): input code → CUDA translation → reopti-                     (possibly deoptimized) C++ code to a complete CUDA imple-
+     mization (no deoptimization), using two LLM calls.                     mentation preserving the entry-point contract: the generated
+  • Direct-3 (D3, control): Direct translation followed by                  function takes device pointers and implements only device-
+     reoptimization v1 and reoptimization v2, matching the                  side computation, while host allocation and host-device trans-
+     three LLM calls of D+R; D3 trials are newly sampled                    fers are handled by the benchmark harness. Reoptimization
+     and are not a subset of Direct trials. If translation does             then improves the CUDA code for the target GPU without
+     not produce a passing code (PASS), the trial stops; if v1              prescribing specific techniques. If a required stage fails to
+     fails, v2 is skipped, and if v2 fails, v1 is adopted.                  produce a passing adopted code, the trial is counted as a
+  Direct-3 tests whether a D+R successful-trial performance                 failure; when a later reoptimization stage fails, the last passing
+advantage can be explained only by the larger number of LLM
+CUDA code is retained.                                            fft), 18× (Q235 conv2d), and 5.4× (Q235 ddgemm);
+   Prompts specify the phase objective, input code, source/-      conversely Direct-3 was faster in four others, with D3/DR
+target languages, contract and numerical constraints, and         ratios of 1.3× (O120 ddgemm), 1.0× (O120 dfspmm), 2.4×
+previous-stage code or evaluation results; target hardware        (O120 btdma), and 2.5× (Q235 bfft). Of the five Single-
+information is given to the translation and reoptimization        shot main-series Deopt-Reopt advantages, three (conv2d on
+prompts but not the deoptimization prompt (a hardware-            both models and Q235 ddgemm) remained significant against
+agnostic step). We run 50 independent trials per mode and         Direct-3, so part of the advantage reflects the deoptimization
+model (150 per kernel-model pair, 3600 in total) and evaluate     phase itself rather than call count alone; on the other kernels
+success rate and the distribution/median of final performance     the call-count-matched control no longer favors Deopt-Reopt.
+over successful trials; following the common evaluation setting   Full Direct-3 statistics are in the released artifact.
+of Section III, the three modes share the LLM, temperature,          Overall, Single-shot Deopt-Reopt most clearly helps
+prompts, problem sizes, validation, and hardware.                 conv2d (both models) and sharply raises Q235 feasibility,
+                                                                  but the successful-trial performance comparison is mixed —
+B. Results                                                        Direct is significantly faster on several kernels (O120 ddgemm
+   Figure 1 shows the Single-shot workflow results. Both this     and btdma, Q235 bfft) — and Deopt-Reopt costs about
+figure and Figure 2 (Iterative) use a 3×4 kernel grid; each       50% more LLM calls than Direct.
+panel places the two models side by side with boxplots over
+                                                                                    V. I TERATIVE W ORKFLOW
+successful trials for Direct, Direct-3 (Single-shot only), and
+Deopt-Reopt.                                                      A. Method
+   Success rates vary widely by model and kernel. O120               Single-shot is sensitive to one LLM output, so we also
+obtained successful trials for all twelve kernels, whereas        use an Iterative workflow that repeatedly plans, generates,
+Q235 had 0/50 successes in both Direct and Deopt-Reopt for        evaluates, repairs, and selects candidates. This compares the
+spmm and gemm. At the same time, Q235 achieved near-              two modes under a search process closer to practical HPC
+complete success on spmv under Direct, with Deopt-Reopt           porting, where both receive the same repair and iteration
+at a high but lower rate. Feasibility thus depends more on        opportunities.
+model–kernel compatibility than on model strength alone.             Each phase (deoptimization, translation, reoptimization, and
+Accordingly, Table II should be read with success rate and        direct translation) runs for up to three generations. In each
+successful-trial performance together, not median performance     generation:
+alone. Feasibility shifts are strongly model-dependent: Deopt-       1) the LLM acts as a project manager (PM) proposing a
+Reopt sharply raises Q235 success on most kernels, consistent            strategy from the current code and results;
+with Q235 being anchored to the input CPU implementation,            2) three programmer (PG) calls generate complete imple-
+whereas for O120 the effect is mixed and can even lower                  mentations;
+feasibility.                                                         3) generated code is compiled, executed, and validated;
+   Across the two models, among 24 cases the Mann-Whitney            4) each PG may repair its code once on error; and
+U test was applied to 18 testable cases. After BH-FDR                5) the best correct candidate seeds the next generation or
+correction within the Single-shot main series, eight cases were          the final result.
+significant: five favored Deopt-Reopt (Q235 conv2d and               Direct omits deoptimization and passes the input code
+ddgemm, O120 conv2d, spmm, and gemm) and three favored            directly to translation. PM, PG, and repair calls use the same
+Direct (O120 ddgemm and btdma, Q235 bfft). Magnitudes             LLM and parameters, with role differences expressed only
+vary widely — DR/D ratios from over 40× down to ≈0.15×            in the prompt. In a single PM call, the model examines the
+(Direct faster) — so the performance effect is genuinely mixed    current code, current performance, and previous-generation PG
+rather than uniformly favoring Deopt-Reopt. These cases span      self-analyses, then emits N per-PG strategies (here N =3) that
+all three benchmark groups rather than concentrating in one:      each PG follows in the same generation. Because the three PGs
+only conv2d favors Deopt-Reopt on both models, while              share one PM call, tests use the final trial-level performance
+ddgemm reverses between models (Deopt-Reopt for Q235,             value rather than treating PGs as independent samples. Repair
+Direct for O120). The benefit is thus kernel- and model-          is triggered when a PG’s code fails to compile, fails to execute,
+specific rather than a property of a single kernel class, and     or fails validation; the failing code, the captured error message,
+on some dependency-dominated kernels (O120 ddgemm and             and a brief automated self-analysis are passed back to the same
+btdma) discarding the CPU structure instead hurts.                PG, which produces a fixed candidate that is re-validated.
+   To check whether the D+R successful-trial performance             For deoptimization selection, we use LOC as a simple and
+advantage merely reflects its extra LLM call, we ran the          interpretable proxy for simplification: it reflects removal of
+auxiliary Direct-3 control (three LLM calls, no deoptimization;   SIMD expansion and loop unrolling, but not portability as a
+a performance, not success-rate, control) for all 24 cases with   whole. Among candidates that pass validation, deoptimization
+50 trials each, of which 19 were testable. Deopt-Reopt was        adopts the smallest-LOC code subject to being smaller than the
+significantly above Direct-3 (unadjusted) in four cases, with     input CPU LOC, whereas reoptimization adopts the smallest-
+median DR/D3 ratios of 1.3× (O120 conv2d), 1.3× (O120             runtime code. When no valid candidate is smaller than the
+       Conv2D              BFFT             Softmax             BGEMM                 Conv2D               BFFT              Softmax             BGEMM
+       TFlops/s           TFlops/s            TB/s              TFlops/s              TFlops/s            TFlops/s             TB/s              TFlops/s
+
+
+
+
+                                     1.6
+
+
+
+
+                                                         8
+
+
+
+
+                                                                                                                                          8
+                                                                               8
+6
+
+
+
+
+                                                                                                                     1.6
+                                                                                                 1.6
+                  0.8
+
+
+
+
+                                     0.8
+
+
+
+
+                                                         4
+
+
+
+
+                                                                                                                                          4
+                                                                               4
+3
+
+
+
+
+                                                                                                                     0.8
+                                                                                                 0.8
+                  0.4
+                  0.0
+
+
+
+
+                                                                                                 0.0
+
+
+
+
+                                                                                                                                          0
+                                                         0
+
+
+
+
+                                                                               0
+0
+
+
+
+
+                                                                                                                     0.0
+                                     0.0
+    20
+
+             35
+
+
+                       20
+
+                               35
+
+
+                                          20
+
+                                                  35
+
+
+                                                             20
+
+                                                                     35
+
+
+
+
+                                                                                   20
+
+                                                                                            35
+
+
+                                                                                                       20
+
+                                                                                                               35
+
+
+                                                                                                                          20
+
+                                                                                                                                  35
+
+
+                                                                                                                                              20
+
+                                                                                                                                                      35
+  O1
+
+           Q2
+
+
+                     O1
+
+                             Q2
+
+
+                                        O1
+
+                                                Q2
+
+
+                                                           O1
+
+                                                                   Q2
+
+
+
+
+                                                                                 O1
+
+                                                                                          Q2
+
+
+                                                                                                     O1
+
+                                                                                                             Q2
+
+
+                                                                                                                        O1
+
+                                                                                                                                Q2
+
+
+                                                                                                                                            O1
+
+                                                                                                                                                    Q2
+       DFSpMM              FFT               BTDMA             DDGEMM                 DFSpMM                FFT               BTDMA             DDGEMM
+       TFlops/s          GFlops/s             TB/s             TFlops/s               TFlops/s            TFlops/s             TB/s             TFlops/s
+
+
+
+
+                                                                               3.0
+                                                        0.8
+
+
+
+
+                                                                                                                                        1.0
+                    0
+
+
+
+
+                                                                                                 0.6
+2
+
+
+
+
+                                     0.8
+                  60
+
+
+
+
+                                                                                                                     0.8
+                                                                               1.5
+                                                        0.4
+
+
+
+
+                                                                                                                                        0.5
+                    0
+
+
+
+
+                                                                                                 0.3
+1
+
+
+
+
+                  30
+
+
+
+
+                                     0.4
+
+
+
+
+                                                                                                                     0.4
+                    0
+
+
+
+
+                                                                                                 0.0
+                                                                               0.0
+
+
+
+
+                                                                                                                                        0.0
+0
+
+
+
+
+                                                        0.0
+
+
+
+
+                                                                                                                     0.0
+      20
+
+            35
+
+
+                        20
+
+                              35
+
+
+                                           20
+
+                                                 35
+
+
+                                                              20
+
+                                                                    35
+
+
+
+
+                                                                                     20
+
+                                                                                           35
+
+
+                                                                                                       20
+
+                                                                                                               35
+
+
+                                                                                                                           20
+
+                                                                                                                                  35
+
+
+                                                                                                                                              20
+
+                                                                                                                                                      35
+  O1
+
+           Q2
+
+
+                     O1
+
+                             Q2
+
+
+                                        O1
+
+                                                Q2
+
+
+                                                           O1
+
+                                                                   Q2
+
+
+
+
+                                                                                 O1
+
+                                                                                          Q2
+
+
+                                                                                                     O1
+
+                                                                                                             Q2
+
+
+                                                                                                                        O1
+
+                                                                                                                                Q2
+
+
+                                                                                                                                            O1
+
+                                                                                                                                                    Q2
+       Stencil             SpMM               GEMM               SpMV                  Stencil             SpMM               GEMM                SpMV
+        TB/s                GB/s             TFlops/s             TB/s                  TB/s                TB/s             TFlops/s              TB/s
+                                                                               3.2
+                                                        2.4
+                    0
+                  80
+2.8
+
+
+
+
+                                                                                                                      8
+                                      4
+
+
+
+
+                                                                                                 0.8
+
+
+
+
+                                                                                                                                        2.4
+                                                                               2.8
+                                                        2.0
+                    0
+                  40
+
+
+
+
+                                                                                                                      4
+                                      2
+
+
+
+
+                                                                                                 0.4
+2.4
+
+
+
+
+                                                                                                                                        1.6
+                                                                               2.4
+                                                        1.6
+                    0
+
+
+
+
+                                                                                                                      0
+                                      0
+
+
+
+
+                                                                                                 0.0
+      20
+
+            35
+
+
+                        20
+
+                              35
+
+
+                                           20
+
+                                                 35
+
+
+                                                              20
+
+                                                                    35
+
+
+
+
+                                                                                     20
+
+                                                                                           35
+
+
+                                                                                                       20
+
+                                                                                                               35
+
+
+                                                                                                                           20
+
+                                                                                                                                  35
+
+
+                                                                                                                                              20
+
+                                                                                                                                                      35
+  O1
+
+           Q2
+
+
+                     O1
+
+                             Q2
+
+
+                                        O1
+
+                                                Q2
+
+
+                                                           O1
+
+                                                                   Q2
+
+
+
+
+                                                                                 O1
+
+                                                                                          Q2
+
+
+                                                                                                     O1
+
+                                                                                                             Q2
+
+
+                                                                                                                        O1
+
+                                                                                                                                Q2
+
+
+                                                                                                                                            O1
+
+                                                                                                                                                    Q2
+           Direct              Direct-3                 Deopt+Reopt                                   Direct               Deopt+Reopt
+
+Fig. 1. Single-shot final performance (50 trials). D/D3/DR denote successful   Fig. 2. Iterative final performance (50 trials). D/DR denote successful trials.
+trials.
+
+
+input, the input is carried forward unchanged; this occurred                   were concentrated in Q235: Deopt-Reopt recovered several
+in only 1.0% (11/1110) of successful Iterative Deopt-Reopt                     Q235 kernels with few or no Single-shot successes, while
+trials, so the arm is essentially genuine deoptimization. If any               O120 retained successful trials for all twelve kernels. Of the 24
+phase fails to obtain a valid candidate, the trial is counted as               cases, 23 were testable; after BH-FDR correction within Itera-
+a translation failure. Concretely, a phase fails only when none                tive seven were significant — five favored Deopt-Reopt (Q235
+of its candidates passes validation across all generations and                 conv2d, ddgemm, and bgemm; O120 bfft and softmax)
+repair attempts (here, up to 3×3×2 attempts: three genera-                     and two favored Direct (O120 and Q235 stencil). Only the
+tions, three PG candidates per generation, and two attempts                    three Q235 cases carry a large effect: conv2d and ddgemm
+per candidate—one initial attempt plus one repair). Each                       reach DR/D median ratios of 8× and 7×, and for bgemm the
+Iterative trial is more expensive than Single-shot; we run 50                  gap is feasibility-driven (Direct succeeds in only 7/50 trials,
+trials per kernel-mode for both models, evaluating translation                 mostly near-failures). The remaining four significant cases are
+success rate, execution performance, and LOC. The twelve                       far smaller — O120 bfft at 1.3×, and O120 softmax and
+kernels therefore produce 2400 Iterative trials, with Deopt-                   the two stencil cases within a few percent. For O120, then,
+Reopt’s extra-phase cost included; success-rate comparisons                    iteration largely closes the Single-shot gap by letting Direct
+are within-model.                                                              also adapt toward the GPU. For Q235 fft, both workflows
+                                                                               have median performance near 1 GFlops; the outputs pass
+B. Results                                                                     validation but stay far below the GPU reference, i.e., they do
+   Results are shown in Figure 2, with performance and LOC                     not reach high performance. A large median gap need not be
+progression in Figure 3.                                                       significant: several sizeable median differences in Table II are
+   In Iterative, repeated generation, repair, and selection par-               not statistically significant, so medians must be read together
+tially mitigated the Single-shot feasibility problems, which                   with the test.
+      Conv2D (TFlops/s)                                   BFFT (GFlops/s)                              Softmax (TB/s)                          BGEMM (TFlops/s)
+    Q235 29/45 O120 50/50                              Q235 42/39 O120 50/50                       Q235 22/43 O120 50/47                     Q235 7/48 O120 50/50
+                              150                                               200
+6                                            800                                            1.5                                                                      250
+                                                                                                                           100          4
+                                                                                150                                                                                  200
+4                             100            600                                                                                        3
+                                                                                            1.0                            75
+                                                                                                                                                                     150
+
+
+
+
+                                      LOC
+
+
+
+
+                                                                                     LOC
+
+
+
+
+                                                                                                                                LOC
+
+
+
+
+                                                                                                                                                                          LOC
+                                             400                                100
+                                                                                                                           50           2                            100
+2                             50                                                            0.5
+                                             200                                50                                         25           1                            50
+0                             0                0                                0           0.0                            0            0                            0
+      IN
+
+
+
+
+                                                     IN
+
+
+
+
+                                                                                                    IN
+
+
+
+
+                                                                                                                                              IN
+    DO1
+    DO2
+    DO3
+     CO
+    OP1
+    OP2
+    OP3
+
+
+
+
+                                                   DO1
+                                                   DO2
+                                                   DO3
+                                                    CO
+                                                   OP1
+                                                   OP2
+                                                   OP3
+
+
+
+
+                                                                                                  DO1
+                                                                                                  DO2
+                                                                                                  DO3
+                                                                                                   CO
+                                                                                                  OP1
+                                                                                                  OP2
+                                                                                                  OP3
+
+
+
+
+                                                                                                                                            DO1
+                                                                                                                                            DO2
+                                                                                                                                            DO3
+                                                                                                                                             CO
+                                                                                                                                            OP1
+                                                                                                                                            OP2
+                                                                                                                                            OP3
+        DFSpMM (TFlops/s)                                   FFT (GFlops/s)                             BTDMA (GB/s)                            DDGEMM (TFlops/s)
+      Q235 10/41 O120 49/49                             Q235 38/32 O120 50/48                      Q235 36/43 O120 50/49                     Q235 50/49 O120 50/49
+2.0                                                                             500         1000                           125         1.0                           125
+                                  200         600                                            800                           100
+1.5                                                                             400                                                    0.8                           100
+                                  150                                           300          600                           75          0.6                           75
+                                              400
+                                       LOC
+
+
+
+
+                                                                                      LOC
+
+
+
+
+                                                                                                                                 LOC
+
+
+
+
+                                                                                                                                                                          LOC
+1.0
+                                  100                                           200          400                           50          0.4                           50
+0.5                                           200
+                                  50                                            100          200                           25          0.2                           25
+0.0                               0                0                            0              0                           0           0.0                           0
+        IN
+      DO1
+      DO2
+      DO3
+
+
+
+
+                                                         IN
+       CO
+      OP1
+      OP2
+      OP3
+
+
+
+
+                                                       DO1
+                                                       DO2
+                                                       DO3
+
+
+
+
+                                                                                                                                               IN
+                                                        CO
+                                                       OP1
+                                                       OP2
+                                                       OP3
+
+
+
+
+                                                                                                     IN
+                                                                                                   DO1
+                                                                                                   DO2
+                                                                                                   DO3
+                                                                                                    CO
+                                                                                                   OP1
+                                                                                                   OP2
+                                                                                                   OP3
+
+
+
+
+                                                                                                                                             DO1
+                                                                                                                                             DO2
+                                                                                                                                             DO3
+                                                                                                                                              CO
+                                                                                                                                             OP1
+                                                                                                                                             OP2
+                                                                                                                                             OP3
+         Stencil (TB/s)                                     SpMM (GB/s)                               GEMM (TFlops/s)                             SpMV (TB/s)
+    Q235 47/45 O120 49/49                              Q235 14/44 O120 50/50                        Q235 1/42 O120 50/50                     Q235 50/48 O120 50/50
+3                                            800                                                                           250                                       80
+                              100                                               125           6                                        2.5
+                                             600                                100                                        200         2.0                           60
+2                             80
+                              60                                                75            4                            150         1.5
+                                      LOC
+
+
+
+
+                                                                                      LOC
+
+
+
+
+                                                                                                                                 LOC
+
+
+
+
+                                                                                                                                                                          LOC
+                                             400                                                                                                                     40
+1                             40                                                50                                         100         1.0
+                                             200                                              2                                                                      20
+                              20                                                25                                         50          0.5
+0                             0                0                                0             0                            0           0.0                           0
+      IN
+
+
+
+
+                                                     IN
+
+
+
+
+                                                                                                    IN
+
+
+
+
+                                                                                                                                               IN
+    DO1
+    DO2
+    DO3
+     CO
+    OP1
+    OP2
+    OP3
+
+
+
+
+                                                   DO1
+                                                   DO2
+                                                   DO3
+                                                    CO
+                                                   OP1
+                                                   OP2
+                                                   OP3
+
+
+
+
+                                                                                                  DO1
+                                                                                                  DO2
+                                                                                                  DO3
+                                                                                                   CO
+                                                                                                  OP1
+                                                                                                  OP2
+                                                                                                  OP3
+
+
+
+
+                                                                                                                                             DO1
+                                                                                                                                             DO2
+                                                                                                                                             DO3
+                                                                                                                                              CO
+                                                                                                                                             OP1
+                                                                                                                                             OP2
+                                                                                                                                             OP3
+                 Q235 Direct perf                              Q235 Direct LOC                        O120 Direct perf                  O120 Direct LOC
+                 Q235 Deopt-Reopt perf                         Q235 Deopt-Reopt LOC                   O120 Deopt-Reopt perf             O120 Deopt-Reopt LOC
+
+
+Fig. 3. Performance and LOC progression in Iterative (50 trials) over up to three generations. The horizontal axis traces the workflow stages: IN (input
+C++), DO1–DO3 (deoptimization generations), CO (CUDA translation), and OP1–OP3 (reoptimization generations); Direct has no DO stage. Solid line with
+band: performance median and Q1–Q3 (left axis); dashed line: LOC (right axis). Marker shape encodes mode (square: Direct, circle: Deopt-Reopt) and color
+encodes model. Each panel title lists per-model Direct/Deopt-Reopt success counts (out of 50 trials), consistent with Table II.
+
+
+
+   Zero-success Single-shot recovery is most visible for Q235,                               the divergent-style O120 conv2d Direct catches up under
+where PM-driven strategy updates and one allowed repair                                      Iterative — so it is only an interpretive framework.
+provide a recovery path. Deopt-Reopt markedly raises Q235
+Iterative feasibility, recovering several kernels (bgemm, spmm,                                                       VI. C ONCLUSION
+gemm, dfspmm) that Direct rarely compiles.
+                                                                                                We evaluated Deopt-Reopt for LLM-based C++-to-CUDA
+   Overall, Iterative narrows the mode difference markedly for                               porting on twelve HPC kernels. In Single-shot, Deopt-Reopt
+O120, whereas Q235 retains substantial Deopt-Reopt advan-                                    was significantly faster among successful trials in five testable
+tages on conv2d, ddgemm, and bgemm.                                                          cases — most clearly for conv2d, where the CPU opti-
+   Table II summarizes the win/loss pattern; Single-shot and                                 mization structure diverges from the natural GPU strategy —
+Iterative each use 50 trials. Because these medians are con-                                 but Direct was faster in three (O120 btdma and ddgemm,
+ditional on success, end-to-end performance also depends on                                  Q235 bfft), so removing CPU-specific optimizations is not
+the success rate: weighting a conditional median by success                                  universally beneficial; an exploratory Direct-3 control left the
+rate can reverse the favored mode, so the medians should                                     call-count-matched comparison roughly balanced. In Iterative,
+be read together with the success columns. The three-group                                   repeated generation and repair narrowed the gap, markedly
+classification has clear exceptions — the shared-style kernel                                for O120; Q235, however, retained large Deopt-Reopt ad-
+O120 spmm shows a large Single-shot Deopt-Reopt advantage,                                   vantages on conv2d, ddgemm, and bgemm (after BH-FDR
+the divergent-style kernel Q235 bfft favors Direct, and on                                   correction, seven of 23 testable cases stayed significant, but
+                                                              TABLE II
+C OMPARISON OF D IRECT (D) AND D EOPT-R EOPT (DR): SUCCESS RATE OVER ALL TRIALS AND MEDIAN PERFORMANCE OVER SUCCESSFUL TRIALS . A
+   MARKER ON A MEDIAN MEANS THAT MODE IS SIGNIFICANTLY FASTER AMONG SUCCESSFUL TRIALS — ∗ UNADJUSTED P<0.05, † ALSO AFTER
+BH-FDR CORRECTION ; § MARKS A MEDIAN OVER FEWER THAN THREE SUCCESSFUL TRIALS ( NOT TESTED ). P ERFORMANCE UNITS FOLLOW THE U NIT
+                                                         COLUMN IN TABLE I.
+
+
+                                                       O120                                                    Q235
+           Group      Bench    Single-shot (50 trials)      Iterative (50 trials)      Single-shot (50 trials)      Iterative (50 trials)
+                             Success (%) Median perf Success (%) Median perf Success (%) Median perf Success (%) Median perf
+                             D    DR        D     DR D        DR         D      DR D      DR        D      DR D       DR        D       DR
+           Divergent Conv2D 64     70     1824 2704∗† 100 100          2512 2908∗ 12      96       106 4366∗† 58       90      545 4389∗†
+                     BFFT    48    52      228 164 100 100              370 467∗† 12      66     309∗† 46 84           78      319      273
+                     Softmax 94    90     1315 1317 100 94             1322 1385∗† 2      52       20§     18 44       86       35       34
+                     BGEMM 88      90      552 4546∗ 100 100           3666 4485 0        94        —      354 14      96      1.79 4474∗†
+           Dominated DFSpMM 86     82      801 797 98          98       850     860 4     88      463§ 2346 20         82      485      355
+                     FFT     42    56      288 424 100 96               336     402 2     20     0.909§ 0.958 76       64      1.08 0.979
+                     BTDMA 92      44    923∗† 380 100 98              940∗ 869 8         10       927 404 72          86      504      486
+                     DDGEMM 66     82    714∗† 564 100 98               819     826 42    80        89 510∗† 100 98            119 848∗†
+           Shared    Stencil 82    58    2670∗ 2570 98         98 2849∗† 2788 36          62      2708 2799 94         90 2919∗† 2840
+                     SpMM    66    54       51 685∗† 100 100            700     723 0      0        —       — 28       88      251      130
+                     GEMM    84    66     4416 4731∗† 100 100          4732 4748 0         0        —       —     2    84      181§ 4676
+                     SpMV    68    60     1719 1714 100 100            2216 2139 96       72      1687 1686 100 96             1711 1760
+
+
+
+only these three carry a large effect). Because performance is               [2] A. TehraniJamsaz, A. Bhattacharjee, L. Chen, N. K. Ahmed, A. Yaz-
+measured over successful trials, a lower success rate can offset                 danbakhsh, and A. Jannesari, “CodeRosetta: Pushing the Boundaries of
+                                                                                 Unsupervised Code Translation for Parallel Programming,” in Advances
+a conditional gain, so the evidence supports a conditional-                      in Neural Information Processing Systems, vol. 37, 2024, pp. 100 965–
+performance benefit, not a guaranteed end-to-end one. In sum,                    100 999.
+Deopt-Reopt is an effective but non-universal technique for                  [3] L. Chen, B. Lei, D. Zhou, P.-H. Lin, C. Liao, C. Ding, and A. Jannesari,
+                                                                                 “Fortran2CPP: Automating Fortran-to-C++ Translation using LLMs
+LLM-based GPU porting, with gains that depend on the kernel,                     via Multi-Turn Dialogue and Dual-Agent Integration,” arXiv preprint
+the model, the search budget, and the success rate.                              arXiv:2412.19770, 2024.
+   The study is limited to two LLMs, one GPU environment,                    [4] S. Lee, S.-J. Min, and R. Eigenmann, “OpenMP to GPGPU: A Compiler
+                                                                                 Framework for Automatic Translation and Optimization,” in Proceedings
+twelve kernels, a single prompt-template family, and LOC as                      of the 14th ACM SIGPLAN Symposium on Principles and Practice of
+a proxy for simplification. Correctness was validated at the                     Parallel Programming (PPoPP 2009), 2009, pp. 101–110.
+benchmark problem sizes; generalization to unseen sizes, lay-                [5] S. Verdoolaege, J. C. Juega, A. Cohen, J. I. Gómez, C. Tenllado, and
+                                                                                 F. Catthoor, “Polyhedral Parallel Code Generation for CUDA,” ACM
+outs, sparsity patterns, and boundary cases remains untested. A                  Transactions on Architecture and Code Optimization, vol. 9, no. 4, pp.
+fully failure-inclusive analysis of the conditional comparison                   1–23, 2013, article 54.
+(best-of-N under a fixed call budget, bootstrap intervals) is                [6] M. Gruzewski, “Automated Transformation of OpenMP to CUDA Ker-
+                                                                                 nels Using AI Models,” Procedia Computer Science, vol. 270, pp. 3352–
+left to future work. The small per-case samples also yield                       3361, 2025.
+low statistical power, leaving some large median gaps non-                   [7] A. Ouyang, S. Guo, S. Arora, A. L. Zhang, W. Hu, C. Ré, and A. Mirho-
+significant. Future work includes larger codebases, more model                   seini, “KernelBench: Can LLMs Write Efficient GPU Kernels?” in
+                                                                                 Proceedings of the 42nd International Conference on Machine Learning
+families, automatic control of deoptimization degree, and sim-                   (ICML 2025), ser. Proceedings of Machine Learning Research, vol. 267,
+plification metrics beyond LOC; we report median ratios as a                     2025, pp. 47 356–47 415.
+rough magnitude indicator, while formal effect-size estimation               [8] W. Chen, J. Zhu, Q. Fan, Y. Ma, and A. Zou, “CUDA-LLM: LLMs
+                                                                                 Can Write Efficient CUDA Kernels,” arXiv preprint arXiv:2506.09092,
+is deferred to future analysis. The experimental code and data                   2025.
+are available at https://github.com/mukunoki/deopt_reopt.                    [9] Z. Zhang, R. Wang, S. Li, Y. Luo, M. Hong, and C. Ding, “CudaForge:
+                                                                                 An Agent Framework with Hardware Feedback for CUDA Kernel
+                                                                                 Optimization,” arXiv preprint arXiv:2511.01884, 2025.
+                       ACKNOWLEDGMENT                                       [10] N. R. Ranasinghe, S. M. Jones, M. Kucer, A. Biswas, D. O’Malley,
+                                                                                 A. Most, S. L. Wanna, and A. Sreekumar, “LLM-Assisted Translation
+   This work was supported by the “Joint Usage/Research                          of Legacy FORTRAN Codes to C++: A Cross-Platform Study,” in Pro-
+Center for Interdisciplinary Large-scale Information Infras-                     ceedings of the 1st Workshop on AI and Scientific Discovery: Directions
+tructures (JHPCN)” in Japan (Project ID: jh260065), JSPS                         and Opportunities. Association for Computational Linguistics, 2025,
+                                                                                 pp. 58–69.
+KAKENHI JP25K24387, and the JST Next-Generation Edge                        [11] Y. Wen, Q. Guo, Q. Fu, X. Li, J. Xu, Y. Tang, Y. Zhao, X. Hu, Z. Du,
+AI Semiconductor Research and Development Project JPM-                           L. Li, C. Wang, X. Zhou, and Y. Chen, “BabelTower: Learning to Auto-
+JES2511.                                                                         parallelized Program Translation,” in Proceedings of the 39th Interna-
+                                                                                 tional Conference on Machine Learning (ICML 2022), ser. Proceedings
+                                                                                 of Machine Learning Research, vol. 162, 2022, pp. 23 685–23 700.
+                           R EFERENCES                                      [12] L. Chen, N. Xu, W. Chen, B. Lei, P.-H. Lin, D. Zhou, R. Thakur,
+                                                                                 C. Ding, A. Jannesari, and C. Liao, “Beyond Code Pairs: Dialogue-
+ [1] A. Dhruv and A. Dubey, “Leveraging Large Language Models for                Based Data Generation for LLM Code Translation,” arXiv preprint
+     Code Translation and Software Development in Scientific Computing,”         arXiv:2512.03086, 2025.
+     in Proceedings of the Platform for Advanced Scientific Computing       [13] A. Shirafuji, Y. Oda, J. Suzuki, M. Morishita, and Y. Watanobe,
+     Conference (PASC ’25), 2025, pp. 1–9.                                       “Refactoring Programs Using Large Language Models with Few-Shot
+     Examples,” in Proceedings of the 30th Asia-Pacific Software Engineering
+     Conference (APSEC 2023), 2023.
+[14] B. Liu, Y. Jiang, Y. Zhang, N. Niu, G. Li, and H. Liu, “An Empirical
+     Study on the Potential of LLMs in Automated Software Refactoring,”
+     arXiv preprint arXiv:2411.04444, 2024.
+[15] J. Cordeiro, S. Noei, and Y. Zou, “LLM-Driven Code Refactoring:
+     Opportunities and Limitations,” in Proceedings of the 2025 IEEE/ACM
+     2nd International Workshop on Integrated Development Environments
+     (IDE), 2025, pp. 32–36.
+[16] L. De Tomasi, C. Di Sipio, A. Di Marco, and P. T. Nguyen, “Simplicity
+     by Obfuscation: Evaluating LLM-Driven Code Transformation with Se-
+     mantic Elasticity,” in Proceedings of the 29th International Conference
+     on Evaluation and Assessment in Software Engineering (EASE 2025),
+     2025.
+[17] M. T. Dearing, Y. Tao, X. Wu, Z. Lan, and V. Taylor, “Leveraging LLMs
+     to Automate Energy-Aware Refactoring of Parallel Scientific Codes,”
+     arXiv preprint arXiv:2505.02184, 2025.
+[18] D. Beste, G. Menguy, H. Hajipour, M. Fritz, A. E. Cinà, S. Bardin,
+     T. Holz, T. Eisenhofer, and L. Schönherr, “Exploring the Potential of
+     LLMs for Code Deobfuscation,” in Detection of Intrusions and Malware,
+     and Vulnerability Assessment – DIMVA 2025, Proceedings, Part I, ser.
+     Lecture Notes in Computer Science, vol. 15747. Springer, 2025, pp.
+     267–286.
+[19] Y. Wang, X. Li, T. N. Nguyen, S. Wang, C. Ni, and L. Ding, “Natural
+     Is The Best: Model-Agnostic Code Simplification for Pre-trained Large
+     Language Models,” Proceedings of the ACM on Software Engineering,
+     vol. 1, no. FSE, pp. 586–608, 2024.
+[20] OpenAI, “gpt-oss-120b & gpt-oss-20b Model Card,” https:
+     //cdn.openai.com/pdf/419b6906-9da6-406c-a19d-1bb078ac7637/
+     oai_gpt-oss_model_card.pdf, 2025.
+[21] Qwen Team, “Qwen3-235B-A22B-Instruct-2507 Model Card,” https://
+     huggingface.co/Qwen/Qwen3-235B-A22B-Instruct-2507, 2025.
+[22] Y. Benjamini and Y. Hochberg, “Controlling the false discovery rate:
+     a practical and powerful approach to multiple testing,” Journal of the
+     Royal Statistical Society: Series B (Methodological), vol. 57, no. 1, pp.
+     289–300, 1995.
+[23] T. J. Dekker, “A floating-point technique for extending the available
+     precision,” Numerische Mathematik, vol. 18, no. 3, pp. 224–242, 1971.
+

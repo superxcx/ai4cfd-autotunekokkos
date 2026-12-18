@@ -1,0 +1,591 @@
+                                    LLNL-PROC-826165
+
+
+
+
+Batched Sparse Iterative Solvers for
+Computational Chemistry Simulations on
+GPUs
+
+
+
+I. Aggarwal, A. Kashi, P. Nayak, C. J. Balos, C. S.
+Woodward, H. Anzt
+
+
+August 27, 2021
+
+
+ScalA21: 12th Workshop on Latest Advances in Scalable
+Algorithms for Large-Scale Systems
+St. Louis, MO, United States
+November 19, 2021 through November 19, 2021
+Disclaimer
+
+This document was prepared as an account of work sponsored by an agency of the United States
+government. Neither the United States government nor Lawrence Livermore National Security, LLC,
+nor any of their employees makes any warranty, expressed or implied, or assumes any legal liability or
+responsibility for the accuracy, completeness, or usefulness of any information, apparatus, product, or
+process disclosed, or represents that its use would not infringe privately owned rights. Reference herein
+to any specific commercial product, process, or service by trade name, trademark, manufacturer, or
+otherwise does not necessarily constitute or imply its endorsement, recommendation, or favoring by the
+United States government or Lawrence Livermore National Security, LLC. The views and opinions of
+authors expressed herein do not necessarily state or reflect those of the United States government or
+Lawrence Livermore National Security, LLC, and shall not be used for advertising or product
+endorsement purposes.
+          Batched Sparse Iterative Solvers for
+      Computational Chemistry Simulations on GPUs
+    Isha Aggarwal1 , Aditya Kashi2 , Pratik Nayak2 , Cody J. Balos3 , Carol S. Woodward3 , and Hartwig Anzt2,4
+                                   1
+                                Indian Institute of Information Technology (IIITS), Sri City, India
+                                 2
+                                   Karlsruhe Institute of Technology (KIT), Karlsruhe, Germany
+                             3
+                               Lawrence Livermore National Laboratory (LLNL), Livermore, USA
+                                        4
+                                          University of Tennessee (UTK), Knoxville, USA
+ isha.a18@iiits.in, aditya.kashi@kit.edu, pratik.nayak@kit.edu, balos1@llnl.gov, woodward6@llnl.gov, hartwig.anzt@kit.edu
+
+
+   Abstract—This paper presents batched iterative solvers for                   vector segments, with the latter allowing for a more localized
+GPU architectures. We elaborate on the design of the batched                    kernel execution. As a natural consequence, batched operations
+functionality aiming for optimal performance while still giving                 are traditionally designed to perform the same pre-defined
+the user some flexibility in terms of choosing a sparse matrix
+format, a preconditioner optimized for the distinct items of                    sequence of operations on all problems of the set. This allows
+the batch, and an application-specific stopping criterion that is               for handling all problems in a SIMD-fashion: the problem-
+evaluated for each problem in the batch, individually. Perfor-                  individual properties have no influence on the batched kernel
+mance results for benchmark problems coming from PeleLM                         execution. Given the strong demand for batched functionality
+simulations reveal the potential of the batched iterative solvers               and the possibility to leverage hardware characteristics in
+for computational chemistry simulations, and their advantage
+compared to the current vendor-provided batched solutions.                      the performance optimization of batched functionality, the
+   Index Terms—Sparse linear systems, batched solvers, GPU,                     community has agreed on a de-facto batched BLAS interface
+Ginkgo                                                                          convention [1] that mostly adheres to the vendor implementa-
+                                                                                tion of batched BLAS libraries [14], [16].
+                         I. I NTRODUCTION                                          Batched dense functionality is often used in sparse linear
+   Historically, batched functionality was developed for sce-                   algebra computations, for example when handling problems
+narios where many small and independent problems had to be                      that contain small dense blocks, such as high-order finite ele-
+tackled in parallel with the same algorithm, with each small                    ment discretizations or supernodal factorizations. At the same
+problem being too small to fully use the available compute                      time, there exists little work on batched sparse functionality.
+resources. In that sense, batched functionality is suitable for                 One of the earliest efforts on batched sparse functionality is
+data-parallel problems. Typical use cases for batched func-                     the batched sparse matrix vector product kernel developed
+tionality are parallel applications of a linear operator as a                   by Collins et al. [6]. However, the design and execution
+dense or sparse batched matrix vector multiplication [17],                      of the batched sparse matrix vector multiplication kernel is
+the parallel solution of a set of pairwise-independent linear                   different from the traditional batched functionality as it uses
+systems [7], or the parallel singular value decomposition [9].                  different storage formats for the distinct sparse problems and
+The use of these methods spans from high-order FEM schemes                      launches suitable kernels – matching the storage format –
+over tensor contractions in quantum Hall effects, astrophysics,                 via runtime polymorphism. With regard to batched sparse
+metabolic networks and quantum chemistry to image and                           direct solvers, we mention in passing some work on batched
+signal processing. With the rise of machine learning and the                    tri-diagonal and penta-diagonal systems [10], [18]. However,
+heavy use of deep neural networks, the batched dense matrix                     these are direct methods are restricted to batched tri- and
+matrix multiplication [2] has become the most prominent                         penta-diagonal systems, and typically utilize only one GPU
+use case for batched functionality. In many cases, the data-                    thread per batch entry to solve it sequentially. While this
+parallel problems arise by breaking down a large problem into                   approach is advantageous for certain types of problems, it
+many small problems that can be handled more efficiently                        does not utilize the fine grained parallelism as is possible with
+if they are considered independently. A colorful example is                     iterative methods.
+the application of a block-Jacobi preconditioner that can be                       In this paper, we develop batched sparse iterative linear
+expressed either by applying a block-diagonal matrix to a                       system solver kernels. This is, up to our knowledge, the
+global vector or by applying a set of small dense matrices to                   first time such functionality is developed and deployed in a
+                                                                                sustainable software ecosystem. The motivation for the effort
+  This research was supported by the Exascale Computing Project (17-SC-
+20-SC), a collaborative effort of the U.S. Department of Energy Office of       is the need in, for example, scientific reactive flow simulations.
+Science and the National Nuclear Security Administration. Isha Aggarwal,        As we will detail in Section II, combustion simulations with
+Aditya Kashi, Pratik Nayak, and Hartwig Anzt were also supported by the         the PeleLM software require the solution of small sparse
+“Impuls und Vernetzungsfond” of the Helmholtz Association under grant VH-
+NG-1241. Prepared by LLNL under Contract DE-AC52-07NA27344. LLNL-               linear problems reflecting the chemical reaction processes in
+PROC-826165.                                                                    every cell of a computational mesh, and these systems can be
+
+
+
+                                                                            1
+handled efficiently with sparse iterative solvers. However, the         where R(t, φ(t)) is the reaction term and F (t, φ(t)) is some
+design and implementation of batched sparse iterative solvers           forcing term, in each of the spatial discretization cells. Due to
+is much more complex, as they – as opposed to batched                   the numerical stiffness associated with the chemical kinetics,
+dense direct solvers – need to allow for more flexibility in            implicit time-stepping schemes, usually Backwards Differen-
+terms of accepting different preconditioners, handling different        tiation Formula (BDF) linear multi-step methods, are typically
+sparse matrix storage formats, and also have to monitor the             utilized to evolve the solution of (1) in time. Letting φn
+residual norms for detecting convergence. Also, the execution           approximate the solution of φ(tn ), the application of the BDF
+of batched sparse iterative methods is fundamentally different          method to (1) gives rise to a nonlinear system at every time
+from the traditional batched BLAS. With the convergence of              step,
+iterative methods heavily depending on the problem charac-                        G(φn ) ≡ φn − hn βn,0 f (tn , φn ) − an = 0          (2)
+teristics, it can happen that some problems need significantly
+more solver iterations than others. A good kernel implementa-           where f (tn , φn ) ≡ R(tn , φn ) + F (tn , φn ), hn is the temporal
+tion recognizes this aspect and moves from a classical SIMD-            step-size, βn,0 are coefficients of the method, and an is
+execution style to a “Single Kernel Multiple Data (SKMD)”               comprised of known data from prior time steps. Solving this
+execution style where the same kernel is applied to all data, but       nonlinear system with m + 1 Newton iterations requires the
+the kernel execution status may differ between the problems.            solution of the linear systems,
+   In Section III, we detail the design of batched sparse
+iterative solvers we chose to account for all these aspects.                               df
+                                                                            (I − hn βn,0      )[φn(m+1) − φn(m) ] = −G(φn(m) ).        (3)
+We elaborate in particular on how we design batched itera-                                 dφ
+tive solvers that come with the flexibility of using different                                                           df
+preconditioners, different stopping criteria, different sparse          The sparsity of the matrix A ≡ (I − hn βn,0 dφ      ) is dependent
+matrix storage formats, and monitor the solver convergence              on the chemical reaction mechanism.
+for each system in the batch individually. After presenting                This implies that for each spatial discretization cell, a linear
+all implementation details, in Section IV we investigate the            system has to be solved, where all the systems share the
+accuracy, convergence, hardware performance, and time-to-               same sparsity pattern. As solving a single system does not
+solution of the batched sparse iterative solver technology. This        include enough work and parallelism to efficiently leverage
+includes the evaluation for benchmark problems arising in               the compute power of a GPU, one approach is to group K of
+real-world PeleLM combustion applications. In Section V,                the ODE systems (each of which are of size N ) together into
+we summarize our findings and provide a roadmap for the                 a larger ODE system that is evolved in time as one system of
+extension of the batched sparse iterative functionality that we         KN ODEs [8]. Following this approach, the linear system (3)
+plan to provide in the Ginkgo open source library [4], [5]. In          becomes a KN × KN system where
+summary, we make the following contributions:                                                                         
+                                                                                                A1 0 · · ·         0
+   • We design an interface to batched sparse iterative solvers                                 0 A2 · · ·        0 
+      that allows for in-kernel templating of the sparse matrix                          A= .
+                                                                                               
+                                                                                                       .    .       ..  .
+                                                                                                                       
+                                                                                                                                        (4)
+      format, the preconditioner, and the stopping criterion;                                   ..    ..     ..     . 
+   • Using this interface, we design batched sparse Krylov                                       0     0    ···   AK
+      solvers and batched sparse relaxation methods;
+   • We deploy production-ready batched sparse iterative
+                                                                           The downside of this approach is that a solver applied
+      solver functionality for NVIDIA GPUs in the Ginkgo                to the large linear system is unable to acknowledge that
+      open source library;                                              the distinct diagonal blocks differ in their condition numbers
+   • We evaluate the batched sparse iterative solvers with
+                                                                        and hence exhibit different convergence characteristics when
+      regard to performance, accuracy, and multiprocessor ef-           targeted with an iterative solver. An alternative is to employ
+      ficiency for real-world application problems;                     batched iterative functionality that handles each diagonal block
+   • We compare the batched sparse preconditioned iterative
+                                                                        individually, leveraging the property of all systems sharing
+      solvers in the time-to-solution metric with batched direct        the same sparsity pattern and solving many linear systems
+      solvers suitable for the benchmark problems.                      in parallel to exploit the hardware concurrency and compute
+                                                                        power of modern GPUs. This approach does not require
+                       II. M OTIVATION                                  assembling the large block-diagonal linear system (4), as
+                                                                        each block associated with the individual ODEs for distinct
+   The simulation of hydrodynamic processes with reaction
+                                                                        discretization cells can be operated on concurrently.
+systems occur frequently in combustion and astrophysical ap-
+plications. These systems typically operator split the reactions           To demonstrate the validity of this approach, in this paper
+from the hydrodynamics and thus require the solution of many            we include real-world test cases from the PeleLM application
+independent chemical reaction ordinary differential equations           code [11], [15]. In some detail, we solve reactive flow systems
+(ODEs) systems,                                                         using the CVODE package of the SUNDIALS library [12],
+                                                                        [13] to supply implementations of fully adaptive BDF methods
+        φ0 (t) = R(t, φ(t)) + F (t, φ(t)), φ(t) ∈ RN ,       (1)        for the combustion mechanisms.
+
+
+
+                                                                    2
+ III. I MPLEMENTATION OF BATCHED ITERATIVE SOLVERS                      data in main memory. Most batched sparse operations, like
+    In this section, we discuss the design and the interface            the batched sparse matrix vector product presented in [6]
+of batched sparse iterative solvers. The overall goal is to             are memory-bound kernels. Thus, when designing batched
+develop batched sparse iterative solvers to be flexible in              sparse iterative methods, it is important to minimize the access
+terms of accepting a preconditioner transforming the linear             to main memory. In particular, an optimal implementation
+systems Ai xi = bi , i = 1 . . . n into the preconditioned system       accesses all data needed only once in main memory, and
+Mi Ai xi = Mi bi , i = 1 . . . n with Mi being a preconditioner         then operates exclusively on data in cache or shared memory
+adjusted to the specific system Ai , but all preconditioners Mi         (multiprocessor memory).
+being of the same preconditioner type. We attempt to provide               Unfortunately, the amount of multiprocessor memory
+flexibility in                                                          (L1/L2 cache) is usually very limited. Depending on the
+    • choice of preconditioner
+                                                                        routine and problem characteristics, necessarily having all
+    • selection of convergence (stopping) criterion
+                                                                        cores of the multiprocessor processing one system of the batch
+    • choice of sparse matrix format
+                                                                        may result in a scenario where the multiprocessor memory is
+    • selection of metadata to be logged about the solver
+                                                                        insufficient to keep all data. In that case, leaving computational
+      progress (‘logger’).                                              resources unused (lower multiprocessor occupancy) can allow
+                                                                        for in-cache processing of the problems and faster kernel
+These are some of the tuning knobs generally available to
+                                                                        completion. Thus, it is a problem-dependent trade-off between
+the application scientist when they use iterative solvers. To
+                                                                        memory efficiency and multiprocessor activity. The use of
+the extent possible, these tuning knobs should be available
+                                                                        shared memory can either be enforced by means of static
+also in batched iterative solvers. The challenge is that at the
+                                                                        or dynamic shared memory, or anticipated by relying on
+same time, we need to aggressively tune for high performance.
+                                                                        the automatic caching policies of the hardware and runtime.
+While algorithm design decisions and implementation aspects
+                                                                        The latter can happen if a kernel repeatedly accesses the
+are always intertwined, in particular for batched functionality,
+                                                                        same memory location. It is important to note that automated
+it is often the implementation aspects that guide the design de-
+                                                                        caching is only possible for read operations on constant data.
+cisions. Thus, we decided to take the unconventional bottom-
+                                                                        For dynamic data, we need to explicitly use shared memory
+up approach in the presentation of the batched sparse iterative
+                                                                        to avoid main memory transactions. In iterative solvers, the
+solver functionality and start with design decisions motivated
+                                                                        system matrix and the right-hand side are constant data and
+by the hardware characteristics before discussing the high-
+                                                                        are repeatedly accessed over the algorithm execution. The
+level interface design.
+                                                                        iterative residual, the solution approximation, the Krylov basis
+A. Batched kernel execution on GPUs                                     vectors, and auxiliary helper vectors change over the algorithm
+   Broadly speaking, GPU architectures process kernels by               execution. Thus, for these entities, we allocate shared mem-
+means of “thread blocks” consisting of individual “threads”             ory to avoid main memory transactions. While static shared
+that are mapped to compute cores forming a multiprocessor.              memory usually allows for somewhat better performance, it
+The multiprocessor hard-wires cores in a way that a certain             requires knowledge about the problem size in advance, during
+number of cores always executes in strict SIMD fashion.                 compilation time. As we in general do not have the information
+This implies that the threads assigned to these cores execute           about the system characteristics and allocating too much static
+concurrently. The number of threads that are forced to SIMD             shared memory can reduce the multiprocessor occupancy, we
+execution depends on the hardware: on NVIDIA GPUs, a                    decided to use dynamic shared memory which is allocated at
+“warp” consists of 32 threads that always execute in parallel.          run-time after inferring the problem size.
+Threads that are part of the same warp can communicate via
+                                                                        C. Kernel launch, function calls and templating
+register shuffles, and threads part of the same thread block can
+communicate via shared memory. Threads of different thread                 The goal of minimizing main memory access also has
+blocks can communicate only via the GPU main memory. That               significant implications on the design and interface of the
+suggests to design batched routines in a way that each item             batched functionality. In particular, providing flexibility in
+of the batch is handled by a different thread block, where this         terms of the preconditioner, the sparse matrix storage format,
+thread block is consisting of one or multiple warps. In this            or the stopping criterion should not increase the memory
+setting, the number of systems of the batch that is handled             access volume, eg., in the sense of communicating between the
+concurrently on a multiprocessor depends on the hardware                iterative solver and the preconditioner via the main memory.
+specifications and the resource requirements of each thread             Instead, the flexibility should come without additional main
+block. We use this mapping between thread blocks and batch              memory accesses. This can be realized by having a single
+items in the design of the batched iterative solvers.                   kernel for all the operations in the iterative solver, instead of
+                                                                        having separate kernels with one each for the sparse matrix
+B. Data locality and the use of local shared memory                     vector product, the preconditioner, dot products and conver-
+   The performance of a significant portion of batched routines,        gence criteria, as would be the case with standard iterative
+including in particular level 1 and level 2 BLAS operations,            solvers for large single problems. The fact that all operations
+on modern GPU architectures is limited by access to the                 are executed within a single kernel, combined with the fact that
+
+
+
+                                                                    3
+one thread-block deals with one small linear system, means       others for providing the same solution quality. Generally, the
+that shared memory can be used to communicate among the          adaptation of the iteration count to the problem is realized by
+different operations.                                            monitoring the solver convergence and stopping the iteration
+   Further, to provide flexibility in the choice of preconditioner,
+                                                                 process once the monitored metric, e.g., the residual norm, hits
+for example, the preconditioner implementation needs to be in    a pre-defined threshold. When addressing a set of problems
+a function callable by different batched iterative solvers. We   with different properties, it may happen that this threshold
+would, however, like that (1) the GPU kernel is optimized as     is hit earlier for some problems, but needs more iterations
+a whole by the compiler, and (2) the relatively small batch      for other problems. A strategy to guarantee that all problems
+preconditioner implementations are inlined into the kernel       are solved to the required accuracy would be to consider
+to avoid the latency and slightly increased resource usage       the slowest convergence and continue the iteration process
+associated with actual function calls. Both these requirements   in a SIMD-fashion until the last system has been solved to
+can, at least in principle, be met by providing the precondi-    the required accuracy. However, this approach is obviously
+tioner implementation as a template parameter to the GPU         inefficient as resources are spent on handling systems that are
+kernel. The use of this C++ feature means that the cost          already completed. A more efficient approach is to monitor
+of dispatching to the correct function is transferred to the     the iteration process for all systems individually and schedule
+compilation phase, thus enabling the compiler to inline the      the next system to resources where the iteration process has
+code and more readily optimize the composite kernel. The         completed. This breaks up the SIMD execution style of the
+drawback of this approach (that we choose to accept) is that     batched routine as different items of the batch are potentially
+the flexibility in the preconditioner is limited in the sense that
+                                                                 handled with a different iteration count.
+the user cannot supply their own batched preconditioner after       From a global point of view, it is advantageous to avoid
+Ginkgo has been compiled, while this is allowed for standard     situations where some multiprocessors are still executing while
+(non-batched) Ginkgo solvers. Instead, the Ginkgo developers     others stall as no additional items are available. That would
+have the flexibility to define different batched preconditioners require scheduling “hard” systems needing many iterations
+and compile the batched solver kernel with them, without         first, or at least avoid handling them last. Unfortunately, this
+touching the well-tested solver implementation. The end user     information is generally not available, and the best we can
+then chooses the preconditioner from among the provided          do is to schedule the systems in sequence assuming that
+options. This general idea, illustrated using the preconditioner adjacent problems are, due to the application origin, similar in
+as an example, holds for the different components in Ginkgo      their characteristics. For the design and interface of batched
+batched solvers such as stopping criteria and loggers. We        sparse iterative solvers, the system-individual convergence
+illustrate the kernel signature and the call-site in the two     monitoring requires a decision on which metric to monitor, and
+snippets below. Note the template parameters on the kernel,      how to define the thresholds. We decide to integrate a simple
+and how most of them are inferred at the call-site from the      but customizable stopping criterion for the residual norm and
+arguments.                                                       generally use a pre-defined relative residual norm reduction
+                                                                 factor as the stopping criterion.
+              Listing 1: CUDA kernel signature                      For batched iterative solvers, each individual system is quite
+template <typename StopType, typename PrecType,                  small and in a majority of cases, we expect the operations
+     typename LogType, typename BatchMatrixType,
+     typename ValueType>                                         in the solver to take very little time. In order to avoid the
+__global__ void apply_kernel(int shared_gap,                     overhead of launching a kernel at every iteration, we place
+     int max_iter, gko::remove_complex<ValueType> tol, the iteration stepping loop within the solver kernel. Each
+     LogType logger, PrecType preconditioner,
+     const BatchMatrixType a, const unsigned stride,             thread maintains its own copy of the iteration count. However,
+     int nrhs, const ValueType *b, ValueType *x)                 because one thread-block solves one linear system and can
+                                                                 synchronize at relatively low cost, the value of the iteration
+                                                                 count is the same for all threads in a thread-block. One
+                    Listing 2: Kernel call site
+                                                                 possible disadvantage of keeping all operations in a single
+apply_kernel<stop::SimpleRelResidual<ValueType>>
+     <<<nbatch, default_block_size, shared_size>>>(              GPU kernel is that there is significant resource utilization in
+          shared_gap, opts.max_its, opts.residual_tol,           the compute units, such as registers, shared memory and the
+          logger, BatchJacobi<ValueType>(), a, b.stride, L1 cache. The usage of these resources needs to be managed
+          b.num_rhs, b.values, x.values);
+                                                                 so as to achieve a reasonable occupancy (see Table II). For this
+                                                                 work, we use an nvcc (the NVidia CUDA compiler) option
+D. System-individual monitoring of batched iterative solvers to limit the register usage.
+   In terms of execution, iterative solvers are fundamentally
+different from direct solvers as they generally do not execute E. Batch scaling operation
+a pre-defined sequence of operations or iterations, but adapt       For certain problems, it may be necessary to scale the
+the number of iterations to the specific problem to guarantee system by row and by column. Instead of solving Ax = b,
+a solution fulfilling the desired quality metrics. In fact, some we solve
+systems of the batch may require a longer iteration phase than                        S 1 AS 2 (S −1
+                                                                                                  2 x) = S 1 b                 (5)
+
+
+
+                                                                      4
+where S 1 and S 2 are diagonal matrices. This is akin to a split     The batched iterative solvers are the implementations avail-
+preconditioner, but in general, the scaling operators may have    able in the Ginkgo open source library 1 [3]. For this work,
+been computed using external information not derived from the     Ginkgo is compiled with the CUDA backend using CUDA
+matrix itself. This is important in linear systems solved within  version 10.1.243. For reference, we compare accuracy and
+certain kinds of ODE integrators and is standard in CVODE. In     performance of the batched iterative solvers with the batched
+Ginkgo, instead of applying it like a preconditioner, we choose   direct solvers that ship with this CUDA version (cuBLAS).
+to launch a preprocessing kernel to first explicitly scale the    We note that these batched direct solvers are operating on
+matrix and right-hand side before launching the solver kernel.    dense matrices. cuSparse does not yet have batched solvers
+Another kernel is launched after the solver has completed to      for general matrices.
+scale the solution vector back. This choice was made so that         For the experimental evaluation, we use test problems that
+the solver kernels do not need to allocate space in shared        are extracted from PeleLM combustion simulation runs using
+memory or cache for the scaling vectors, leading to better        the CVODE integrator [11], [12]. Each problem consists of
+occupancy. Note that the preconditioner (Jacobi, in this work)    a sequence of linear systems that all share the same sparsity
+is applied in addition to this scaling within the solver kernel   pattern but differ in the coefficients. Some key characteristics
+as described previously.                                          of the problems are listed in Table I.
+                                                                     An important factor impacting the convergence of an it-
+F. Batched iterative solver interface design
+                                                                  erative linear solver is the distribution of the eigenvalues.
+   Keeping in mind the constraints described in the foregoing Although the individual systems in a problem set have slightly
+paragraphs, we have arrived at the following user interface for different eigenvalue distributions, we visualize in Figure 1
+Ginkgo batched sparse iterative solvers. We provide classes the eigenvalue distribution for representative systems for the
+for different batched iterative solvers, and as usual in Ginkgo, distinct problems. As we can see, the eigenvalues are in all
+‘factory’ classes are automatically generated for solvers so that cases clustered around 1, with typically only a few eigenvalues
+users can easily create solver instances for specific options and away from 1 (note the log scale on the x-axes of these plots).
+an associated matrix. For batched solvers, the preconditioner That allows the Jacobi-preconditioned batched iterative solvers
+type and stopping criterion choice are accepted from the user to converge quickly. We configure the iterative solvers to
+as factory parameters. Because the solver implementations for terminate the iteration process once the residual norm has been
+the different platforms are templated on the preconditioner and decreased by 8 orders of magnitude. The visualization of the
+stopping criterion types, these runtime factory parameters are relative residual norms in Figure 2 demonstrates that the all
+then used to dispatch to the correct template instantiation of iterative solvers are able to reach that accuracy goal except
+the solver kernel. Thus, while users cannot provide their own for the batched Richardson solver that diverges for one system
+batched preconditioner implementations, it is relatively easy of the isooctane problem. We note that the specific iteration
+for the developers to add a new preconditioner and provide it count to reach this accuracy differs between solvers, problem
+as an option.                                                     classes, and individual systems in a batch. In Figure 3, we
+   We give an example of building and calling a Ginkgo relate the runtime of the batched solvers to the batch size in
+batched solver for an application programmer in the listing terms of matrix count in the batch. For the batched direct
+below. Note that the generation of the matrix mtx and vectors solver, the runtime includes the batched factorization time
+b and x is not shown.                                             and the batched triangular solve times. The runtime generally
+                                                                  grows linearly with the batch size. For isooctane (Figure 3e),
+    Listing 3: Creating and using a Ginkgo batched solver
+                                                                  we neglect the simple preconditioned Richardson solver as it is
+using T = ValueType;
+auto factory = BatchBicgstab<T>::build()                          unable to converge one entry of this problem, though batched
+          .with_preconditioner(type::jacobi)                      BiCGStab and GMRES work well.
+          .with_max_iterations(10u)                                  For the largest batches, the speedups over the batched dense
+          .with_rel_residual_tol(1e-8)
+          .with_tolerance_type(ToleranceType::relative)           direct   solver are presented in Figure 4: For all problems, the
+          .on(cuda);                                              GMRES solver is the fastest method for computing the solu-
+auto solver = factory->generate(mtx);                             tion. Compared to the batched dense direct solver, GMRES is
+std::shared_ptr<const BatchConvergence<T>> logger =
+          BatchConvergence<T>::create(cuda);                      between 2× and 25× faster.
+solver->add_logger(logger);                                          Finally, we investigate the performance-limiting factor. In
+solver->apply(b.get(), x.get());                                  Table II we list the profiling results obtained from profiling
+solver->remove_logger(logger.get());
+                                                                  the batched iterative solver execution with Nvidia Nsight. We
+                                                                  note that the limiting factor to achieving good performance
+               IV. E XPERIMENTAL E VALUATION                      is quite nuanced and problem-dependent. A few observations
+   For the experimental evaluation of the batched iterative are:
+solvers, we use an NVIDIA V100 GPUs equipped with 16GB               • All solver/problem combinations put significant pressure
+of main memory, a theoretical main memory bandwidth of 900               on all performance-limiting resources. The occupancy
+GB/s, and 84 multiprocessors providing a theoretical peak of
+7.8 TFLOP/s.                                                        1 https://github.com/ginkgo-project/ginkgo
+
+
+
+
+                                                                   5
+(a) dodecane lu                                 (b) drm19                                   (c) gri12
+
+
+
+
+   (d) gri30                                   (e) isooctane                                (f) lidryer
+                                   Fig. 1: Eigenvalues of the matrices
+
+
+
+
+(a) dodecane lu                                 (b) drm19                                   (c) gri12
+
+
+
+
+   (d) gri30                                   (e) isooctane                                (f) lidryer
+                  Fig. 2: Relative residuals at the end of the respective batched solvers
+
+
+
+
+                                                    6
+             (a) dodecane lu                                       (b) drm19                                   (c) gri12
+
+
+
+
+                    (d) gri30                                     (e) isooctane                                (f) lidryer
+                                                Fig. 3: Time taken by the respective solvers
+
+
+      Problem          Size     Non-zeros (A)   Non-zeros (L+U)                ranges between 43% and 62%. The L1 hit rate ranges
+      dodecane lu        54       2,332 (80%)       2,754 (94%)                between 44% and 70%. Within the compute unit (SM)
+      drm19              22         438 (90%)         442 (91%)                itself, the most utilized metric is the warp instruction
+      gri12              33         978 (90%)       1,018 (93%)
+      gri30              54       2,560 (88%)       2,860 (98%)                capacity of the load/store unit. This is always above 35%.
+      isooctane        144        6,135 (30%)      20,307 (98%)              • The size of the isooctane matrix requires us to allocate
+      lidryer            10          91 (91%)          91 (91%)                a significant amount of shared memory in particular
+TABLE I: Key characteristics of the benchmark problems                         for the GMRES solver. In consequence, for this matrix,
+extracted from PeleLM chemistry simulation runs.                               the shared memory becomes the limiting factor for the
+                                                                               multiprocessor occupancy. The achieved main memory
+                                                                               bandwidth of 418 GB/s and 680 GB/s indicates that the
+                                                                               main memory bandwidth becomes the limiting factor for
+                                                                               performance.
+                                                                             • For the small and dense gri30 problem, the performance
+                                                                               of the BiCGSTAB solver is primarily limited by the ca-
+                                                                               pacity to process load and store instructions from the L1
+                                                                               cache. The high L1 cache hit rate also demonstrate that
+                                                                               the performance-limiting factor has shifted from main
+                                                                               memory bandwidth to L1 cache performance. GMRES
+                                                                               for the same problem, however, is limited by memory
+                                                                               bandwidth. This may be due to the somewhat higher
+                                                                               shared memory usage for GMRES(4) used here, leaving
+                                                                               less L1 cache space for the matrix etc. in the common
+                                                                               L1/shared memory. This is reflected in the lower L1 hit
+                                                                               rate.
+
+Fig. 4: Speedup of batched iterative solvers over the CUBLAS                  In Figure 5 we visualize the solver performance accounting
+dense direct solver for the largest tested batch sizes in each             for the algorithm- and problem-specific arithmetic intensity
+problem class                                                              in the memory roofline model. The visualization shows that
+                                                                           all performance numbers are close to the roofline induced by
+
+
+
+                                                                       7
+                            Metric                               gri30 BiCGSTAB         gri30 GMRES         isooctane BiCGSTAB         isooctane GMRES
+                         Occupancy (%)                                  62.04                61.97                   61.99                    43.53
+                    Global mem. BW (GB/s)                              204.05               542.56                  680.71                   418.18
+                         L1 hit rate (%)                               71.37                 55.63                  44.89                     51.01
+          % of L1 cache read/write wavefront capacity                   67.09                45.75                   55.98                    35.15
+    % of warp instruction capacity of load/store unit (in SMs)          54.31                37.64                   45.27                    28.91
+
+                            TABLE II: Some achieved performance metrics as measured by Nvidia Nsight
+
+
+                                                                                     Proceedings, volume 9697 of Lecture Notes in Computer Science, pages
+                                                                                     21–38. Springer, 2016.
+                                                                                 [3] Isha Aggarwal, Aditya Kashi, Pratik Nayak, and Hartwig Anzt. Ginkgo
+                                                                                     development snapshot for comparison of batched iterative and direct
+                                                                                     solvers. https://doi.org/10.5281/zenodo.5282889, 2021.
+                                                                                 [4] Hartwig Anzt, Terry Cojean, Yen-Chen Chen, Goran Flegar, Fritz Göbel,
+                                                                                     Thomas Grützmacher, Pratik Nayak, Tobias Ribizel, and Yu-Hsiang
+                                                                                     Tsai. Ginkgo: A high performance numerical linear algebra library.
+                                                                                     Journal of Open Source Software, August 2020.
+                                                                                 [5] Hartwig Anzt, Terry Cojean, Goran Flegar, Fritz Göbel, Thomas
+                                                                                     Grützmacher, Pratik Nayak, Tobias Ribizel, Yuhsiang Mike Tsai, and
+                                                                                     Enrique S. Quintana-Ortı́. Ginkgo: A Modern Linear Operator Algebra
+                                                                                     Framework for High Performance Computing. arXiv:2006.16852 [cs],
+                                                                                     July 2020.
+                                                                                 [6] Hartwig Anzt, Gary Collins, Jack Dongarra, Goran Flegar, and En-
+                                                                                     rique S. Quintana-Ortı́. Flexible batched sparse matrix-vector product
+                                                                                     on GPUs. In Proceedings of the 8th Workshop on Latest Advances in
+                                                                                     Scalable Algorithms for Large-Scale Systems, ScalA ’17, New York, NY,
+                                                                                     USA, 2017. Association for Computing Machinery.
+                                                                                 [7] Hartwig Anzt, Jack Dongarra, Goran Flegar, and Enrique S. Quintana-
+                                                                                     Ortı́. Variable-size batched LU for small matrices and its integration into
+Fig. 5: Roofline of batched iterative solvers for the largest                        block-Jacobi preconditioning. In 2017 46th International Conference on
+tested batch size in two of the problem classes                                      Parallel Processing (ICPP), pages 91–100, 2017.
+                                                                                 [8] Cody J. Balos, David J. Gardner, Carol S. Woodward, and Daniel R.
+                                                                                     Reynolds. Enabling GPU accelerated computing in the SUNDIALS time
+                                                                                     integration library. Submitted to Parallel Comput., 2020.
+the main memory bandwidth of the hardware. As the batched                        [9] Wajih Halim Boukaram, George Turkiyyah, Hatem Ltaief, and David E.
+iterative solvers are not utilizing the full memory bandwidth,                       Keyes. Batched QR and SVD algorithms on GPUs with applications in
+                                                                                     hierarchical matrix compression. Parallel Comput., 74(C):19–33, May
+this demonstrates that the functionality makes efficient use of                      2018.
+all resources.                                                                  [10] Enda Carroll, Andrew Gloster, Miguel D. Bustamante, and Lennon Ó’
+                                                                                     Náraigh. A batched GPU methodology for numerical solutions of partial
+                          V. C ONCLUSION                                             differential equations. arXiv, 2107.05395, 2021.
+                                                                                [11] Marcus Day and John Bell. Numerical simulation of laminar reacting
+   We have presented batched iterative solver functionality for                      flows with complex chemistry. Combustion Theory and Modelling, 4,
+GPUs. The solvers allow for flexibility in terms of choosing                         12 1999.
+                                                                                [12] David J. Gardner, Daniel R. Reynolds, Carol S. Woodward, and Cody J.
+a preconditioner, using a sparse matrix format, and item-                            Balos. Enabling new flexibility in the SUNDIALS suite of nonlinear and
+individual stopping criteria evaluation. We have used an ex-                         differential/algebraic equation solvers. arXiv preprint arXiv:2011.10073,
+perimental evaluation on NVIDIA GPUs to demonstrate the                              2020.
+                                                                                [13] Alan C. Hindmarsh, Peter N. Brown, Keith E. Grant, Steven L. Lee,
+suitability and performance of the batched iterative solver                          Radu Serban, Dan E. Shumaker, and Carol S. Woodward. SUNDIALS:
+functionality for solving the in-cell chemical reaction equa-                        Suite of nonlinear and differential/algebraic equation solvers. 31(3):363–
+tions in combustion simulations. Future research will focus on                       396, 2005.
+                                                                                [14] Intel. Intel oneAPI Math Kernel Library. https://software.intel.com/
+developing advanced batched preconditioner functionality such                        content/www/us/en/develop/tools/oneapi/components/onemkl.html. Ac-
+as batched ILU preconditioning, and evaluating the potential of                      cessed: 2021-08-24.
+using the batched iterative solvers for other application fields,               [15] Andrew Nonaka, Marcus Day, and John Bell. A conservative, ther-
+                                                                                     modynamically consistent numerical approach for low mach number
+such as astrophysical applications or additive manufacturing                         combustion. Part I: Single-level integration. Combustion Theory and
+simulations.                                                                         Modelling, 22:1–29, 11 2017.
+                                                                                [16] NVIDIA. cuBLAS - basic linear algebra on NVIDIA GPUs. https:
+                            R EFERENCES                                              //developer.nvidia.com/cublas. Accessed: 2021-08-24.
+                                                                                [17] Satoshi Ohshima, Ichitaro Yamazaki, Akihiro Ida, and Rio Yokota. Op-
+ [1] Ahmad Abdelfattah, Timothy Costa, Jack Dongarra, Mark Gates, Azzam              timization of numerous small dense-matrix–vector multiplications in h-
+     Haidar, Sven Hammarling, Nicholas J. Higham, Jakub Kurzak, Piotr                matrix arithmetic on GPU. In 2019 IEEE 13th International Symposium
+     Luszczek, Stanimire Tomov, and Mawussi Zounon. A set of batched                 on Embedded Multicore/Many-core Systems-on-Chip (MCSoC), pages
+     basic linear algebra subprograms and LAPACK routines. ACM Trans.                9–16, 2019.
+     Math. Softw., 47(3), June 2021.                                            [18] Pedro Valero-Lara, I. Martı́nez-Pérez, Raül Sirvent, X. Martorell, and
+ [2] Ahmad Abdelfattah, Azzam Haidar, Stanimire Tomov, and Jack J.                   Antonio J. Peña. cuThomasBatch and cuThomasVBatch, CUDA routines
+     Dongarra. Performance, design, and autotuning of batched GEMM                   to compute batch of tridiagonal systems on NVIDIA GPUs. Concurrency
+     for gpus. In Julian M. Kunkel, Pavan Balaji, and Jack J. Dongarra,              and Computation: Practice and Experience, 30, 2018.
+     editors, High Performance Computing - 31st International Conference,
+     ISC High Performance 2016, Frankfurt, Germany, June 19-23, 2016,
+
+
+
+
+                                                                            8
+Reproducibility Appendix                                                         i) export BATCH_MATRIX_LIST_FILE=
+                                                                                    /path/to/matrix_list_file
+  In order to ensure reproducibility of results, we provide the
+                                                                            e) Set the benchmark to batch_solver:
+code as a Zenodo archive and elaborate on the settings and
+parameters used to produce these results.                                        i) export BENCHMARK=batch_solver
+                                                                             f) Set the batch solvers to benchmark:
+Obtaining the source code                                                        i) export BATCH_SOLVERS=bicgstab,
+   The source code is open-source and available on Zenodo                           gmres,direct
+(https://doi.org/10.5281/zenodo.5282889).                                   g) Set the solver convergence criteria
+                                                                                 i) export SOLVERS_PRECISION=1e-8
+Building and installing Ginkgo                                                  ii) export SOLVER_MAX_ITERATION=10000
+  To build G INKGO, the following components are necessary:                 h) Set the preconditioner if desired:
+  1) The CMake build platform.                                                   i) export PRECONDS=jacobi
+  2) A C++-14 compiler, gcc-7.5.0 was used in this paper.
+                                                                             i) Set the RHS to be read from a file in the
+  3) A CUDA installation, CUDA 10.1.243 was used in this
+                                                                                BATCH_MATRIX_FOLDER
+      paper.
+                                                                                 i) export SOLVERS_RHS=file
+  The Ginkgo library and the batched functionality use the
+same canonical CMake setup as elaborated in the Ginkgo                       j) Select the benchmark precision:
+documentation (https://ginkgo-project.github.io/ginkgo/doc/                      i) export BENCHMARK_PRECISION=double
+develop/install ginkgo.html).                                               k) Set the number of times to repeat the selected batch
+                                                                                of matrices in order to increase the problem size:
+Benchmarking                                                                     i) export NUM_BATCH_DUP=10
+   The different flags available are explained on the bench-            3) Run the benchmarks:
+marking documentation page: https://ginkgo-project.github.io/               a) ./run_all_benchmarks.sh
+ginkgo/doc/develop/benchmarking ginkgo.html. To reproduce
+the results in this paper, the following flags have to be set:        Our setup
+   1) Build settings:                                                    All our experiments were run on the Summit supercomputer
+        a) Compile G INKGO in release mode, (default with             at Oak-Ridge National Laboratory, US. Each node of Summit
+            CMake)                                                    consists of 6 NVIDIA V100 GPU’s connected to each other
+             i) -DCMAKE_BUILD_TYPE=Release                            and the CPU sockets with NVLINK bridges. gcc-7.5.0 was
+        b) Enable benchmarking (Set to ON by default:                 used as the host compiler and the CUDA Toolkit 10.1.243
+                                                                      was used as the device compiler.
+             i) -DGINKGO_BUILD_BENCHMARKS=ON
+        c) CMake command, when in the source directory:
+             i) mkdir build && cd build &&
+                cmake ..
+   2) Benchmark settings controlled through environment
+      variables:
+        a) Set G INKGO executor to CUDA:
+             i) export EXECUTOR=cuda
+        b) Read matrices from files instead of using the
+            SuiteSparse matrix collection:
+             i) export USE_SUITE_SPARSE=0
+        c) Arrange matrices in Matrix Market format. The
+            matrix class name as the main folder, with the
+            matrices, and if desired, the right hand sides in
+            subfolders with the matrix id as the folder name.
+            Set the folder to benchmark from:
+             i) export BATCH_MATRIX_FOLDER=
+                /path/to/batch_matrices
+        d) Provide a text file with list of matrices to
+            benchmark, with each line containing a ma-
+            trix class name to be benchmarked in the
+            BATCH_MATRIX_FOLDER:
+
+
+
+                                                                  9
+

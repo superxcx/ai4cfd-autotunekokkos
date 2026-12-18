@@ -1,0 +1,760 @@
+                                     Designing OP2 for GPU Architectures
+
+                             M.B. Gilesa , G.R. Mudaligea,∗, B. Spencerb , C. Bertollic , I. Regulyd
+                                         a Oxford e-Research Centre, University of Oxford, U.K.
+                                        b Dept. of Computer Science, University of Oxford, U.K.
+                                          c Dept. of Computing, Imperial College London, UK
+                                             d Pázmány Péter Catholic University, Hungary
+
+
+
+
+Abstract
+OP2 is an “active” library framework for the solution of unstructured mesh applications. It aims to decouple the
+specification of a scientific application from its parallel implementation to achieve code longevity and near-optimal
+performance through re-targeting the back-end to different multi-core/many-core hardware. This paper presents the
+design of the current OP2 library for generating efficient code targeting contemporary GPU platforms. In this we
+focus on some of the software architecture design choices and low-level optimizations to maximize performance on
+NVIDIA’s Fermi architecture GPUs. The performance impact of these design choices is quantified on two NVIDIA
+GPUs (GTX560Ti, Tesla C2070) using the end-to-end performance of an industrial representative CFD application
+developed using the OP2 API. Results show that for each system, a number of key configuration parameters need to be
+set carefully in order to gain good performance. Utilizing a recently developed auto-tuning framework, we explore the
+effect of these parameters, their limitations and insights into optimizations for improved performance.
+Keywords: Performance, GPU, CUDA, Unstructured mesh applications, auto-tuning
+
+
+1. Introduction                                                          Currently, unstructured mesh applications developed
+                                                                      using the OP2 API can be transformed into code that can
+OP2 is an “active” library framework for the solution                 be executed on a single multi-core and/or multi-threaded
+of unstructured mesh applications. It utilizes code gen-              CPU node (using OpenMP) or a single GPU (using
+eration to exploit parallelism on heterogeneous multi-                NVIDIA CUDA). This paper presents the key design
+core/many-core architectures. The “active” library ap-                features of the current OP2 library for generating efficient
+proach uses program transformation tools, so that a single            code targeting GPUs based on NVIDIA’s current Fermi
+application code written using the OP2 API is transformed             architecture. Based on an assessment of the actual
+into the appropriate form that can be linked against                  bandwidth relative to the theoretical peak, we show
+a target parallel implementation (e.g. OpenMP, CUDA,                  that we can achieve near-optimal performance for a
+OpenCL, AVX, MPI, etc.) enabling execution on different               significant application. This requires a number of design
+back-end hardware platforms.                                          optimizations based on a through understanding of the
+   Such an abstraction enables application developers to              GPU architecture. The advantage of a library such as
+focus on solving problems at a higher level and not worry             OP2 is that it provides non-expert application developers
+about architecture specific optimizations. This splits the            with these benefits with minimal extra effort.
+problem space into (1) a higher application level where sci-
+entists and engineers concentrate on solving domain spe-              More specifically, we make the following contributions:
+cific problems and write code that remains unchanged for
+                                                                         • We present, and discuss, key design issues in devel-
+different underlying hardware and (2) a lower implemen-
+                                                                           oping optimized unstructured mesh applications for
+tation level, that focuses on how a computation can be
+                                                                           GPU architectures. These consists of (1) the impact
+executed most efficiently on a given platform by carefully
+                                                                           of different data layouts (array of structs vs. struct
+analyzing the data access patterns. This paves the way
+                                                                           of arrays) and (2) techniques for managing data de-
+for easily integrating support for any future novel hard-
+                                                                           pendencies. OP2’s design choices are detailed and
+ware architecture.
+                                                                           justified, with quantitative insights into their contri-
+                                                                           butions to performance. To our knowledge, this is the
+   ∗ Corresponding author, Address: Oxford e-Research Centre, Uni-         first detailed account of near-optimal code design for
+versity of Oxford, 7 Keble Road, Oxford. OX1 3QG, U.K., Tel: +44           this class of applications on GPUs.
+(0)1865 610787, Fax: +44 (0)1865 610612
+     Email addresses: mike.giles@maths.ox.ac.uk (M.B. Giles),            • The performance impact of the above design choices
+gihan.mudalige@oerc.ox.ac.uk (G.R. Mudalige),
+benjamin.spencer@balliol.ox.ac.uk (B. Spencer),
+                                                                           are quantified on a range of NVIDIA GPUs using
+c.bertolli@imperial.ac.uk (C. Bertolli),                                   the end-to-end performance of an industrial repre-
+reguly.istvan@itk.ppke.hu (I. Reguly)                                      sentative CFD application (Airfoil) developed using
+Preprint submitted to Journal of Parallel and Distributed Computing                                                  August 6, 2015
+    the OP2 API. The OP2 code generation tools are                  A number of related research projects have implemented
+    used to generate NVIDIA CUDA code to execute on                 similar programming frameworks. The most comparable
+    these systems. Benchmarked systems include, two                 of these is LISZT [11] from Stanford University.
+    NVIDIA GPUs; a popular consumer graphics card                      LISZT is a domain specific language (embedded in
+    (GTX560Ti) and a high performance computing card                Scala [6]) specifically targeted to support unstructured
+    (Tesla C2070). The GPU results are also contrasted              mesh application development. The aim, as with OP2,
+    with the equivalent multi-core CPU results, generated           is to exploit information about the structure of data and
+    through OP2’s OpenMP code generation back-end, on               the nature of the algorithms in the code and to apply ag-
+    a CPU node system with two high-end 6-core Intel                gressive and platform specific optimizations. A Liszt ap-
+    Westmere processors.                                            plication is translated to an intermediate representation
+                                                                    which is then compiled by the Liszt compiler to generate
+  • Results show that for each system, a number of con-             native code for multiple platforms. Performance results
+    figuration parameters needs to be set in order to gain          from a range of systems (GPU, multi-core CPU, and MPI
+    good performance. For GPUs the “optimum point” of               based cluster) executing a number of applications written
+    performance falls within a narrow range of parameter            using Liszt have been presented in [11]. The Navier-Stokes
+    values and thus each needs to be carefully chosen, in           application in [11] is most comparable to the Airfoil appli-
+    order to avoid significantly sub-optimal performance.           cation and shows similar speed ups to those gained with
+    To support this task, we develop a novel auto-tuning            OP2 in our work.
+    framework to configure an application, and apply it to             Related work in the solution of unstructured mesh ap-
+    explore key performance aspects of the Airfoil code.            plications on GPUs, particularly in the CFD domain, has
+                                                                    also appeared elsewhere. In [10], techniques to implement
+The rest of this paper is organized as follows: Section 2
+                                                                    an unstructured mesh inviscid flow solver on GPUs are
+details related work including development of abstrac-
+                                                                    described. Average speed-ups of about 9.5× are observed
+tion frameworks such as OP2 for multi-architecture plat-
+                                                                    during the execution of the GPU implementation on an
+forms; Section 3 provides a description of the unstructured
+                                                                    NVIDIA Tesla 10 series card against an equivalent opti-
+mesh application class and details the OP2 API; Section 4
+                                                                    mized 4-thread OpenMP implementation on a quad-core
+presents in detail OP2’s current design for generating exe-
+                                                                    Intel Core 2 Q9450. The authors, later in [9] also de-
+cutables for GPUs; Section 5 present performance figures
+                                                                    scribe a semi-automatic script based method of porting a
+for the execution of Airfoil on a range of NVIDIA GPU
+                                                                    large CFD code written in Fortran/OpenMP to NVIDIA
+systems, quantifying the performance impact of key design
+                                                                    CUDA. Similarly [7] reports the GPU performance of a
+choices. Section 6 investigates the optimal configuration of
+                                                                    Navier-Stokes solver for steady and unsteady turbulent
+the Airfoil code using an auto-tuning framework. Finally
+                                                                    flows on unstructured/hybrid grids. The computations
+Section 7 concludes the paper.
+                                                                    were carried out on NVIDIA’s GeForce GTX 285 graphics
+                                                                    cards (in double precision arithmetic) and speed-ups up to
+2. Related Work                                                     46× (vs a single core of two Quad Core Intel Xeon CPUs
+                                                                    at 2.00 GHz) are reported.
+OP2 is the second iteration of OPlus (Oxford Parallel Li-              We believe the research in this paper differs from the
+brary for Unstructured Solvers) [8], a research project that        above works and advances the state-of-the-art with a num-
+had its origins in 1993 at the University of Oxford. OPlus          ber of novel contributions. Firstly, to our knowledge, this
+provided an abstraction framework for performing un-                paper is the first of its kind to quantitatively present the
+structured mesh based computations across a distributed-            performance impact of design choices for developing un-
+memory cluster of processors. It is currently used as               structured mesh applications on GPUs. The insights pre-
+the underlying parallelization library for Hydra [19, 14] a         sented as part of this work are especially important for
+production-grade CFD application used in turbomachin-               gaining good performance on the NVIDIA Fermi archi-
+ery design at Rolls-Royce plc. OP2 builds upon the fea-             tecture with its new L1/L2 cache. Secondly, we believe
+tures provided by its predecessor but develops an “ac-              that the use of auto-tuning methods for optimally config-
+tive” library approach with code generation to exploit par-         uring GPU code is also novel, particularly applied to a non-
+allelism on heterogeneous multi-core/many-core architec-            trivial unstructured mesh application such as Airfoil. Fi-
+tures.                                                              nally, research in GPU acceleration often cites speed-ups,
+   Although OPlus pre-dates it, OPlus and OP2 can be                relative to a hand-coded CPU implementation - sometimes
+viewed as an instantiation of the AEcute (access-execute            even comparing to a single-core. In this paper we com-
+descriptor) [18] programming model that separates the               pare the end-to-end performance of a representative ap-
+specification of a computational kernel with its parallel it-       plication on contemporary flagship platforms (GTX560Ti,
+eration space, from a declarative specification of how each         NVIDIA C2070, Intel 6-core Westmere). For each archi-
+iteration accesses its data. The decoupled Access/Exe-              tecture (Fermi and x86) OP2 generates highly-optimized
+cute specification in turn creates the opportunity to apply         code, using the same application code, allowing for a direct
+powerful optimizations targeting the underlying hardware.           performance comparison.
+                                                                2
+                                                                                                       15
+                                                                                                      (8.8)
+                                                                                                                  int cell_map[36] = { 0,1,5,4, 1,2,6,5, 2,3,7,6,
+                        3
+                                                                                                                                   4,5,9,8, 5,6,10,9, 6,7,11,10,
+                      (5.4)                                                 11
+                                                                                       8
+                                                                                                                                   8,9,13,12, 9,10,14,13, 10,11,15,14};
+                                                                           (6.6)
+                                                 7                                  (0.237)    14
+                               2               (6.2)                                          (3.9)
+                            (0.224)                        5                                                      op_map mcell = op_decl_map(cells, nodes, 4,
+              2                                         (0.324)                                                                  cell_map,"cell_to_node_map");
+            (7.8)
+                                                                   10
+                                                                  (2.5)
+                                        6                                    7
+                                                                          (0.928)
+                                                                                                                  Each element of set cells is mapped to four different el-
+                   1                  (7.5)                                           13
+                (0.345)                          4                                   (2.8)                        ements in set nodes. The op map declaration defines this
+                                              (0.246)
+      1                                                    9
+                                                                                                                  mapping where mcell has a dimension of 4 and thus its
+    (6.8)                   5                            (3.9)                                                    index 0,1,2,3 maps to nodes 0,1,5,4, index 4,5,6,7 maps to
+                          (3.6)                                         6
+                                                                     (0.112)                                      nodes 1,2,6,5 and so on. When declaring a mapping we
+               0
+            (0.128)
+                                          3
+                                                                                     12                           first pass the source set (e.g. cells) then the destination
+                                       (0.118)
+                                                                                    (1.3)
+                                                                                                                  set (e.g. nodes). Then we pass the dimension of each map
+                                                          8
+     0
+   (5.3)
+                                                        (1.8)                                                     entry (e.g. 4; as mcell maps each cell to 4 nodes).
+                            4
+                          (2.6)                                                                                      Once the sets and connectivity are defined, data can
+                                                                                                                  be associated with the sets; the following are some data
+Figure 1: An example mesh with node and quadrilateral cell indices,                                               arrays that contain double precision data associated with
+and associated data values in parenthesis                                                                         the cells and the nodes respectively. Note that here a
+                                                                                                                  single double precision value per set element is declared.
+3. Background
+                                                                                                                  A vector of a number of values per set element could also
+   Unstructured grids/meshes have been and continue to                                                            be declared (e.g. a vector with three doubles per node to
+be used over a wide range of computational science and                                                            store the X,Y,Z coordinates).
+engineering applications. They have been applied in the
+                                                                                                                  double cell_data[9] = {0.128, 0.345, 0.224, 0.118,
+solution of partial differential equations (PDEs) in com-
+                                                                                                                                         0.246, 0.324, 0.112, 0.928,
+putational fluid dynamics (CFD), computational electro-                                                                                  0.237};
+magnetics (CEM), structural mechanics and general finite                                                          double cell_data_u;
+element methods. Usually, in three dimensions, millions                                                           cell_data_u = (double *)malloc(sizeof(double)*9);
+of elements are often required for the desired solution ac-
+curacy, leading to significant computational costs.                                                               double node_data[16] = {5.3, 6.8, 7.8, 5.4, 2.6, 3.6,
+   Unstructured meshes, unlike structured meshes, use                                                                                     7.5, 6.2, 1.8, 3.9, 2.5, 6.6,
+connectivity information to specify the mesh topology.                                                                                    1.3, 2.8, 3.9, 8.8 };
+The OP2 approach to the solution of unstructured mesh
+problems involves breaking down the algorithm into four                                                           op_dat dcells    = op_decl_dat(cells, 1, "double",
+                                                                                                                                            cell_data, "data_on_cells");
+distinct parts: (1) sets, (2) data on sets, (3) connectiv-
+ity (or mapping) between the sets and (4) operations over
+                                                                                                                  op_dat dcells_u = op_decl_dat(cells, 1, "double",
+sets. These leads to an API through which any mesh or                                                                            cell_data_u, "updated_data_on_cells");
+graph can be completely and abstractly defined. Depend-
+ing on the application, a set can consist of nodes, edges,                                                        op_dat dnodes    = op_decl_set(nodes, 1, "double",
+triangular faces, quadrilateral faces, or other elements. As-                                                                               node_data, "data_on_nodes");
+sociated with these sets are data (e.g. node coordinates,
+edge weights) and mappings between sets which define how                                                             All the numerically intensive computations in the un-
+elements of one set connect with the elements of another                                                          structured mesh application can be described as operations
+set.                                                                                                              over sets. Within an application code, this corresponds to
+   Figure 1 illustrates a simple quadrilateral mesh that we                                                       loops over a given set, accessing data through the map-
+will use as an example to describe the OP2 API. The                                                               pings (i.e. one level of indirection), performing some cal-
+mesh can be defined by two sets, nodes (vertices) and cells                                                       culations, then writing back (possibly through the map-
+(quadrilaterals). There are 16 nodes and 9 cells, which can                                                       pings) to the data arrays. If the loop involves indirection
+be defined using the OP2 API as follows:                                                                          through a mapping we refer to it as an indirect loop; if
+                                                                                                                  not, it is called a direct loop.
+int nnode = 16;                                                                                                      The OP2 API provides a parallel loop declaration
+op_set nodes = op_decl_set(nnode, "set_nodes");                                                                   syntax which allows the user to declare the computation
+                                                                                                                  over sets in these loops [13]. Consider the following
+int ncell = 9;
+                                                                                                                  sequential loop, operating over each cell in the mesh
+op_set cells = op_decl_set(ncell, "set_cells");
+                                                                                                                  illustrated in Figure 1. Each of the cells updates its
+The connectivity is declared through the mappings be-                                                             data value using the data values held on the four nodes
+tween the sets. The integer array cell map can be used                                                            connected to that cell.
+to represent the four nodes that make up each cell.
+                                                                                                              3
+void seq_loop(int ncell, int *cell_map,                                       1.5
+
+              double *cell_data_u,
+              double *cell_data,                                               1
+              double *node_data)
+{
+                                                                              0.5
+  for (int i = 0; i<ncell; i++){
+    cell_data_u[i] = cell_data[i] +
+                     node_data[cell_map[4*i]] +                                0
+
+                     node_data[cell_map[4*i+1]] +
+                     node_data[cell_map[4*i+2]] +                            −0.5
+                     node_data[cell_map[4*i+3]];
+  }
+                                                                              −1
+}
+
+An application developer declares this loop using the OP2                    −1.5
+                                                                                −1   −0.5     0     0.5     1     1.5     2
+API as follows, together with the “elemental” kernel func-
+tion.                                                                  Figure 2: Rendering of a simple 120x60 mesh used in Airfoil
+void kernel(double* cell_u, double* cell,
+     double* n0, double* n1, double* n2, double* n3){               time-stepping methods; multi-grid methods which use ex-
+  *cell_u = *cell + n0[0] + n1[0] + n2[0] + n3[0];                  plicit smoothers; Krylov subspace methods with explicit
+}                                                                   preconditioning; semi-implicit methods where the implicit
+                                                                    solve is performed within a set member, for example per-
+op_par_loop(kernel,"kernel", cells,                                 forming block Jacobi where the block is across a number
+   op_arg(dcells_u,-1,OP_ID, 1, "double", OP_WRITE),                of PDE’s at each vertex of a mesh. However, algorithms
+   op_arg(dcells, -1,OP_ID, 1, "double", OP_READ),                  based on order dependent relaxation methods, such as
+   op_arg(dnodes, 0, mcell, 1, "double", OP_READ),                  Gauss-Seidel or ILU (incomplete LU decomposition), lie
+   op_arg(dnodes, 1, mcell, 1, "double", OP_READ),
+                                                                    beyond the capabilities of the API.
+   op_arg(dnodes, 2, mcell, 1, "double", OP_READ),
+   op_arg(dnodes, 3, mcell, 1, "double", OP_READ));                    The example application used in this paper, Airfoil, is a
+                                                                    non-linear 2D inviscid airfoil code that uses an unstruc-
+OP2 handles the architecture specific code generation and           tured grid [15]. It is a much simpler application than
+parallelization. The elemental kernel function takes six            the Hydra [19, 14] CFD application used at Rolls-Royce
+arguments in this case and the parallel loop declara-               plc. for the simulation of turbomachinery, but is repre-
+tion requires the access method of each to be declared              sentative of a production grade unstructured mesh appli-
+(OP WRITE, OP READ, etc). OP ID indicates that the                  cation. A rendering of a smaller (120×60) unstructured
+data in dcells and dcells u is to be accessed without any           mesh similar to the one used in Airfoil is illustrated in
+indirection (i.e. directly). dnodes on the other hand is ac-        Figure 2. The actual mesh used in our experiments is
+cessed through the mcell mapping using the given index              of size 1200×600, which is too dense to be reproduced
+(0, 1, 2, and 3 respectively). The dimension of the data            here. This consists of over 720K nodes, 720K cells and
+(in this example 1, for all data) is also declared. Complete        about 1.5 million edges. The code consists of five par-
+details of the API can be found in [13].                            allel loops: save soln, adt calc, res calc, bres calc,
+   OP2’s general decomposition of unstructured mesh al-             update. The most compute intensive loop res calc has
+gorithms, imposes no restrictions on the actual algorithms,         about 100 floating-point operations performed per mesh
+it just separates the components of a code. However,                edge and is called 2000 times during total execution of the
+OP2 makes an important restriction that the order in                application. save soln and update are direct loops while
+which elements are processed must not affect the final re-          the other three are indirect loops.
+sult, to within the limits of finite precision floating-point
+arithmetic. This constraint allows the program to choose
+its own order to obtain maximum parallelism. Moreover               4. OP2
+the sets and mappings between sets must be static and
+the operands in the set operations cannot be referenced             The original OPlus library [8], was developed over 10 years
+through a double level of mapping indirection (i.e. a map-          ago for MPI/PVM based distributed memory execution
+ping to another set which in turn uses another mapping to           of unstructured mesh algorithms written in Fortran. Its
+access data associated with a third set).                           second iteration, OP2, is designed to leverage emerging
+   The straightforward programming interface combined               multi-core and many-core hardware (GPUs, AVX etc.) on
+with efficient parallel execution makes it an attractive            top of distributed memory parallelism allowing the user
+prospect for the many algorithms which fall within the              to execute on either a single multi-core/many-core node
+scope of OP2. For example the API could be used for ex-             (including large shared memory systems), or a cluster of
+plicit relaxation methods such as Jacobi iteration; pseudo-         multi-core/many-core nodes. At the moment OP2 only
+                                                                4
+supports code development in C/C++, but a Fortran API             only perform the calculations required to update their own
+is being developed with similar functionality.                    elements. However, it is possible that one partition may
+   The OP2 strategy for building executables for different        need to access data which belongs to another partition; in
+back-end hardware consists of firstly generating the ar-          that case a copy of the required data is provided by the
+chitecture specific code by pre-processing the user code,         other partition. This follows the standard “halo” exchange
+which is written using the OP2 API, and then secondly             mechanism used in distributed memory message passing
+linking the generated code with the appropriate parallel          parallel implementations. As the partition size becomes
+implementation (e.g. OpenMP, CUDA, MPI, etc.). For                large, the proportion of “halo” data becomes very small.
+example, when generating back-end code for executing on              At the distributed memory level (such as on clusters
+NVIDIA GPUs, the user’s main program is parsed through            of CPUs and GPUs) the partition size is large. However,
+the code generation tools, producing a modified main pro-         within a CPU or a GPU, operations are to be performed on
+gram and a CUDA file. The CUDA file includes a separate           a finer granularity on each processing unit. For a multi-
+file for each of the kernel functions. These are then com-        core CPU the processing units are processor cores (each
+piled and linked to the op lib.cu library using a C com-          based on a traditional heavy-weight core architecture such
+piler (e.g. gcc) and the NVIDIA CUDA compiler (nvcc),             as x86 or IBM POWER). For NVIDIA GPUs the process-
+controlled by a Makefile. The design of the op lib.cu             ing units are a number of relatively lightweight stream mul-
+library and exploring the performance impact of design            tiprocessors (SMs) each consisting of a number of stream
+choices forms the main theme of this work. The results            processors (SPs) that share control logic, an instruction
+presented in this paper come from code produced by a              cache and a block of shared memory [2]. The new NVIDIA
+pre-processor written in MATLAB which only parses the             Fermi architecture also provides an L1 cache per SM.
+individual OP2 routine calls. A new pre-processor is be-             Both coloring and atomics can be used to resolve the
+ing developed by collaborators at Imperial College U.K.           data dependency conflicts within a GPU. However, atomic
+using the ROSE compiler framework [5]; this will parse            operations (especially on doubles) are not present on all
+the entire user code, allowing simplification of the API.         the hardware platforms we are interested in (atomics are
+   Currently, OP2 only supports generating parallel code          an optional extension in OpenCL), and performance varies
+based on CUDA and OpenMP. This will be later extended             between platforms. Thus the current OP2 design uses
+to generate code based on OpenCL and Intel AVX, thus              coloring as the general solution. Atomic operations are
+supporting a wide range of CPU and GPU hardware. OP2              available on the current Fermi architecture based NVIDIA
+will also include support for the above to be executed on         GPUs and we are currently exploring its performance
+distributed memory CPU and GPU clusters in conjunction            within OP2.
+with MPI. To this end, a prototype implementation that               To resolve the data dependency issues with coloring on
+allows to execute a user application on a cluster of CPUs         GPUs, indirect data from GPU global memory is loaded
+using MPI is now nearing completion.                              into each SM’s shared memory space forming a local mini-
+                                                                  partition. Each mini-partition is assigned to an SM and
+4.1. Data Dependencies                                            they are executed in parallel. The SPs within an SM,
+A key design issue for developing parallel unstructured           execute the mini-partition utilizing a number of threads
+mesh applications is managing data dependencies encoun-           (called a thread block). The threads are executed 32 at
+tered when incrementing indirectly referenced arrays. For         a time in parallel (called a warp in CUDA). During the
+example, in a mesh with edges and nodes, with a loop over         execution of an indirect loop, the loop receives data from
+edges updating nodes, a potential problem arises when two         shared memory instead of global memory, maximizing data
+edges update the same node. A solution at a coarse grained        reuse and minimizing the traffic between global memory
+level would be to partition the nodes such that the owner         and shared memory. Thus on the GPU, updating the same
+of the nodal data would carry out the computation. The            node could occur either (1) by multiple threads within a
+drawback in this case is redundant computation when the           single processing unit (an SM) updating data held in its
+two nodes for a particular edge have different owners. At         shared memory (i.e. mini-partition) or (2) when the shared
+the finer grained level, we could assign a “color” for the        memory is written back to the GPU global memory which
+edges so that no two edges of the same color update the           is used by other processing units. In OP2 thread coloring
+same node. This allows for parallel execution for each            is used for the former and a block coloring is used for the
+color followed by a synchronization. The disadvantage in          latter.
+this case is a possible loss of data reuse and loss of some          Figure 3 illustrates coloring of cells for updating nodes
+parallelism. A third method would be to use atomic in-            connected to each. Nodes are located at the four corners
+structions, which combine read/add/write into a single op-        of each cell. Cells are colored such that no two cells up-
+eration.                                                          date the same node at the same time. As a result, the cells
+   The first method is applied at the distributed memory          with the same color can be processed in parallel by differ-
+level where OP2 will partition the data so that the par-          ent threads. However, on the GPU, synchronized execu-
+tition within each MPI process owns some of the set ele-          tion of the same thread color across mini-partitions (which
+ments i.e. some of the nodes and edges. These partitions          are assigned to different SMs) would have very poor per-
+                                                              5
+                                                                            0   1   2   3     0     1   2   3   0   1   2      3   0   1   2   3
+
+                                                                                                  (a) Array-of-Structs (AoS)
+
+                                                                            0   0   0   0     1     1   1   1   2   2   2      2   3   3   3   3
+
+                                                                                                  (b) Struct-of-Arrays (SoA)
+
+                                                                                            Figure 4: AoS vs SoA data layouts
+     Mini-partition 1        Mini-partition 2      Mini-partition 3
+     (color 1)               (color 2)             (color 1)
+                                                                           is used (vector supercomputers circumvented this problem
+                                                                           by adding gather/scatter hardware to the memory sub-
+                 Figure 3: An example coloring of cells                    system). This problem is worse for SoA compared to AoS,
+                                                                           because each cache line in the SoA layout contains many
+formance. Thus a mini-partition level coloring scheme is
+                                                                           more elements than in the AoS layout. In an extreme
+used so that no two mini-partitions that share a common
+                                                                           case, with the AoS layout each cache line may contain all
+element gets the same color. In the figure, mini-partition
+                                                                           of the components for just one element, ensuring perfect
+1 and 3 can be executed in parallel (assigning it the same
+                                                                           cache efficiency, assuming that all of the components are
+color), while mini-partition 2 (which shares boundary val-
+                                                                           required for the computation being performed.
+ues with mini-partitions 1 and 3) is executed after updated
+                                                                              Until recently, NVIDIA GPUs did not have caches and
+data from mini-partition 1 and 3 has been written back to
+                                                                           most applications have used structured grids. Therefore,
+global memory, and there has been a global synchroniza-
+                                                                           most researchers have preferred the SoA data layout which
+tion.
+                                                                           leads to natural memory transfer “coalescence” giving high
+                                                                           performance. However, the latest NVIDIA GPUs based on
+4.2. Data Layout in Memory                                                 the Fermi architecture have L1/L2 caches with a cache line
+The second key design issue for generating efficient GPU                   size of 128 bytes, twice as large as used by Intel’s latest
+code is the form in which data should be organized when                    Westmere CPUs [4]. This leads to significant problems
+there are multiple components for each element. For ex-                    with cache efficiency, especially since there is only 48kB of
+ample, in our Airfoil test case each cell has 4 variables;                 local shared memory and so not many elements are worked
+should these 4 components be stored contiguously for each                  on at the same time. For example, in our Airfoil appli-
+cell (a layout which is sometimes referred to as an array-                 cation, in the res calc loop four floating-point values are
+of-structs, AoS) or should all of the first components be                  computed on and within the Fermi architecture with a 128
+stored contiguously, then all of the second components,                    bytes cache line, this corresponds to 32 floating-point val-
+and so on (a layout which is sometimes referred to as a                    ues in single precision. When data is accessed indirectly,
+struct-of-arrays, SOA)? Figure 4 illustrates the two op-                   the SoA layout can lead to a worst-case scenario in which
+tions. The array-of-structs (AoS) approach views the 4                     only 1/32 of the cache line is used. But with the AoS lay-
+flow variables as a contiguous item, and holds an array of                 out the worst case is only 1/8. Hence, in extreme cases
+these. The struct-of-arrays (SoA) approach has a separate                  with almost random addressing, the AoS layout could be
+array for each one of the flow variables.                                  4 times more efficient than the SoA layout. The savings
+   The SoA layout was natural in the past for vector su-                   could be even larger for applications with more data per
+percomputers which streamed data to vector processors,                     set element. Consequently, the AoS layout is used in OP2.
+but the AoS layout is natural for conventional cache-based                    To ensure good coalescence in the data transfers re-
+CPU architectures for two reasons. Firstly, if there is a                  quires some more complicated programming [12], but that
+very large number of elements then each component for a                    is again a benefit of a library; it takes care of the complex-
+particular element will be on a different virtual page, and                ity without burdening the application programmer. For
+if there are a lot of components this could be a problem1 .                example, during our optimization efforts, different thread
+   The second is due to the fact that an entire cache line                 numbering schemes for improved coalesced memory ac-
+must be transferred from the memory to the CPU even if                     cesses were implemented for indirect loops. While, per-
+only one word is actually used. This is a particular prob-                 formance gains were observed for the Airfoil code, it was
+lem for unstructured grids with indirect addressing; even                  not clear whether a given thread numbering scheme was
+with renumbering of the elements to try to ensure that                     better in general for all unstructured mesh applications.
+neighboring elements in the grid have similar indices, it is               This remains an open optimization that perhaps will be
+often the case that only a small fraction of the cache line                better implemented as a user configuration option at the
+                                                                           code generation time. We also investigated the use of the
+   1 On an IBM RS/6000 workstation in the 1990’s, one of the au-
+                                                                           float4 data type to directly load a block of memory in
+thors experienced a factor 10 drop in performance due to the limited
+                                                                           an SMs registers. However, in this case there were no no-
+size of the Translation Look-aside Buffer which holds a cache of the       table performance gains. Memory bank conflicts [2] were
+virtual memory address tables.                                             investigated due to the res calc loop accessing shared
+                                                                       6
+                                80                                                                                         80
+                                         Block Size 64                     256                   1024                               Block Size 64                      256                  1024
+                                                  128                      512                                                               128                       512
+                                70                                                                                         70
+
+                                60                                                                                         60
+
+                                50                                                                                         50
+               Time (seconds)
+
+
+
+
+                                                                                                          Time (seconds)
+                                40                                                                                         40
+
+                                30                                                                                         30
+
+                                20                                                                                         20
+
+                                10                                                                                         10
+
+                                 0                                                                                         0
+                                                  64          128          256            512     1024                                       64           128          256            512    1024
+                                                                    Mini-Partition size                                                                         Mini-Partition size
+
+                                                              (a) GTX560Ti                                                                               (b) Tesla C2070
+ Figure 5: Runtime of Airfoil on NVIDIA GPUs on a range of mini-partition sizes and thread-block size configurations - Single Precision
+
+                                100                                                                                        100
+                                          Block Size 64                      256                                                     Block Size 64                       256
+                                                   128                       512                                                              128                        512
+
+                                 80                                                                                         80
+               Time (seconds)
+
+
+
+
+                                                                                                          Time (seconds)
+
+
+                                 60                                                                                         60
+
+
+
+                                 40                                                                                         40
+
+
+
+                                 20                                                                                         20
+
+
+
+                                     0                                                                                          0
+                                                         64         128             256          512                                                64          128             256         512
+                                                                    Mini-Partition size                                                                         Mini-Partition size
+
+                                                              (a) GTX560Ti                                                                               (b) Tesla C2070
+ Figure 6: Runtime of Airfoil on NVIDIA GPUs on a range of mini-partition sizes and thread-block size configurations - Double Precision
+
+                                 Table 1: GPU specifications
+                                                                                                                           5. GPU Performance
+     GPU                        Cores           Clock         Glob.           Shared             Driver
+                                                              Mem.            Mem.              version
+                                                                               /SM              (Comp.                     In this section, we present quantitative results explor-
+                                                 GHz            GB              kB               Cap.)                     ing the performance impact of the above design features
+   GeForce                      384              1.6            1.0             48                4.0                      of OP2. Performance results are extracted from exe-
+  GTX560Ti                                                                                       (2.1)                     cuting the Airfoil code on two NVIDIA GPUs based on
+    Tesla                       448               1.15          6.0                48             3.2                      their current flagship Fermi architecture. The specifica-
+    C2070                                                                                        (2.1)                     tions of these two GPUs - a consumer grade GTX560Ti
+                                                                                                                           and the high performance computing capable Tesla C2070
+               Table 2: CPU system specifications                                                                          - are given in Table 1. On both GPUs the NVIDIA
+  Node System                            Cores /node            Mem.                  Compiler                             CUDA compiler (nvcc) was built using gcc 4.4.5 and the
+                                         (Clock/core)           /node                  [flags]
+                                                                                                                           CUDA code generated for Airfoil by OP2 was compiled
+  2×Intel Xeon                           12 [24 SMT]            24 GB                 ICC 11.1
+                                                                                                                           using -O3 -arch=sm 20 -Xptxas -Xptxas=-v -dlcm=ca
+     X5650                                (2.67GHz)                                [-O2 -xSSE4.2]
+   (Westmere)                                                                                                              -use fast math compiler flags. On both the GPUs the
+                                                                                                                           error correcting codes (ecc) were switched off.
+                                                                                                                              Recall that the thread-blocks and mini-partitions are
+                                                                                                                           key features in the OP2 design for efficiently distributing
+                                                                                                                           work and operating in parallel over the mesh/grid elements
+                                                                                                                           on a GPU. The first set of results (Figure 5 and Figure 6)
+memory in four floating-point value blocks. We imple-                                                                      explores the performance trends due to selecting differ-
+mented padding to avoid bank conflicts but again did not                                                                   ent mini-partition and the thread block sizes. The CUDA
+observe significant benefits. We suspect that this is due                                                                  code generated by OP2 allows for these to be overridden
+to res calc having sufficient computing demand so that                                                                     at runtime. The thread-block and mini-partition sizes for
+any increased memory access latency is hidden from the                                                                     the overall application or a different value for each indi-
+critical path of execution.                                                                                                vidual loop could be set using command-line arguments.
+                                                                                                          7
+The above figures presents the performance when the over-                   Table 3: Ratio of data transfer rates (SoA/AoS)
+all application’s thread-block and mini-partition sizes are
+varied. Optimum configurations for each individual loop                                  Single Precision
+are discussed in Section 6.                                                  Loop             Mini-partition size
+   In single precision (SP) the best runtime on both GPUs                                64    128 256 512 1024
+is just under 8 seconds, in both cases, achieved with a                   adt calc      1.07 1.03 1.02 1.01 1.00
+mini-partition size of 128 and a thread-block size of 128.                res calc      2.21 1.87 1.56 1.33 1.18
+In double precision (DP) the GTX560Ti runs in about                       bres calc     2.65 2.64 2.63 2.62 2.62
+20 seconds, while the C2070 takes just under 16 seconds,                                 Double Precision
+when the application on both are configured to run with                      Loop             Mini-partition size
+a mini-partition size of 64 and a thread-block size of 64.                               64   128 256 512 1024
+In DP, both cards failed to execute the application with a                adt calc      1.04 1.02 1.01 1.01       -
+mini-partition size of 1024 as well as a thread block size of             res calc      1.99 1.65 1.39 1.22       -
+1024 due to the large amount of shared memory required.                   bres calc     2.49 2.48 2.48 2.47       -
+Qualitatively both GPUs have similar performance behav-
+ior when the mini-partition and thread-block sizes are var-         making up an element takes more storage space than a
+ied. In general we see that using a thread-block size equal         single cache line size. Thus for example an element with
+to the mini-partition size gets close to the best perfor-           28 flow variables (each a double precision floating point
+mance achievable for each mini-partition size. However              value, i.e each of 8 bytes) will require 224 bytes of memory
+in some cases having a number of spare threads may be               space in total. This is larger than the 128 byte cache line
+useful for carrying out more memory loads simultaneously            size on the NVIDIA Fermi architecture.
+with computation, but only when the GPU occupancy lim-                 Alternatively consider the SoA data layout. Now, given
+its [2] are not overrun. Thus for example if having a larger        a set with N elements each with v variables, then the dis-
+thread-block size than the mini-partition size utilizes more        tance between the first variable and the second variable
+registers than the maximum available number of registers            (and so on) of each element will be N × sizeof(double)
+per SM, then we see a performance degradation due to                bytes. This number of bytes is significantly larger than a
+register spillage into global memory.                               cache line of a GPU (or CPU), due to the size of N . Thus
+   Given a thread-block size equal to the mini-partition size       loading each element will mean that v number of new cache
+reducing the mini-partition size, decreases the amount of           lines needs to be transferred from global memory to access
+shared memory used and thus the GPU is able to execute              all the variables for that element. In addition to the data
+multiple thread-blocks at the same time on each SM. This            values transferred, we also include in our calculation the
+is advantageous as now one thread-block can be loading              bytes transferred due to loading mapping tables that are
+data into shared memory while another block is doing the            used to perform the indirect accessing of data.
+computation. On the other hand, smaller mini-partitions                The ratio of data transfer rates (SoA/AoS) for both SP
+results in less data re-use as the ratio of boundary/interior       and DP are given in Table3. The results indicate that
+nodes and cells increases. Smaller mini-partitions also de-         the AoS data layout is always better and for a number
+creases cache efficiency. These conflicting trends gives rise       of cases reduces the data transfer between global memory
+to the run times we see in the above figures.                       and the GPU by over 50%. The ratios for the DP runs are
+   Next, we attempt to quantify and compare the amount              less than the ratios from the SP runs, as the number of
+of data transferred with GPU global memory due to                   elements held within a cache line is smaller in DP for each
+the two different data layouts discussed in Section 4.2.            cache line, if the data is organized in the AoS format.
+The amount of data transfered during each indirect loop
+(adt calc, res calc and bres calc) can be calculated as             6. Performance Analysis with Auto-tuning
+follows. Consider the case when a loop over elements (each
+containing a number of variables) of an indirectly accessed         Breaking down the runtime into the time taken by the five
+set is performed; for example the loop over cells (each with        parallel loops reveals that the optimum mini-partition size
+4 flow variables) in res calc. Then if the AoS data layout          and the thread-block size differs for each loop. For ex-
+is used, we can compute the total number of bytes trans-            ample, in DP, res calc runs best when configured with a
+ferred from global memory to shared memory by counting              mini-partition size of 64 and a thread-block of 64 on the
+the number of times a new cache line is loaded (assuming            C2070, while adt is optimized at a mini-partition size of
+that the first element of each array is cache-aligned). For         128 and a thread-block of 64. Thus it is apparent that
+each new cache line loaded, the amount of data transferred          further runtime improvements could be gained by simply
+is incremented by the cache line size if the access is only         configuring each parallel loop to be executed on its op-
+a read operation. If the access is a write operation then,          timum mini-partition size and thread-block size settings.
+we increment the amount of data transferred by two cache            However it is also apparent that incorrectly “guessing” the
+line sizes to account for the write back. The number of             mini-partition and thread-block size could result in a sig-
+cache lines loaded will need to be increased if the variables       nificant performance loss.
+                                                                8
+        Table 4: Auto-tuned results from a Tesla C2070             Table 5: Auto-tuned results from two, 6-core Intel Westmere CPUs
+
+                     Single Precision                                         Single Precision - 24 OMP threads
+    Loop       Mini block Time           BW         BW                     Loop       Mini Time         BW       BW
+               part     size (sec)     useful     cache                               part (sec)      useful    cache
+                size                  (GB/s) (GB/s)                                    size          (GB/s) (GB/s)
+  save soln     n/a     512     0.22   104.30                            save soln     n/a     1.15    20.09
+  adt calc      256     128     1.07    75.44     76.69                  adt calc      128     7.54    10.73    10.89
+  res calc      128     128     4.85    37.64     61.81                  res calc      512 12.21       14.13    15.21
+  bres calc       64    256     0.07     7.38     27.94                  bres calc     128     0.10     4.81    10.80
+   update       n/a     128     0.95   103.11                             update       n/a     3.61    27.10
+  Total min time (sec)                              7.16                 Total min time (sec)                   24.62
+  STD (sec)                                 3.58 × 10−3                  STD (sec)                               3.45
+  CV                                        4.99 × 10−4                  CV                                      0.12
+
+                    Double Precision                                          Double Precision - 24 OMP threads
+    Loop      Mini block Time           BW         BW                       Loop      Mini Time         BW      BW
+              part     size (sec)     useful     cache                                part (sec)      useful   cache
+               size                  (GB/s) (GB/s)                                     size          (GB/s) (GB/s)
+ save soln     n/a     512    0.44    104.94                             save soln     n/a    2.35     19.57
+ adt calc      128       64   2.62     52.87     53.83                    adt calc     512    8.95     15.46   15.49
+ res calc        64      64 10.35      30.45     50.77                   res calc     1024 17.93       15.01   15.30
+ bres calc       64    128    0.08     11.05     27.61                   bres calc       64   0.14      5.94    9.36
+  update       n/a     256    1.88    104.33                               update      n/a    8.51     23.01
+ Total min time (sec)                            15.36                   Total min time (sec)                  37.89
+ STD (sec)                                 5.11 × 10−3                   STD (sec)                              1.97
+ CV                                        3.32 × 10−4                   CV                                     0.05
+
+   Our observations has been that the scarce resources on          parameters can be optimized independently (e.g. the pa-
+the GPUs and their conflicting utilizations have signifi-          rameters for one parallel loop do not affect the execution
+cantly narrowed the “optimum-spot” of performance. Re-             of another parallel loop). This information is exploited to
+sults illustrated on Figure 5 and Figure 6 also display            greatly reduce the number of configurations which need to
+an increased complexity in identifying the best parame-            be tested and is essential to making such an exhaustive
+ter values. On the one hand there appear to be multi-              search viable. Input specification for auto-tuning includes
+ple optimums, while on the other hand straying even a              parameters and possible values, a mechanism to compile
+little away from these points will result in considerably          the code, perhaps using some of the parameter values and
+poor performance. The above issue could become further             a mechanism to run the code, again perhaps using some of
+complicated by having to choose values/settings for other          the parameter values. By default, the run-time is used as
+parameters such as compiler options, environmental vari-           the “figure-of-merit” to be optimized. This can be over-
+ables and hardware configurations (e.g. whether to use             ridden by other figures of merit as required. The frame-
+a 16/48 or 48/16 split for the L1 cache/shared memory).            work can run the application under auto-tuning multiple
+Even the underlying design/implementation could be pa-             times for each combination of parameter values and report
+rameterized in the future (e.g. options to choose between          the average, minimum and maximum together with other
+the AoS or SoA data layouts) to allow the user to gen-             statistics such as the standard deviation (STD).
+erate code with greater flexibility for a range of contrast-          Table 4 presents the auto-tuned results for the C2070
+ing CPU/GPU architectures. Thus it is important that               GPU in both SP and DP. These results were obtained by
+a flexible and efficient mechanism is used to arrive at the        configuring the auto-tuning framework to execute 10 runs
+optimum configuration.                                             for each parameter combination, selecting the minimum
+   For the remainder of this paper, we use one such system         out of the 10 runs as the figure of merit for choosing the
+- an auto-tuning framework - to further investigate the per-       overall optimum parameter combination. The STD sug-
+formance of the Airfoil application under optimum config-          gests that the run times were extremely consistent across
+uration on NVIDIA GPUs. Given a number of parameters               multiple runs and executions on the C2070 GPU had neg-
+and possible values for each, our auto-tuning framework            ligible noise and/or other perturbations.
+(written in Python) selects the optimum combination of                The last two columns of the table indicate the memory
+parameters by an exhaustive “brute force” search of the            bandwidth utilization of the GPU. The first bandwidth
+state space. However, the system allows to indicate which          column figures were obtained by counting the total amount
+                                                               9
+of useful data bytes transferred with global memory dur-           gests competitive performance by the GPUs for this class
+ing the execution of a parallel loop and dividing it by the        of applications at a production level.
+runtime of the loop. The second column takes into ac-
+                                                                   7. Conclusions
+count the size of the whole cache line for the C2070 in the
+memory bandwidth calculation of indirect loops. For both           The OP2 “active” library framework, for the development
+SP and DP runs, the useful memory bandwidth utilization            of unstructured mesh applications, aims to decouple the
+on the C2070, is up to 70% of the available upper limit of         scientific specification of an application from its paral-
+144GB/s [3] on save sol, but remains relatively low on             lel implementation to achieve code longevity and near-
+res calc. However the memory bandwidth figures taking              optimal performance through re-targeting the back-end to
+in the cache line loading is considerably higher, with be-         different hardware. This paper presented key design fea-
+tween 30% to 50% of the 144GB/s utilized for the indirect          tures of the current OP2 library for generating efficient
+loops.                                                             code to be executed on contemporary GPUs.
+   Given the mesh size, we can approximately compute                  Unlike in structured meshes, in unstructured meshes
+the SP floating-point performance achieved on the C2070            connectivity information is needed to specify the mesh
+during the most compute intensive loop, res calc. The              topology. The majority of the solution is then spent in
+mesh consists of approximately 1.5 million edges, each re-         looping over indirect data. Thus two important design
+sponsible for 100 floating-point operations in res calc.           considerations is the data layout for efficient indirect data
+This routine is in turn called 2000 times giving 30 × 1010         access and managing data dependencies during these ac-
+floating-point operations in total. The total time spent           cesses. This paper presented OP2’s design to address these
+in the res calc loop is about 4.85 seconds. This is                key issues and quantified the performance impact of our
+about 60 GFlops/sec. In DP, the total run times spent              choices during the execution of a representative industrial
+in the res calc loop is 10 seconds. This translates to a           CFD application (Airfoil) written using the OP2 API.
+double precision floating-point performance of about 29            Benchmarked systems consisted of two NVIDIA Fermi
+GFlops/sec on the C2070. Thus we see that only a frac-             based GPUs - a GTX560Ti and a Tesla C2070.
+tion of the peak SP and DP floating-point performance on              Results show that utilizing an array of structs (AoS)
+the GPU is achieved [3].                                           data layout, as opposed to the struct of arrays data lay-
+   A key concern in determining whether GPUs are                   out (SoA) reduces (in some cases by over 50%) the total
+suitable for main-stream high performance computing                amount of memory transferred to and from GPU global
+and production scientific work is how their performance            memory. We believe that these design insights and their
+compares against the traditional mainstream processors.            relative performance merits will be applicable not only to
+Thus, for comparison, the performance of the equiva-               cache-based GPUs but also to emerging CPU architectures
+lent auto-tuned OpenMP version of the Airfoil application          as they become more SIMD-like with longer vector units.
+(also generated by OP2) on two 6-core Intel Westmere                  We also investigated the performance trends due to se-
+(2.67 GHz with SMT) processors is given in Table 5. The            lecting different mini-partition and thread-block sizes. We
+specifications of the CPU node system is detailed in Table         see that the scarce resources on the GPUs and their con-
+2. The key parameters for auto-tuning in this case were            flicting utilizations have significantly narrowed the “op-
+the number of OpenMP threads (OMP NUM THREADS                      timum spot” of performance on these devices. Guessing
+= 12, 16, 18, 20, 24) and the mini-partition size. Each            the right combination is not entirely straightforward and
+mini-partition is executed by a single OpenMP thread and           a bad set of selected values can lead to significantly sub-
+mini-partitions are colored to stop multiple blocks trying         optimal performance. To obtain the best configurations
+to update the same data in the main memory simultane-              we developed a novel auto-tuning framework and applied
+ously [17]. The optimum number of OpenMP threads for               it to explore key performance aspects of the Airfoil code.
+both SP and DP executions on this system was 24. The                  Comparing the auto-tuned runtime of the Airfoil code
+higher standard deviations observed on the CPU runs, are           on the C2070 with the equivalent auto-tuned runtime of
+believed to be due to operating system noise and other             the OpenMP version of the code on two 6-core Intel West-
+perturbations that affect the system’s CPU more readily            mere processors show that the GPU executes 3.5× and
+than a discretely attached GPU. The observed memory                2.5× faster in single precision and double precision arith-
+bandwidth figures on the Westmere system is close to 50%           metic respectively. These results suggest competitive per-
+of the maximum available bandwidth (32 GB/s [1]) dur-              formance by the GPUs for this class of applications at a
+ing the most time consuming res calc loop. Other loops             production level.
+such as update get much closer to saturating the available            The OP2 framework is currently being extended to sup-
+memory bandwidth (particularly in SP) on the CPU. Thus             port execution on distributed memory clusters based on
+we suspect that the memory bandwidth of the single node            MPI. GPU clusters using MPI across nodes and CUDA
+system may become the bottleneck limiting future thread            (or OpenCL) within GPUs will be supported as well as
+scalability of multi-core CPUs. Comparing Table 4 and              single and multi-threaded CPU clusters using MPI and
+Table 5 we see that the C2070 provides a 3.5× and 2.5×             OpenMP. The global mesh will be partitioned using stan-
+speed-up in SP and DP respectively. These results sug-             dard graph partitioning techniques among the compute
+                                                              10
+nodes of a cluster, and import/export halos will be con-                     [10] A. Corrigan, F. Camelli, R. Löhner, J. Wallin, Running unstruc-
+structed for MPI message-passing. The respective CUDA                             tured grid-based CFD solvers on modern graphics hardware, in:
+                                                                                  19th AIAA Computational Fluid Dynamics Conference, Grand
+(and in the future OpenCL) and OpenMP back-ends will                              Hyatt Hotel, San Antonio, Texas, pp. 1–11.
+be utilized for parallelizing the execution within each MPI                  [11] Z. DeVito, N. Joubert, F. Palacios, S. Oakley, M. Medina,
+process. Additionally extensions to the library will include                      M. Barrientos, E. Elsen, F. Ham, A. Aiken, K. Duraisamy,
+AVX vectorization for future multi-processors supporting                          E. Darve, J. Alonso, P. Hanrahan, Liszt: a domain specific
+                                                                                  language for building portable mesh-based pde solvers, in: Pro-
+longer vector units for higher performance.                                       ceedings of 2011 International Conference for High Performance
+   With reference to methods that are useful for obtaining                        Computing, Networking, Storage and Analysis, SC ’11, ACM,
+a near-optimal configuration, such as auto-tuning used in                         New York, NY, USA, 2011, pp. 9:1–9:12.
+this paper, we note that in the future it may be possi-                      [12] M.B. Giles, OP2 Developer’s Manual, 2011.
+                                                                                  http://people.maths.ox.ac.uk/gilesm/op2/dev.pdf.
+ble to recall previous configurations to provide improved                    [13] M.B. Giles, OP2 User’s Manual, 2011.
+starting points which should reduce the time for the auto                         http://people.maths.ox.ac.uk/gilesm/op2/user.pdf.
+tuning. Additionally techniques of machine learning and                      [14] M.B. Giles, M.C. Duta, J.D. Muller, N.A. Pierce, Algorithm
+performance modeling could also be employed.                                      developments for discrete ad-joint methods, AIAA Journal 42
+                                                                                  (2003) 198–205.
+   The full OP2 source, the Airfoil test case code and the                   [15] M.B. Giles, D. Ghate, M.C. Duta, Using automatic differenti-
+auto-tuning framework are available as open source soft-                          ation for adjoint CFD code development, Computational Fluid
+ware [16] and the developers would welcome new partici-                           Dynamics Journal 16 (2008) 434–443.
+pants in the OP2 project.                                                    [16] M.B. Giles, G.R. Mudalige, OP2 for Many-Core Platforms,
+                                                                                  2011. http://www.oerc.ox.ac.uk/research/op2.
+                                                                             [17] M.B. Giles, G.R. Mudalige, Z. Sharif, G. Markall, P.H. Kelly,
+Acknowledgements                                                                  Performance analysis of the OP2 framework on many-core ar-
+                                                                                  chitectures, SIGMETRICS Perform. Eval. Rev. 38 (2011) 9–15.
+                                                                             [18] L.W. Howes, A. Lokhmotov, A.F. Donaldson, P.H.J. Kelly,
+Funding for this research has come from the UK Tech-                              Deriving efficient data movement from decoupled access/ex-
+nology Strategy Board and Rolls-Royce plc. through                                ecute specifications, in: A. Seznec, J. Emer, M. O’Boyle,
+the Siloet project, and the UK Engineering and Phys-                              M. Martonosi, T. Ungerer (Eds.), High Performance Embed-
+ical Sciences Research Council projects EP/I006079/1,                             ded Architectures and Compilers, volume 5409 of Lecture Notes
+                                                                                  in Computer Science, Springer Berlin/Heidelberg, 2009, pp.
+EP/I00677X/1 on Multi-layered Abstractions for PDEs.                              168–182.
+We are thankful to Leigh Lapworth, Yoon Ho and David                         [19] P. Moinier, J.D. Muller, M.B. Giles, Edge-based multigrid
+Radford at Rolls-Royce, Paul Kelly, Graham Markall,                               and preconditioning for hybrid grids, AIAA Journal 40 (2002)
+David Ham and Florian Rathgeber, at Imperial College                              1954–1960.
+London, Jamil Appa and Pierre Moinier at BAE Systems,
+Tom Bradley at NVIDIA and Nick Hills at the University
+of Surrey for their contributions to the OP2 project.
+
+
+References
+
+ [1] Intel Xeon Processor X5650 specifications, 2010.
+     http://ark.intel.com/Product.aspx?id=47922.
+ [2] NVIDIA CUDA C Programming Guide, 2010. http:
+     //developer.download.nvidia.com/compute/cuda/3_2_prod/
+     toolkit/docs/CUDA_C_Programming_Guide.pdf.
+ [3] NVIDIA Tesla C2050 / C2070 GPU Computing Processor,
+     2010. http://www.nvidia.com/object/product_tesla_C2050_
+     C2070_us.html.
+ [4] Intel Xeon X5650 processor, 2011.
+     http://www.cpu-world.com/sspec/SL/SLBV3.html.
+ [5] The ROSE Compiler, 2011. http://www.rosecompiler.org/.
+ [6] Scala - general purpose programming language, 2011.
+     http://www.scala-lang.org/.
+ [7] V.G. Asouti, X.S. Trompoukis, I.C. Kampolis, K.C. Gian-
+     nakoglou, Unsteady CFD computations using vertex-centered
+     finite volumes for unstructured grids on graphics processing
+     units, International Journal for Numerical Methods in Fluids
+     67 (2011) 232–246.
+ [8] D.A. Burgess, P.I. Crumpton, M.B. Giles, A parallel frame-
+     work for unstructured grid solvers, in: S. Wagner, E. Hirschel,
+     J. Periaux, R. Piva (Eds.), Proceedings of the Second Euro-
+     pean Computational Fluid Dynamics Conference, John Wiley
+     and Sons, Stuttgart, Germany, 1994, pp. 391–396.
+ [9] A. Corrigan, F. Camelli, R. Löhner, F. Mut, Semi-automatic
+     porting of a large-scale fortran cfd code to gpus, International
+     Journal for Numerical Methods in Fluids 69 (2012) 314–331.
+
+                                                                        11
+

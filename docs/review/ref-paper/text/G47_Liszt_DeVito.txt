@@ -1,0 +1,833 @@
+   Liszt: A Domain Specific Language for Building Portable
+                  Mesh-based PDE Solvers
+             Zachary DeVito∗ Niels Joubert∗ Francisco Palacios† Stephen Oakley
+           Montserrat Medina Mike Barrientos∗ Erich Elsen‡ Frank Ham‡ Alex Aiken∗
+                 Karthik Duraisamy† Eric Darve‡ Juan Alonso† Pat Hanrahan∗
+             ∗ Department of Computer Science, Stanford University {zdevito,niels,mbarrien,aiken,hanrahan}@cs.stanford.edu
+               † Department of Aeronautics and Astronautics, Stanford University {fpalacios,dkarthik,jjalonso}@stanford.edu
+                        ‡ Department of Mechanical Engineering, Stanford University {eelsen,fham,darve}@stanford.edu
+           Institute for Computational and Mathematical Engineering, Stanford University {sjoakley,mmmedina}@stanford.edu
+
+
+
+ABSTRACT                                                                             1.   INTRODUCTION
+Heterogeneous computers with processors and accelerators                                Modern heterogeneous architectures achieve efficiency thro-
+are becoming widespread in scientific computing. However,                            ugh the use of specialized hardware, often optimized for
+it is difficult to program hybrid architectures and there is                         floating point throughput [16, 34]. Several of the world’s
+no commonly accepted programming model. Ideally, ap-                                 top supercomputers, such as IBM-LANL Roadrunner [5] and
+plications should be written in a way that is portable to                            Tianhe-1A [28], already combine multi-core processors with
+many platforms, but providing this portability for general                           accelerators to achieve petaflop performance. To reach exas-
+programs is a hard problem.                                                          cale computing, we will need even more power-efficient plat-
+   By restricting the class of programs considered, we can                           forms, which are likely to use heterogenous architectures.
+make this portability feasible. We present Liszt, a domain-                             However, programming such systems has proven problem-
+specific language for constructing mesh-based PDE solvers.                           atic. A range of competing programming models exist, such
+We introduce language statements for interacting with an                             as MPI [15], OpenMP [30], and CUDA/OpenCL [22, 26].
+unstructured mesh, and storing data at its elements. Pro-                            These models are difficult to compose, and even though some
+gram analysis of these statements enables our compiler to                            of these like OpenCL can run on multiple platforms, pro-
+expose the parallelism, locality, and synchronization of Liszt                       grams frequently require tuning for each platform. Applica-
+programs. Using this analysis, we generate applications for                          tions should ideally be written in an environment that makes
+multiple platforms: a cluster, an SMP, and a GPU. This                               it possible to target a variety of parallel hardware without re-
+approach allows Liszt applications to perform within 12% of                          quiring significant program modifications. Current general-
+hand-written C++, scale to large clusters, and experience                            purpose parallel programming languages are tackling these
+order-of-magnitude speedups on GPUs.                                                 problems, but it is unclear whether these languages will be
+                                                                                     successful. Portability is challenging because of the vary-
+                                                                                     ing parallel programming abstractions exposed by different
+Categories and Subject Descriptors                                                   hardware and the difficulty of automatically analyzing and
+D.3.2 [Programming Languages]: Language Classifica-                                  compiling programs.
+tions—Specialized application languages; D.3.4 [Programm-                               In order to perform well on modern hardware, one needs
+ing Languages]: Processors—Compilers, Optimization,                                  to find parallelism, expose locality, and reason about syn-
+Code Generation; J.2 [Physical sciences and engineer-                                chronization. It is difficult to extract this information from
+ing]: Aerospace, Engineering                                                         general programs, but it is often feasible for restricted classes
+                                                                                     of programs. For example, a compiler might be able to fully
+                                                                                     analyze matrix computations in order to target heteroge-
+General Terms                                                                        neous hardware. Our approach is to specialize for a domain
+                                                                                     by using a high-level language or framework. By embedding
+Languages, Design, Performance                                                       domain knowledge in the compiler, we can automatically
+                                                                                     map code to run on a range of parallel architectures.
+                                                                                        We present a domain-specific language, Liszt, for solv-
+Keywords                                                                             ing partial differential equations (PDEs) on unstructured
+compiler analysis and program transformations, program-                              meshes. These solvers are used in many fields such as com-
+ming and runtime environments for high performance and                               putational fluid dynamics or mechanics. Section 2 intro-
+high throughput computing                                                            duces language statements that capture the data-parallelism
+                                                                                     of the mesh, the locality of the PDE stencil, and the synchro-
+                                                                                     nization of dependencies that occur between phases of an ap-
+Permission to make digital or hard copies of all or part of this work for            plication. In Section 3, we show how this domain knowledge
+personal or classroom use is granted without fee provided that copies are            is exploited by program analyses that enable different par-
+not made or distributed for profit or commercial advantage and that copies
+                                                                                     allel execution strategies: a partitioning approach based on
+bear this notice and the full citation on the first page. To copy otherwise, to
+republish, to post on servers or to redistribute to lists, requires prior specific   message passing and a scheduling approach based on graph
+permission and/or a fee.                                                             coloring. In Section 4, we present our implementation of the
+SC11, November 12–18, 2011, Seattle, Washington USA                                  Liszt compiler, which uses these execution strategies to tar-
+Copyright 2011 ACM 978-1-4503-0771-0/11/11 ...$10.00.
+                                                                                                                                      v1
+                                                                                                                      towards(e,v1)
+                     vertices(f) =                              vertices(c) =
+          f
+                                                                                                          v1
+                                                                                                                                 v1   v0
+                     edgesCCW(f) =                      C          edges(c) =
+                                                                                                      e          flip(e)
+
+                                                                   faces(c) =                                                    v0
+                                                                                                          v0                          v1
+          inside(f)      f
+                                outside(f)                         cells(c) = {outside(f)
+                                                                                                                  towards(e,v0)
+                                                                               s.t. f ∈ faces(c)}
+                                                                                                                                      v0
+     Figure 1: Liszt’s major built-in topological relations. outside and inside (the duals of head and tail) extract the cells on either
+     side of the face. The other duals are also included (e.g. edges(v), the dual of faces(c)). flip and towards orient elements.
+
+      //Initialize data storage                                          each element of the mesh, PDE solvers typically expose a
+      val Position = FieldWithLabel[Vertex,Float3]("position")           large degree of data-parallelism.
+      val Temperature = FieldWithConst[Vertex,Float](0.f)                   Mesh elements are associated with their neighbors through
+      val Flux = FieldWithConst[Vertex,Float](0.f)
+5     val JacobiStep = FieldWithConst[Vertex,Float](0.f)
+                                                                         topological relationships. For example, a face separates two
+      //Set initial conditions                                           cells. Operators derived from the discretization of the PDEs
+      val Kq = 0.20f                                                     are implemented using these topological relationships. In
+      for (v <- vertices(mesh)) {
+                                                                         most cases, the operators are local; that is, the computed
+         if (ID(v) == 1)
+10          Temperature(v) = 1000.0f                                     values depend only on a set of neighboring values called the
+         else                                                            stencil. The extent of the stencil depends on the choice
+            Temperature(v) = 0.0f                                        of discretization of the governing PDE, but most existing
+      }
+      //Perform Jacobi iterative solve
+                                                                         approaches to the numerical solution of PDEs use a local
+15    var i = 0;                                                         stencil of the form described here [25]. Data locality of the
+      while (i < 1000) {                                                 computation is thus captured by the bounded stencil.
+          for (e <- edges(mesh)) {                                          Finally, the iterative application of operators implies that
+              val v1 = head(e)
+              val v2 = tail(e)
+                                                                         computation occurs in stages. Values of a field are normally
+20            val dP = Position(v2) - Position(v1)                       read or written, but not both within the same stage; this
+              val dT = Temperature(v2) - Temperature(v1)                 state of computation we call a phase. Data-dependencies oc-
+              val step = 1.0f/(length(dP))
+                                                                         cur between coarse-grained phases, but not within the data-
+              Flux(v1) += dT*step
+              Flux(v2) -= dT*step                                        parallel implementation of a particular phase. This limits
+25            JacobiStep(v1) += step                                     the synchronization necessary for a parallel implementation.
+              JacobiStep(v2) += step                                        Liszt is designed with this problem formulation in mind.
+          }
+          for (p <- vertices(mesh)) {
+                                                                         The Liszt programming environment is based on Scala [29]
+              Temperature(p) += 0.01f*Flux(p)/JacobiStep(p)              and has support for standard arithmetic types, control flow
+30        }                                                              (if- and while-statements), and statically-typed non-recursive
+          for (p <- vertices(mesh)) {                                    functions. We extend Scala with types and statements to
+               Flux(p) = 0.f; JacobiStep(p) = 0.f;
+          }
+                                                                         support the implementation of PDE solvers, while also en-
+          i += 1                                                         suring that the compiler can reason about parallelization,
+35    }                                                                  locality, and synchronization. More specifically, we have
+     Figure 2: This Liszt example calculates the temperature             added the following capabilities to the language:
+     equilibrium due to heat conduction on a grid using a Jacobi         Mesh elements Topological entities are first-class abstract
+     iteration.                                                              data types that describe a discretized 3D manifold of
+     get runtimes for MPI, pthreads, and CUDA. In Section 5, we              arbitrary polyhedra. We provide a single mesh con-
+     present the results of porting a range of applications to Liszt,        sisting of vertex, edge, face, and cell elements:
+     using our runtimes to target three platforms: a distributed
+     memory cluster, an SMP, and a GPU. We demonstrate that
+     Liszt applications are portable across the wide range of ma-
+     chines and perform comparably to well-tuned hand-written                            Vertex    Edge        Face       Cell
+     code.
+                                                                         Sets Mesh elements can be grouped into sets. Expressions
+     2.   LANGUAGE DESIGN                                                     like cells(mesh) refer to all the cells in a mesh, and
+                                                                              vertices(cell) refer to all the vertices in a cell.
+        We first describe some strategies for solving PDEs, and
+     then describe the features in Liszt that address these tech-        Topological Relationships Given a mesh element, neigh-
+     niques. We assume that the governing PDEs are discretized               boring elements can be accessed only through a suite
+     on a mesh over a region of space. The spatial extent is rep-            of built-in topological functions on 3D polyhedra, sum-
+     resented as an unstructured mesh that contains a number                 marized in Figure 1. For instance, head(e) and tail(e)
+     of different elements. The PDE itself is discretized to create          return the two vertices on either side of edge e. We
+     operators that are used to iteratively compute new values               construct our topological relations from the operators
+     from existing ones. Since the same operators are applied to             of Laszlo and Dobkin [11].
+Fields Data can be stored on an element using a field. A           2.3     Synchronization
+     field is an associative array that maps all mesh ele-            Computation occurs in phases: data produced in one phase
+     ments of a particular type to a value. They are similar       is used only in subsequent phases. Data-dependencies be-
+     in spirit to the fields in Sandia’s Sierra framework [35].    tween phases imply the need for synchronization. Cluster
+     Fields can be initialized as constants or from external       implementations in particular may need to transfer data
+     data.                                                         from the halo of one partition to another between two phases
+Parallelism A parallel for-comprehension expresses com-            of computation. Liszt codifies these dependencies in the se-
+    putation for all the mesh elements in a set. We use            mantics of its field objects.
+    the term for-comprehension rather than for-loop since             All fields have a current state, referred to as their field
+    Liszt’s for-comprehension does not contain any loop-           phase. At any point in the program, a field is in a single
+    carried dependencies.                                          phase: read-only, write-only, or reduce-using-operator [op]
+                                                                   (only reductions of the form field(v ) [op] = e are allowed).
+   Figure 2 shows a simple heat conduction application writ-       The compiler enforces that a field may not change phase in-
+ten in Liszt that calculates the equilibrium temperature dis-      side the dynamic scope of a for-comprehension. Outside of
+tribution on an unstructured grid of rods using a Jacobi           a for-comprehension a field can change phase at any time.
+iteration. Lines 2–5 construct fields to store the solution.       Limiting fields to a single phase inside a for-comprehension
+Lines 8–13 use a for-comprehension to set up an initial con-       restricts intra-phase dependencies while enabling dependen-
+dition with temperature concentrated at one point. Lines           cies between coarse-grained phases.
+16–35 perform 1000 Jacobi iterations to solve for the steady-         There is one common exception where element-wise cal-
+state temperature distribution. Each iteration operates on         culations have intra-phase dependencies. When calculating
+all edges in the mesh, reading the Position and Temperature        the flux in a cell-centered PDE solver, the value in a cell
+fields at the head and tail of the edge. Reduction operators       results from the summation of the fluxes calculated at each
+are used to calculate new values for the Flux and JacobiStep       face. Since flux calculations are expensive operations, it is
+at each iteration.                                                 common to calculate the flux at a face and scatter it to cells
+   In addition to having useful types for solving PDEs, the        that share the face. The scatter operation introduces a de-
+language has also been carefully designed so that it can be        pendency among all faces writing to the cell. To address
+analyzed and mapped to modern hardware.                            this common case, Liszt also provides commutative and as-
+                                                                   sociative reductions (eg. *=, +=) that run atomically. Since
+2.1    Parallelism                                                 the properties of the reduction allow them to be reordered,
+  Liszt’s for-comprehensions expose the data-parallelism in        and since we use the stencil to determine when reductions
+the mesh. The calculations in the body of the statement            interfere, we can produce efficient atomic implementations
+are independent. We make no assumptions about how the              of reductions.
+statement is parallelized, so Liszt has the freedom to choose
+different implementation strategies on different hardware.
+for-comprehensions can appear inline in code, can be nested        3.    PROGRAM ANALYSIS
+to arbitrary depth, and match the style of programming
+                                                                      The domain-specific statements in the Liszt language en-
+typical of our users.
+                                                                   able program analyses that determine the stencil and track
+2.2    Locality                                                    field phases. We use this analysis to implement two paral-
+                                                                   lel execution strategies for Liszt code: a partitioning-based
+   The stencil of the PDE captures the pattern of memory
+                                                                   approach and a coloring-based approach. We first give an
+accesses of the computation at each element. While there
+                                                                   overview of these two strategies. We then show how we use
+are many different ways to express the stencil, our approach
+                                                                   the program analyses to implement each strategy.
+is to approximate it from the use of topological relationships
+and field accesses using static analysis. To ensure this anal-
+ysis is precise, Liszt has the following restrictions, which our   3.1     Parallel Execution Strategies
+compiler enforces:                                                   The first strategy is suited to distributed memory sys-
+                                                                   tems, while the second is suited to architectures with shared
+   • The topology of the mesh is fixed during execution.           memory and a high degree of parallelism.
+   • Mesh elements are accessed only through the use of
+     built-in topological functions. They cannot be arbi-
+     trarily constructed using, for instance, integer indices.
+                                                                   3.1.1    Partitioning
+   • Variable assignments to topological elements and fields         PDE solvers need to run on large distributed memory ma-
+     are immutable (i.e. any such variable has a single static     chines. Since communication between nodes is significantly
+     assignment to a value). This restriction ensures pro-         more expensive than local operations, synchronization be-
+     gram analysis can accurally bound the set of mesh el-         tween nodes should be minimized. Applications for these
+     ements referenced by a variable. In particular, it pre-       clusters typically use a mesh partitioning approach that min-
+     vents a program from performing a mesh traversal of           imizes the size of the boundary between partitions [31, 35].
+     unbounded depth which would produce an imprecise              The stencil of elements along the boundary of a partition
+     stencil.                                                      may require data from non-local elements. These ghost el-
+                                                                   ements are duplicated locally. When their values become
+   • Data in fields can only be accessed through the corre-
+                                                                   stale (if, for instance, another node updates the value of its
+     sponding mesh element.
+                                                                   ghost using a reduction), messages are exchanged between
+  In Section 3.2, we describe how we automatically deter-          nodes to send the updated values. These updates are per-
+mine the stencil from the program using these restrictions.        formed between the computational phases of solvers.
+3.1.2    Coloring                                                   conduction example. For a single edge e0 = (A, B) in the
+   Liszt also targets architectures with multiple computa-          mesh, we find:
+tional units that access data in a single memory space, such
+as a GPU. Modern GPUs are multi-core, multi-threaded                        S(heat_transfer:18-26, E{e ← e0 }) = (R, W )
+vector machines that emphasize throughput rather than la-
+tency. As an example, the NVIDIA GF100 architecture con-            where
+sists of 15 cores with 48 execution contexts each, where a
+context consists of a 32-wide vector lane [27]. This design         R = {(Position, A), (Position, B), (Temperature, A), (Temperature, B)}
+enables 23,040 individual work items to exist simultaneously.       W = {(Flux, A), (Flux, B), (JacobiStep, A), (JacobiStep, B)}
+   Each piece of work can run independently. However, writes
+to the same memory location, like those that occur in Liszt’s         Since the stencil depends on the execution of a general
+reductions, cause data races.1 We can schedule work items           program, we cannot guarantee that it has some desirable
+such that no two items in flight at the same time will perform      properties, such as always terminating. For this reason, we
+writes to the same memory location. We employ a graph-              instead define a conservative approximation, S, of the stencil
+coloring approach: an interference-graph is built, where two        such that for all el and E:
+items share an edge if they write to the same value. Coloring                                S(el , E) ⊆ S(el , E)
+this graph such that no two adjacent nodes share the same
+color ensures that items with the same color can run inde-          where ⊆ is defined point-wise on the pair (R, W ).
+pendently [1, 19]. Work is launched in batches of a single             To implement the approximate stencil, we create an ex-
+color, separated by barriers. Unlike partitioning, this ap-         pression e0l based on el such that S(e0l , E) = S(el , E) ⊇
+proach does not require data duplication or communication           S(el , E), and such that e0l is guaranteed to terminate. To
+phases.                                                             evaluate S(el , E), we can execute the expression e0l for the
+                                                                    environment E, and record the field entries and topological
+3.2     Inferring Stencils and Phases                               elements it accesses as they occur.
+  Both the partitioning and coloring approaches require knowl-         We define an operator T from Liszt program el to e0l as
+edge of the application’s stencil and the locations in the          follows:
+program where fields can change phase. Liszt extracts the                   T ( if(ep ) et else ee ) ≡ T (ep ); T (et ); T (ee );
+stencil and tracks field phases using two domain-specific pro-
+gram analyses.                                                              T ( while(ep ) eb ) ≡ T (ep ); T (eb );
+                                                                            T ( f (e0 ,...,en ) ) ≡ f 0 (T (e0 ),...,T (en ))
+3.2.1    Stencil
+    For a given Liszt expression, the stencil specifies which       where functions f and f 0 are defined as
+field entries are read and written. To calculate a stencil for
+                                                                            def f (a0 ,...,an ) = eb   and
+a Liszt expression el , we use static analysis to create a new
+                                                                                  0
+expression e0l that, when run on a particular mesh, gener-                  def f (a0 ,...,an ) = T (eb )
+ates the reads and writes for the original expression. The
+expression e0l has two important properties. First, it over-
+approximates the set of locations that el reads and writes.         For each remaining kind of expression e, the transform T is
+That is, if el reads (resp. writes) a location, e0l is also guar-   defined by recursively distributing T to the subexpressions
+anteed to read (resp. to write) that same location. Second,         of e.
+e0l is guaranteed to terminate, even if the original expression        Note that if-statements are transformed such that both
+el does not. We first present a definition of the stencil as        branches of the statement execute, which causes strictly
+used in Liszt, and the program transformation that allows           more field accesses. Since executing extra code can only
+Liszt to evaluate it. Section 3.3 then shows how we use the         add to R0 and W 0 this guarantees that e0l conservatively
+information in the stencil to calculate the ghost elements          approximates el , regardless of the path the program takes.
+(for partitioning) and the interference-graph (for coloring).       Also, while-loops are transformed such that the predicate
+    We represent the stencil as a function, S, that takes a         and body of the loop execute exactly once. Since the assign-
+Liszt expression el , and an environment E mapping the free         ments to mesh variables cannot change from one iteration to
+variables in el to their values. It computes (R, W ), where R       the next, it is sufficient to execute the body of the loop once
+is a set of field entries that the program will read, and W         to capture all mesh-access patterns it will perform. Each
+is the set of field entries that it will write (or reduce) if we    function call to f is replaced with a call to the function f 0
+execute el in the context E:                                        that is the result of applying T to the body of f .
+                                                                       Since Liszt has no looping statements except while(ep ) eb
+                      S(el , E) = (R, W )                           and since for-comprehensions iterate over finite sets, the
+                                                                    transformed code must terminate when executed. Since
+We express the field entry for element v in field f as the pair     each change only increases the size of the resulting sets,
+(f, v).                                                             S(el , E) ⊆ S(e0l , E). We optimize our implementation of S
+  As an example, consider the result of evaluating the stencil      by eliminating unnecessary mathematical operations that do
+for the flux calculation in the previously mentioned heat           not affect the stencil. Furthermore, we use for-comprehension
+1                                                                   fusion and common subexpression elimination on e0l to im-
+  NVIDIA’s Fermi architecture has hardware support for
+some fast atomic operations, like floating point addition [27],     prove the efficiency of executing e0l on a large mesh.
+but the lack of double-precision addition limits their usabil-         Figure 3 shows the result of applying T to the heat con-
+ity for physical simulations.                                       duction example. Since T removes all conditionals, loops,
+                                                                                                                                                                            E
+         val Position = FieldWithLabel[Vertex,Float3]("position")
+         val Temperature = FieldWithConst[Vertex,Float](_)                          F 8
+                                                                                      E                                8                                                        5
+                                                                                                                   F
+                                                                                      5 for(e<-edges(mesh)){
+         val Flux = FieldWithConst[Vertex,Float](_)                            10                              10                                                       4
+                                                                                        6field(head(e))+= _ H
+         val JacobiStep = FieldWithConst[Vertex,Float](_)                H      9 4                                9 6                                                  C
+                                                                           11 G       C field(tail(e))+= _    11
+5        for (v <- vertices(mesh)) {                                            7D                                                                                 3 21
+                                                                                  3 21 }                         G 7 D                                 n0 n1
+            Temperature(v) = _                                                                                                                                      B0
+                                                                                   B0
+            Temperature(v) = _                                                        A                                                                                A
+         }
+                                                                                                (a) input                                       (b) partition
+         for (e <- edges(mesh)) {
+10          val v1 = head(e)                                                                                                  E
+            val v2 = tail(e)                                                                            E
+            Position(v1) - Position(v2)                                                         8                                 5
+                                                                                        F                                             (n0 7→ n1 ) = {(field, E)}
+            Temperature(v1) - Temperature(v2)                                   10                                      D 4
+            Flux(v1) += _                                                 H             9 6                                       C
+                                                                              11                                                      (n1 7→ n0 ) = {(field, D)}
+15          Flux(v2) -= _                                                                                                3 21
+                                                                                   G 7 D
+            JacobiStep(v1) += _                                                                                           B0
+            JacobiStep(v2) += _                                                                                              A
+         }
+                                                                         (c) ghosts G0 = {E} G1 = {D}                                    (d) message pattern
+         for (p <- vertices(mesh))
+20          Temperature(p) += Flux(p)/JacobiStep(p)
+         for (p <- vertices(mesh)) {                                     Figure 4: The result of applying the partitioning strategy
+            Flux(p) = _                                                  to (a). We generate an initial partition (b) and then detect
+            JacobiStep(p) = _
+                                                                         ghosts (c), which determines the communication pattern (d).
+         }
+
+     Figure 3: The result of applying T to the heat conduction                       F 8 E                                              edges
+                                                                                         5 for(e<-edges(mesh)){
+                                                                               10
+     example and removing unnecessary arithmetic operations.              H         9
+                                                                                        6   field(head(e))+= _
+                                                                                                                                        0 1 2 3 4 5 6 7 8 9 10 11
+                                                                                       4
+                                                                              11 G       C field(tail(e))+= _
+                                                                                   7D
+     and arithmetic, the code simply performs mesh operations                        3 21 }                                               A B C D E           F   G H
+     and field accesses. We have found the approximate stencil to                     B0                                                field write entries
+                                                                                         A
+     be nearly exact in the programs we examined since solvers                                                                               (b) field writes
+                                                                                                (a) input
+     rarely have control-flow dependent field accesses.
+                                                                                                                                                            E
+                                                                                        threads                                                          8
+     3.2.2      Field Phase Changes                                                      1    5             8           10                        10 F       5
+                                                                                                                                               H      9 6 4
+       When the phase of a field changes, a runtime may need to                                     4       6       9                            11          C
+                                                                                                2                                                   G 7D 2
+                                                                                                                                                        3     1
+     perform an action such as cluster communication. During                                0       3           7       11                               B0
+     analysis, Liszt inserts enterPhase(pf ,f ) statements into the             (c) interference graph
+                                                                                                                                                              A
+     program that make explicit where field f enters phase pf .                                                                             (d) colored mesh
+     The compiler transforms the program as follows:
+                                                                         Figure 5: The result of applying the coloring strategy to
+          • the statement a = f(v) is replaced with                      (a). We use the inferred stencil to generate the set of field
+            enterPhase(READ,f); a = f(v).                                writes (b) that are performed for each edge. We construct
+          • the statement f(v) [op]= a is replaced with                  and color an interference-graph (c); each edge of the same
+            enterPhase([op],f); f(v) [op]= a.                            color can be evaluated in parallel, as shown in (d).
+          • In each for-comprehension for(vi <- es ) eb , we find the
+            set C of all enterPhase statements in eb (and all func-      3.3.1              Partitioning
+            tions that eb calls), and replace the for-comprehension         To compute a partitioning of Liszt code over n nodes, we
+            with C ; for(vi <- es ) eb . If C contains two statements,   first compute an n-way partition of all of the mesh elements.
+            enterPhase(p1 ,f ) and enterPhase(p2 ,f ), such that         For 3D meshes, we build a graph with edges between two
+            p1 6= p2 , then f may change phase within the for-           cells that share a face, and use ParMETIS to compute a
+            comprehension, and Liszt reports a compiler error.           partitioning of cells [21]. Any lower-dimensional element
+                                                                         is heuristically assigned to a partition that contains one of
+     Since, by construction, fields cannot change phase inside
+                                                                         its neighboring cells. While we could use a stencil-derived
+     a for-comprehension, we run a second pass over the pro-
+                                                                         graph, we have found that this cell-based construction works
+     gram that removes all enterPhase statements from any nested
+                                                                         best when using a heuristic-driven partitioner.
+     code.2 We perform redundancy elimination on enterPhase
+                                                                            Given an initial partitioning, we then calculate the ghost
+     statements as a dataflow pass over the program. Since this
+                                                                         elements for a partition. Let Dn be the set of mesh elements
+     analysis occurs statically, it is conservative. To prevent ex-
+                                                                         assigned to node n. If E is an environment mapping from
+     tra phase changes from invoking cluster communication, we
+                                                                         the set of global mesh variables to their values, then let
+     track the phase of a field at runtime and only perform com-
+     munication when the field undergoes a phase change.                                                                En (v) = E(v) ∩ Dn
+     3.3      Implementing Partitioning and Coloring                     Intuitively, this operation partitions the global topological
+        Given a stencil for a Liszt program, and the program anno-       values across all nodes, assigning a mesh element to a node
+     tated with enterPhase statements, we can parallelize it using       only if that node is its owner. Elements that appear in the
+     either the partitioning or coloring strategy from Section 3.1.      stencil but are not owned by n are the ghost elements, Gn ,
+                                                                         for the expression e:
+                                                                                                                                0
+     2
+      We refer to code that runs outside the dynamic context of                                             Gn = {v | (f, v) ∈ Rn ∪ Wn0 } − Dn
+     a for-comprehension as un-nested code, and code that runs                                          0
+     inside a for-comprehension as nested code.                                                 where (Rn , Wn0 ) = S(el , En )
+We can compute Gn by traversing the mesh using the stencil,
+                                                                                .scala
+adding to the set of ghost elements whenever we find an                                      Liszt code
+element that is not in Dn .
+   When using a partitioning-based approach, each node stores                                                          liszt cross-compiler
+the set of locally-accessed topological relationships, and al-
+                                                                          scala frontend
+locates space in each field f for all elements in Dn and Gn                                                                  platform-
+of the appropriate type.                                                    liszt plugin            .liszt                 independent
+   Figure 4 shows the result of applying this ghost detec-
+                                                                                                                             analysis
+tion to the flux calculation of the heat conduction example.
+Since the mesh topology does not change, it is sufficient to                 scala compiler
+                                                                                                                       runtime-specific
+calculate the ghost elements for the entire program during                                                                code gen
+program initialization.
+                                                                                                                    MPI      pthreads       CUDA
+   Since reductions can be reordered within a field phase,
+Liszt can accumulate intermediates locally rather than im-
+                                                                                                                    .cpp        .cpp         .cpp
+mediately sending updates to the owner of the element when
+performing a reduction on ghosts. When a field f changes
+from a reduction state to a read state, it is necessary to en-                                    native         mpicxx        c++          nvcc
+                                                                                                 compiler
+sure the most recent values for (f, v) are present on node n
+             0
+if (f, v) ∈ Rn .                                                                                              MPI
+                                                                                          runtime                            pthreads          CUDA
+   The stencil allows us to precompute the pattern of this                                                    app               app             app
+communication for each field to eliminate extra buffering.                               strategy            partitioning        coloring           coloring
+We accomplish this in two steps. First, all deltas for (f, v)
+are sent to the owner of v, and the owner calculates the
+updated value of the entry. Second, the new value is sent to
+                                   0
+all nodes n for which (f, v) ∈ Rn    . Using the mesh-stencil,                           .mesh               cluster           SMP                  GPU
+we can pre-compute the pattern of this communication:
+                                                                                                                              platform
+   • In the first phase, node n1 sends n2 the delta for (f, v)       Figure 6: System diagram for Liszt. Application code is
+     if (f, v) ∈ Wn0 1 , and v ∈ Dn2 .                               translated to an intermediate representation using a plugin
+   • In the second phase, n1 sends n2 the new value for              in the Scala compiler. The Liszt compiler then generates
+                           0                                         native code for multiple runtimes.
+     (f, v) if (f, v) ∈ Rn   2
+                               , and v ∈ Dn1 .
+
+We perform several optimizations to this process to minimize         (f, v) ∈ Wv0 1 and (f, v) ∈ Wv0 2 . We compute a heuristically
+memory usage and communication:                                      minimal coloring of this interference-graph using Chaitin et
+                                                                     al.’s register coloring algorithm [9]. Figure 5 shows the result
+   • If for a particular field f : ∀(f, v) ∈ Wn0 , v ∈ Dn            of applying this coloring algorithm to the flux calculation in
+     then we do not allocate memory to store the deltas of           the heat conduction example. Since the assignment of values
+     f since no operation on n will write to a ghost in f .          to mesh variables cannot change, this coloring is computed
+                                              0
+   • If for a particular field f : ∀(f, v) ∈ Rn , v ∈ Dn             once per static for-comprehension at the start of a Liszt pro-
+     then we do not allocate memory to store the value for           gram, and reused on subsequent iterations. In our examples,
+     ghosts in field f on node n since no operation on n will        many for-comprehensions are trivially independent, as they
+     read from a ghost in f .                                        only write to field entries for element vi . To reduce initial-
+   • If the message from n1 to n2 in either step is found to         ization time spent in the coloring algorithm, we detect these
+     be empty, then that message is not sent.                        statements, and assign the entire set to a single color.
+The optimizations ensure that fields that are only used lo-
+cally do not result in any communication, and communica-             4.   PLATFORM
+tion only occurs between nodes that actually share values.              Our implementation of Liszt applies these analyses to tar-
+                                                                     get three programming models: MPI, CUDA, and pthreads.
+3.3.2    Coloring                                                    Figure 6 gives an overview of Liszt’s architecture. Liszt runs
+   When using the coloring approach, a Liszt runtime paral-          in three phases. A frontend parses and type-checks Liszt
+lelizes an un-nested for-comprehension, for(vi <- es ) eb , by       code, and emits an intermediate representation (IR). The
+finding a non-interfering schedule to run each instance of eb .      Liszt cross-compiler translates this IR into C++ or CUDA
+We do this by assigning each instance of the for-body to a           code that is designed to compile against one of three run-
+color, such that no two instances in the same color write or         times. Finally, a native compiler compiles the C++ and
+reduce to the same field entry. For an instance of a for-body,       links the runtime code, producing the final executable.
+eb , where vi = c we can compute the set of field writes for            The frontend of Liszt is implemented as a subset of the
+this instance, Wv0 , as:                                             Scala programming language. We chose Scala as our fron-
+                (Rv0 , Wv0 ) = S(eb , E{vi ← c})                     tend since its rich implicit type-system and high-level lan-
+                                                                     guage features like abstract for-comprehensions make it a
+We can then create an interference-graph over mesh ele-              good choice for embedding domain-specific languages [8, 33].
+ments, where the nodes are the set of mesh elements in               A compiler plugin inserted into the Scala compiler takes an
+es , and there exists an edge between any two mesh ele-              IR of type-checked Scala code, and translates it to a Liszt-
+ments (v1 , v2 ) if there exists some field entry (f, v) such that   specific IR.
+  The Liszt cross-compiler then performs a series of pro-         compute the interference-graph for single instances of the
+gram transformations before generating code for a specific        for-body, we compute interference for batches of elements.
+runtime. We apply the presented static analysis to generate       Grouping elements into batches improves cache coherence
+an executable version of S, and insert enterPhase statements      since groups of neighboring elements can be executed by the
+into the code. A second pass then generates code for one of       same thread. Each color is then run separated by global bar-
+three runtimes based on MPI, CUDA, or pthreads.                   riers. Batches within a color are initially distributed evenly
+  During initialization, a Liszt application performs the anal-   across all worker threads. To prevent work imbalances, a
+yses that require the concrete topology of the mesh: the          thread will attempt to steal batches from other threads when
+MPI runtime detects ghost cells and sets up communication         it finishes its allocation of work.
+patterns for the partitioning strategy, while the CUDA and
+pthreads runtimes perform coloring.                               5.    RESULTS
+4.1    MPI                                                           To evaluate the portability and performance of Liszt, we
+                                                                  ported four example applications to Liszt and ran these ap-
+   Our distributed memory runtime is built on top of the          plications on three platforms: a GPU, an SMP, and a clus-
+MPI standard. At initialization, we use the partitioning          ter. We evaluate the MPI-based runtime on both the cluster
+strategy to calculate a partitioning of the mesh across nodes     and the SMP since it can run on either platform. We further
+and discover ghost elements on each node. The cluster run-        compare the performance of these Liszt applications to their
+time is designed to work at large scales, so the mesh is          reference implementations. All our runtimes use double pre-
+loaded and the stencil is calculated in parallel across all       cision floating point numbers.
+nodes. Since each node loads only part of the mesh topol-
+ogy, we may need to use topological relationships that are        5.1     Example Applications
+not local when discovering ghost elements. To load non-local         Our main test applications are solvers for the compress-
+topology, we apply the stencil to the partition in breadth-       ible Euler and Navier-Stokes flow dynamics equations. To
+first order. At each depth we request the topological rela-       show that Liszt can support a broader class of applications,
+tions needed to traverse the next depth from the appropriate      we also implemented a shallow water solver and a finite ele-
+nodes in the cluster. This breadth-first process enables the      ment code. All four applications have different stencils and
+cluster runtime to load meshes that are larger than those         arithmetic intensities to test Liszt’s ability to produce effi-
+that would fit on one node, and it ensures that only the          cient code for different patterns of data access.
+mesh relations used on a node are present there. Each node
+further improves memory performance by reordering its data        5.1.1    Euler and Navier-Stokes (NS) Solvers
+into locally contiguous arrays.                                      Liszt is developed in cooperation with Stanford Univer-
+   Once this setup is complete, the MPI runtime executes          sity’s DOE PSAAP project that aims to quantify the uncer-
+using the single-process multiple-data (SPMD) paradigm,           tainties in the unstart phenomena in a scramjet engine [31].
+with each node performing the same un-nested actions, and         The core applications are an Euler and a Navier-Stokes fluid
+performing nested actions on its own partition. Commu-            dynamics solver, similar to those widely used in industry.
+nication between nodes occurs in the enterPhase statements        These applications are written in C++ and use MPI to run
+when a field changes phase. A straightforward extension to        on large clusters with thousands of nodes.
+our current implementation would allow this communication            These solvers calculate the flow through hypersonic propul-
+to overlap with local computation.                                sion systems (scramjets). Joe is used with mesh sizes in the
+                                                                  tens of millions of elements in order to resolve compress-
+4.2    CUDA                                                       ibility, turbulence, heat transfer, and combustion physics.
+   Our CUDA runtime transforms Liszt code into a series of        Runtimes for typical simulations using approximately 512
+kernel calls. Un-nested code is executed on the host CPU          cores range from 4–5 hours for a steady-state computation
+while all nested code is run on the GPU. Each un-nested           to 2–3 days for unsteady simulations spanning multiple flow-
+for-comprehension is expressed as a CUDA kernel and ker-          through times. Our cluster-based Liszt experiments were
+nel invocations. Each free variable in the body is passed         designed to use real-world problem sizes.
+as an argument to the kernel. We apply coloring to the               The two applications allow testing of different sized work-
+for-comprehension to determine a valid schedule for each el-      ing sets, since they use the same stencil but perform different
+ement. The CUDA runtime then launches one kernel per              amounts of computation and data accesses. Both applica-
+discovered color to execute the for-comprehension. Since          tions use cell-centered schemes that store the density, pres-
+fields entries can only be accessed from a nested context,        sure and velocity at each cell centroid of a mesh and solve
+we only store them on the GPU, eliminating costly copies.         for these values by performing a face-based flux calculation
+Though our implementation assumes that the entire prob-           and a forward Euler time-stepping method. The Euler simu-
+lem can fit in the GPU’s memory, the information provided         lation has a first-order accurate stencil, considering only the
+by the stencil and field phases should allow an implementa-       values at the two neighboring cells of a face to solve for in-
+tion to stream data to and from the GPU as necessary.             viscid flow. The Navier-Stokes solver additionally considers
+                                                                  the gradient of values at these cells to calculate both inviscid
+4.3    pthreads                                                   and viscous flow.
+  Our pthreads implementation uses a slight variation of the
+CUDA runtime: instead of launching kernels, the coloring-         5.1.2    Shallow Water (SW)
+based pthreads runtime launches a fixed number of worker             This application simulates the height and velocity of the
+threads, which execute un-nested code. for-comprehensions         free-surface of the ocean over the spherical earth using an
+are scheduled using coloring, as in the GPU, but rather than      algorithm described by Drake et al [12]. Unstructured tri-
+angular mesh elements are used to represent the surface of        data. The shallow water application has a knee in the scal-
+the sphere. The algorithm uses a staggered formulation with       ing graph at 64 cores, where the specific partitioning caused
+the height of the free-surface being stored at the face-centers   an increase in the number of ghost cells. The FEM applica-
+and the velocity being stored at the center of the edges. Spa-    tion experiences super-linear scaling from 256 to 512 cores,
+tial discretization is performed using a second-order accurate    as the working set of the algorithm becomes small enough
+upwind scheme, the stencil of which accesses all edges of the     to fit entirely into L3 cache.
+faces on either side of an edge.                                     We notice that both the Liszt and C++ Euler and Navier-
+                                                                  Stokes applications stop scaling after 1024 cores. Scaling
+5.1.3     Finite Element Method (FEM)                             performance on a cluster is limited by the amount of data
+   Lastly we show results from a finite element code that         per node, since the communication across boundaries limits
+computes the solution of the three-dimensional Laplace equa-      performance if too little computation occurs in the interior
+tion over a mesh of hexahedral elements arranged in a cu-         of the partition. The typical inflection point for the PSAAP
+bic grid using trilinear basis functions. The finite element      solvers occur at 20,000 cells per node. The 20 million cell
+method leads to a sparse linear system in which the sten-         meshes used for these runs causes this inflection point to
+cil accesses all vertices of an element. The linear system is     occur at 1024 cores, which explains the scaling limitations
+solved using the conjugate gradient method, with the matrix       of this experiment. Given a larger mesh we expect these
+represented as a field over vertices.                             applications to continue scaling.
+5.2     Scalar Performance                                        5.4    GPU Performance
+  We want to demonstrate that the performance of code
+                                                                     The price-performance ratio of modern GPUs make them
+written in Liszt is comparable to native C++ code. Liszt
+                                                                  attractive to computational scientists. Unfortunately, appli-
+code can compile to a canonical serial implementation. Fig-
+                                                                  cations need to be rewritten to target GPUs. Liszt applica-
+ure 7 presents the results of running the reference scalar
+                                                                  tions can run on this platform using our CUDA runtime.
+code for each application and comparing it to its canonical
+                                                                     All four applications were executed using CUDA 3.2 on an
+implementation in Liszt. Each application is iterative and
+                                                                  NVIDIA Tesla C2050, using the same meshes as for scalar
+long running, so we measure performance as the average du-
+                                                                  testing. Figure 9 shows that all four applications experi-
+ration of a single iteration. All four examples were executed
+                                                                  enced order-of-magnitude performance gains over scalar im-
+on a single core of an Intel Nehalem E5520, and we find that
+                                                                  plementations, with the Euler solver showing 26.1x and the
+the Liszt program performs as well as the equivalent C++.
+                                                                  Navier-Stokes solver 19.5x compared to scalar code on the
+             Euler         NS          FEM           SW           Nehalem machine. Coloring during program initialization
+  Mesh     367k cells   668k cells   216k cells   327k faces      took no more than 16 seconds and required no more than 6
+  Liszt      0.37 s       1.31 s       0.22 s       3.30 s        colors using an untuned coloring implementation. For faster
+  C++        0.39 s       1.55 s       0.19 s       3.34 s        startup, a more efficient coloring implementation like that
+                                                                  of Giles et al. [14] could be used.
+ Figure 7: Scalar Liszt runs compared to reference C++.
+                                                                     To place this performance into context, we compare the
+                                                                  performance of the Navier-Stokes implementation in Liszt to
+5.3     Cluster Scaling                                           work done on GPUs by other groups. Corrigan et al. report
+   For large-scale simulation, Liszt applications must run on     7.4x over scalar [10], while Kampolis et al. [20] show a 19.6x
+large clusters. We use our MPI runtime for this purpose.          speedup for their Navier-Stokes solver. Asouti et al. imple-
+In this section, we report scaling results for all four appli-    ment a vertex-based method that mixes single and double
+cations. In the case of the Euler and Navier-Stokes applica-      precision arithmetic to achieve 46x over a scalar implemen-
+tions, we also have MPI implementations that run on clus-         tation [3]. The OP2 project compares their Navier-Stokes
+ters. We measure speedup compared to the reference code           solver to an 8-core SMP, achieving a 3.5x speedup [14]. For
+running on 32 cores since the problem is too large to fit on      comparison, we show a 3.1x speedup over our 8-core results
+a single node of the cluster.                                     in Section 5.5. All these results use various modern GPUs.
+   The cluster used for these experiments consists of 256         Since these results were run on different experimental se-
+nodes, with each node containing two 2.66GHz Intel Ne-            tups, and Navier-Stokes solvers vary, direct comparisons are
+halem X5650 processors with 16GB of RAM. Scaling tests            difficult. Nevertheless, Liszt performance results are within
+were performed by varying the number of nodes from 8              the range of results reported in the literature. The flexibility
+through 256 using 4 cores per node for a total of 32 to 2048      of Liszt should allow us to adopt GPU execution techniques
+cores. The Euler and Navier-Stokes simulations use a 23           as they are developed.
+million and 21 million cell mesh respectively. In the config-        To get a sense of the efficiency of our GPU runtime, we
+urations we present, mesh partitioning runs in less than one      investigated how it uses the resources of the GPU. We stud-
+minute and only occurs once during program initialization.        ied in detail the inviscid flux calculation, which takes the
+   Figure 8 shows the scaling results for all four applica-       majority of the Euler application’s runtime. This loop uses
+tions. The Liszt implementations all scale linearly to 1024       the full 63 registers per thread on the GPU to support the
+cores. For the two applications with hand-written MPI C++         relatively large working set of 17 doubles (the viscous ker-
+implementations, Liszt performs within 12% of the refer-          nel found in the Navier-Stokes simulation uses even more,
+ence implementation. For the Euler simulation, Liszt scales       at 32 doubles). The high register usage limits the warp oc-
+slightly better than the reference C++ code because the ref-      cupancy on each core. Hardware profiling reveals that the
+erence application’s framework hard-coded communication           current occupancy reduces our main memory bandwidth to
+of two fields that were never used. Liszt discovered only the     95GB/s, 66% of peak. Attempts to decrease register usage
+fields necessary for the algorithm and communicated less          to increase occupancy reduces performance due to spilling.
+                                 Euler                                Navier-Stokes                                                      Shallow Water                                      FEM
+                                                                                                                                                                              2048
+                 23M cell mesh                                 21M cell mesh                                                      20M face mesh                                      16M cell mesh
+     1024                                           1024                                           1024
+Speedup
+
+
+
+
+                                                                                                                                                                              1024
+          512                                           512                                              512
+                                                                                                                                                                             512
+          256                            Liszt          256                            Liszt             256
+                                         C++                                           C++                                                                    Liszt          256            Liszt
+          32                                            32                                                      32                                                            32
+                32 256 512       1024            2048         32 256 512       1024             2048                             32 256 512        1024                 2048    32 256 512 1024      2048
+                                 Cores                                         Cores                                                               Cores                                    Cores
+ Figure 8: Scaling four Liszt applications on a 2048-core cluster. Speedup is measured relative to a reference implementation
+ run on 32 cores. The Euler and Navier-Stokes applications are compared to hand-tuned reference implementations. The
+ Shallow-Water and FEM implementations are compared to Liszt-based references since no hand-tuned MPI code exists.
+
+ Furthermore, coloring scatters memory access. Since consec-                                                                             Comparison between Liszt runtimes
+                                                                                                                                 40
+ utive memory locations are not necessarily spatially or tem-                                                                            pthreads on 8-core
+                                                                                                                                              mpi on 8-core
+ porally accessed, overfetch causes the effective bandwidth of                                                                   35     pthreads on 32-core
+                                                                                                                                             mpi on 32-core
+ this kernel to be 38GB/s. Liszt does as well as other work in                                                                          cuda on tesla c2050
+ the field, even though the memory-bound nature of this ker-                                                                     30
+
+
+
+
+                                                                                                       Speedup over Scalar (x)
+ nel limits our overall performance. We conclude that more
+ research is needed to produce an optimal GPU runtime.                                                                           25
+
+   We will briefly compare the GPU performance results to
+                                                                                                                                 20
+ our multicore runtime in the next section.
+                 Euler    Navier-Stokes     FEM        SW                                                                        15
+   Runtime 0.0141s           0.0673s       0.0076s 0.0842s
+    Speedup      26.1x        19.5x         28.6x     39.0x                                                                      10
+
+
+ Figure 9: GPU performance against scalar, using the same                                                                         5
+ meshes as our scalar comparison runs.
+                                                                                                                                  0
+                                                                                                                                        Euler               NS            FEM              SW
+ 5.5             SMP Performance                                                                                                      367k cells          668k cells    216K cells      327k faces
+                                                                                                                                                               Applications
+                                        8-core                     32-core
+                                                                                               Figure 11: Performance comparison of 3 Liszt runtimes.
+                                    Euler      NS              Euler      NS
+                                                                                               Speedup is measured relative to the reference code run on a
+            C++ MPI                0.062 s 0.239 s            0.014 s 0.061 s                  single core of the machine’s CPU.
+            Liszt MPI              0.060 s 0.206 s            0.014 s 0.058 s
+          Liszt pthreads           0.059 s 0.218 s            0.053 s 0.168 s                  linear speedups on an 8-core Nehalem. Figure 11 shows
+ Figure 10: Single-machine performance, comparing the                                          the pthreads runtime outperforming the MPI runtime for
+ time-per-iteration of Liszt and reference C++.                                                our Shallow Water and FEM examples on this machine.
+                                                                                               Profiling the FEM example, we found that the partition-
+    Intel and AMD have aggressively increased the parallelism                                  ing approach spent 15% of its runtime waiting for messages
+ of their SMP offerings. These multicore machines with shared                                  from other partitions due to load imbalance, with similar
+ memory and large caches are attractive, since they support                                    figures for Shallow Water. The pthreads runtime performs
+ multiple programming models and are viewed as more flexi-                                     better, since its work-stealing approach can balance the load
+ ble than GPUs. There is no consensus yet on the ideal way                                     amongst the cores.
+ to execute scientific code on these machines. We show that                                       On the 32-core Nehalem-EX, the MPI runtime scales lin-
+ Liszt can target SMPs using either our pthreads or MPI                                        early to 32 cores while the pthreads runtime peaks at 16
+ runtime by running all our example applications using both                                    cores. Cache profiling indicates that the careful partitioning
+ these runtimes, measuring speedup over our scalar runtime.                                    used by the MPI runtime achieves a 15% L2 miss rate, while
+    We use two different SMPs for these runs. We use an 8-                                     the coloring approach of the pthreads runtime experiences
+ core Intel Nehalem E5520-based machine as a reasonable                                        almost three times more L2 misses with a 40% L2 miss rate,
+ approximation of machines currently in use by scientists                                      explaining the performance differences. We conclude that an
+ writing solvers. We also use a 4-processor 32-core Intel                                      ideal way of running on an SMP would combine the careful
+ Nehalem-EX X7560 machine, which is representative of the                                      partitioning of the MPI runtime with the load-balancing as-
+ latest server offerings from Intel. SMP results use the same                                  pects of the pthreads runtime. This remains as future work.
+ meshes as the scalar result.                                                                     Figure 11 summarizes the results presented for all four
+    First we consider the performance of the Liszt MPI run-                                    applications running on the SMP using both runtimes and
+ time on this platform in comparison to the hand-written                                       running on a GPU. The GPU is a clear winner in comparison
+ MPI implementations we have for the Euler and Navier-                                         to the smaller 8-core Nehalem, while the 32-core Nehalem-
+ Stokes application. We show in Figure 10 that Liszt per-                                      EX machine managed to outperform the GPU for the Euler
+ forms as well as hand-written code on both the 8-core and                                     and Navier-Stokes simulation. These two codes depend on
+ 32-core machine.                                                                              a large working set per thread, and at 32 cores the larger
+    Next we compare the pthreads and MPI runtimes across                                       caches of the Nehalem architecture equalized the differences
+ all four applications. We find that both runtimes show near                                   in memory bandwidth between these platforms.
+6.   RELATED WORK                                                  carefully designed so that our compiler can infer the PDE’s
+   Many libraries and frameworks for writing mesh-based            stencil and the data-dependencies between fields. With this
+PDE solvers are similar to Liszt. However, each addresses          information, we can automatically target different paral-
+the parallelism, locality, and communication of applications       lel programming models, in particular, MPI, pthreads, and
+in different ways.                                                 CUDA; and therefore run on different architectures (clus-
+   To address parallelism, frameworks such as PETSc [4] or         ters, SMPs and GPUs). Programs written in Liszt are port-
+Sandia’s Sierra framework [35] use a SPMD model where              able, yet run as efficiently as hand-written code.
+the unstructured mesh is partitioned across discrete mem-             We believe that writing code at a higher level increases
+ory spaces. This approach enables the programmer to write          the productivity of programmers. Programmer productiv-
+an application where the majority of the code resembles a          ity is difficult to measure without user studies. However,
+single-threaded implementation, and parallelism is only con-       we have compared the Liszt implementation of the Navier-
+sidered when data crosses partitions.                              Stokes fluid flow solver to our reference implementation. The
+   A second approach, taken by OP2 [14] and SBLOCK [6],            original application consists of 40k lines of code, of which
+expresses element-wise computations as kernels applied to a        only 2k lines (5%) were needed to implement the algorithm
+set of data. This design gives the library freedom to choose       in Liszt. Over 95% of the code is reusable libraries and
+how to parallelize the operation, but requires reformulating       platform-specific code; refactoring the code to use a higher-
+code into explicit kernels and kernel invocations.                 level language or framework would eliminate duplicated in-
+   Like kernel-based approaches, Liszt’s for-comprehension         frastructure. Also, since Liszt infers stencils and dependen-
+provide the freedom to choose a parallel implementation, but       cies automatically, we can guarantee the correctness of the
+like the SPMD-style approaches, Liszt’s for-comprehensions         parallel implementation, making programs easier to debug.
+follow the more familiar style of serial code.                        Our results suggest several future research areas. We are
+   To expose locality, other frameworks also reason about          developing the ability to compose our runtimes using an ap-
+the PDE’s stencil. SBLOCK, which implements structured             proach similar to that of Houston et al. [18]. Composable
+grids on clusters or GPUs, allows the user to declare the          runtimes would allow Liszt to run on a cluster of GPU-
+stencil as constant-valued offsets, and uses it to schedule        accelerated machines.
+kernels [6]. The Overture library for structured grids and            Currently Liszt supports only a small subset of applica-
+ParFUM allow declaring the depth of ghost cells necessary,         tions. We plan to support more applications in two ways.
+and automate their setup [7, 23]. In OP2, the stencil is           First, we plan to add additional features to the language.
+explicitly built as sets of inputs and outputs [14].               We have designed an extension to the language to support
+   Other approaches infer the stencil from the specification       implicit methods and linear solvers. We have also designed
+of the problem, which reduces the effort of the developer. In      more general ways to represent fields; these enhancements
+structured solvers, the indices of the accessed data are typ-      to fields are needed to support certain finite-element formu-
+ically affine transformations of the index of the element. In      lations, such as discontinuous Galerkin. Secondly, we plan
+these cases, automatic techniques using affine and polyhe-         to make it possible to embed Liszt code in general-purpose
+dral analysis can detect the stencil and parallelize loops [24].   languages. A application can implement a portion of the
+The PIPS compiler follows this approach [2]. Liszt takes a         program in Liszt, and use a general-purpose language for
+similar approach in spirit to affine partitioning, but uses the    portions of the program that Liszt does not support.
+logic of mesh-topology rather than affine transformations to          The emergence of heterogenous parallel architectures with
+automate the analysis. This approach allows Liszt to work          different hardware abstractions will make it even more chal-
+on unstructured meshes, where mesh neighborhoods cannot            lenging in the future to write portable programs. We have
+be expressed with affine indices.                                  shown that a domain-specific programming environment may
+   To address synchronization, frameworks that use the SPMD-       be a viable approach for achieving portability and perfor-
+style approach frequently require explicitly invoked commu-        mance. However, multiple DSLs many be required to cover
+nication to update values in the ghost cells [4, 35]. Forget-      the range of possible applications that need to be run on
+ting these update statements leads to subtle numerical er-         future machines. For this approach to be successful, in ad-
+rors. Kernel-style approaches such as OP2 [14] or SBLOCK [6]       dition to building specific high-level frameworks, we envision
+can perform this communication implicitly at the beginning         new tools that will allow domain experts to build DSLs for
+or end of kernel invocations.                                      their problems much like they build libraries today.
+   Another approach is to express the PDEs at the math-
+ematical level. OpenFOAM [36], Sandia’s Sundance [17],             8.   ACKNOWLEDGMENTS
+FreeFEM [32] and FEniCS [13] use a top level of abstrac-              The authors wish to thank Jeffrey Fike, Patrice Castonguay,
+tion that expresses the problem in terms of actual differ-         and Steve Jones for providing meshes and technical support.
+ential equations, leaving the details of the parallel imple-       This work was supported by grants from the DoE’s Pre-
+mentation to a lower-level library. While this declarative         dictive Science Academic Alliance Program; Stanford Per-
+abstraction can be convenient for well-established methods,        vasive Parallelism Laboratory affiliates program supported
+developing new methods often requires more direct control          by NVIDIA, Oracle, AMD, and NEC; and hardware dona-
+over the solver algorithm.                                         tions from NVIDIA and Intel. Niels Joubert is supported
+                                                                   by a Reed-Hodgson Stanford Graduate Fellowship. The
+                                                                   NSF MRI-R2 grant—Acquisition of a Hybrid CPU/GPU
+7.   CONCLUSION                                                    and Visualization Cluster for Multidisciplinary Studies in
+   We have presented the Liszt language for writing PDE            Transport Physics with Uncertainty Quantification, funded
+solvers. Liszt programs are written using high-level opera-        under the American Recovery and Reinvestment Act of 2009
+tions on mesh elements and fields. The language has been           (Public Law 111-5)—provided resources for computation.
+9.   REFERENCES                                               [13] T. Dupont, J. Hoffman, C. Johnson, R. Kirby,
+ [1] J. R. Allwright, R. Bordawekar, P. D. Coddington,             M. Larson, A. Logg, and R. Scott. The FEniCS
+     K. Dincer, and C. L. Martin. A comparison of parallel         project. Technical report, 2003.
+     graph coloring algorithms. Technical report,             [14] M. Giles, G. Mudalige, Z. Sharif, G. Markall, and
+     SCCS-666, Northeast Parallel Architectures Center at          P. Kelly. Performance analysis of the OP2 framework
+     Syracuse University, 1995.                                    on many-core architecture. In ACM SIGMETRICS
+ [2] C. Ancourt, F. Coelho, and R. Keryell. How to add a           Performance Evaluation Review (to appear), March
+     new phase in PIPS: the case of dead code elimination.         2011.
+     In In Sixth International Workshop on Compilers for      [15] W. Gropp, S. Huss-Ledermanand, A. Lumsdaine,
+     Parallel Computers, 1996.                                     E. Lusk, B. Nitzberg, W. Saphir, and M. Snir. MPI -
+ [3] V. G. Asouti, X. S. Trompoukis, I. C. Kampolis, and           The Complete Reference: Volume 2, The MPI-2
+     K. C. Giannakoglou. Unsteady CFD computations                 Extensions. MIT Press, Cambridge, MA, 1998.
+     using vertex-centered finite volumes for unstructured    [16] R. Hameed, W. Qadeer, M. Wachs, O. Azizi,
+     grids on graphics processing units. International             A. Solomatnikov, B. C. Lee, S. Richardson,
+     Journal for Numerical Methods in Fluids, 2010.                C. Kozyrakis, and M. Horowitz. Understanding
+ [4] S. Balay, W. D. Gropp, L. C. McInnes, and B. F.               sources of inefficiency in general-purpose chips.
+     Smith. Efficient management of parallelism in object          SIGARCH Comput. Archit. News, 38:37–47, June
+     oriented numerical software libraries. In E. Arge,            2010.
+     A. M. Bruaset, and H. P. Langtangen, editors, Modern     [17] M. A. Heroux, R. A. Bartlett, V. E. Howle, R. J.
+     Software Tools in Scientific Computing, pages                 Hoekstra, J. J. Hu, T. G. Kolda, R. B. Lehoucq, K. R.
+     163–202. Birkhäuser Press, 1997.                             Long, R. P. Pawlowski, E. T. Phipps, A. G. Salinger,
+ [5] K. J. Barker, K. Davis, A. Hoisie, D. J. Kerbyson,            H. K. Thornquist, R. S. Tuminaro, J. M. Willenbring,
+     M. Lang, S. Pakin, and J. C. Sancho. Entering the             A. Williams, and K. S. Stanley. An overview of the
+     petaflop era: the architecture and performance of             Trilinos project. ACM Trans. Math. Softw.,
+     Roadrunner. In Proceedings of the 2008 ACM/IEEE               31:397–423, September 2005.
+     conference on Supercomputing, SC ’08, Piscataway,        [18] M. Houston, J.-Y. Park, M. Ren, T. Knight,
+     NJ, USA, 2008. IEEE Press.                                    K. Fatahalian, A. Aiken, W. Dally, and P. Hanrahan.
+ [6] T. Brandvik and G. Pullan. SBLOCK: A framework                A portable runtime interface for multi-level memory
+     for efficient stencil-based PDE solvers on multi-core         hierarchies. In Proceedings of the 13th ACM
+     platforms. In Computer and Information Technology             SIGPLAN Symposium on Principles and practice of
+     (CIT), 2010 IEEE 10th International Conference on,            parallel programming, PPoPP ’08, pages 143–152, New
+     pages 1181 –1188, July 2010.                                  York, NY, USA, 2008. ACM.
+ [7] D. L. Brown, G. S. Chesshire, W. D. Henshaw, and         [19] A. Jameson, T. Baker, and N. Weatherill.
+     D. J. Quinlan. OVERTURE: An object-oriented                   Improvements to the aircraft Euler method. In AIAA
+     software system for solving partial differential              25th Aerospace Sciences Meeting, number 86 - 0103,
+     equations in serial and parallel environments. In             January 1986.
+     PPSC’97, 1997.                                           [20] I. Kampolis, X. Trompoukis, V. Asouti, and
+ [8] H. Chafi, Z. DeVito, A. Moors, T. Rompf, A. K.                K. Giannakoglou. CFD-based analysis and two-level
+     Sujeeth, P. Hanrahan, M. Odersky, and K. Olukotun.            aerodynamic optimization on graphics processing
+     Language virtualization for heterogeneous parallel            units. Computer Methods in Applied Mechanics and
+     computing. In Proceedings of the ACM international            Engineering, 199(9-12):712 – 722, 2010.
+     conference on Object oriented programming systems        [21] G. Karypis, V. Kumar, and V. Kumar. A parallel
+     languages and applications, OOPSLA ’10, pages                 algorithm for multilevel graph partitioning and sparse
+     835–847, New York, NY, USA, 2010. ACM.                        matrix ordering. Journal of Parallel and Distributed
+ [9] G. J. Chaitin, M. A. Auslander, A. K. Chandra,                Computing, 48:71–95, 1998.
+     J. Cocke, M. E. Hopkins, and P. W. Markstein.            [22] Khronos OpenCL Working Group. The OpenCL
+     Register allocation via coloring. Comput. Lang., pages        Specification, version 1.0.29, 8 December 2008.
+     47–57, 1981.                                             [23] O. Lawlor, S. Chakravorty, T. Wilmarth,
+[10] A. Corrigan, F. Camelli, R. Löhner, and J. Wallin.           N. Choudhury, I. Dooley, G. Zheng, and L. Kale.
+     Running unstructured grid CFD solvers on modern               ParFUM: a parallel framework for unstructured
+     graphics hardware. In 19th AIAA Computational                 meshes for scalable dynamic physics applications.
+     Fluid Dynamics Conference, number AIAA 2009-4001,             Engineering with Computers, 22:215–235, 2006.
+     June 2009.                                               [24] A. W. Lim and M. S. Lam. Maximizing parallelism
+[11] D. P. Dobkin and M. J. Laszlo. Primitives for the             and minimizing synchronization with affine partitions.
+     manipulation of three-dimensional subdivisions. In            In Parallel Computing, pages 201–214. ACM Press,
+     Proceedings of the third annual symposium on                  1998.
+     Computational geometry, SCG ’87, pages 86–99, New        [25] R. Löhner. Applied Computational Fluid Dynamics:
+     York, NY, USA, 1987. ACM.                                     An Introduction Based on Finite Element Methods.
+[12] J. B. Drake, W. Putman, P. N. Swarztrauber, and               Wiley, Fairfax, Virginia, 2nd edition, 2008.
+     D. L. Williamson. High order cartesian method for the    [26] J. Nickolls, I. Buck, M. Garland, and K. Skadron.
+     shallow water equations on a sphere. Technical report,        Scalable parallel programming with CUDA. Queue,
+     TM-2001, Oakridge Nation Laboratory, 1999.                    6:40–53, March 2008.
+[27] NVIDIA Corporation. NVIDIA’s next generation                  ninth international conference on Generative
+     compute architecture: Fermi, November 2009.                   programming and component engineering, GPCE ’10,
+[28] NVIDIA Corporation. NVIDIA Tesla GPUs power                   pages 127–136, New York, NY, USA, 2010. ACM.
+     world’s fastest supercomputer, 2010.                     [34] D. E. Shaw, R. O. Dror, J. K. Salmon, J. P.
+[29] M. Odersky, V. Cremet, I. Dragos, G. Dubochet,                Grossman, K. M. Mackenzie, J. A. Bank, C. Young,
+     B. Emir, S. Mcdirmid, S. Micheloud, N. Mihaylov,              M. M. Deneroff, B. Batson, K. J. Bowers, E. Chow,
+     M. Schinz, E. Stenman, L. Spoon, and M. Zenger. An            M. P. Eastwood, D. J. Ierardi, J. L. Klepeis, J. S.
+     overview of the Scala programming language (second            Kuskin, R. H. Larson, K. Lindorff-Larsen,
+     edition. Technical report, LAMP-REPORT-2006-001,              P. Maragakis, M. A. Moraes, S. Piana, Y. Shan, and
+     École Polytechnique Fédérale de Lausanne, 2006.            B. Towles. Millisecond-scale molecular dynamics
+[30] OpenMP Architecture Review Board. OpenMP:                     simulations on Anton. In Proceedings of the
+     Application Program Interface 3.1, July 2011.                 Conference on High Performance Computing
+[31] R. Pecnik, V. E. Terrapon, F. Ham, and G. Iaccarino.          Networking, Storage and Analysis, SC ’09, pages
+     Full system scramjet simulation. Annual Research              39:1–39:11, New York, NY, USA, 2009. ACM.
+     Briefs of the Center for Turbulence Research, Stanford   [35] J. R. Stewart and H. C. Edwards. A framework
+     University, Stanford, CA, 2009.                               approach for developing parallel adaptive multiphysics
+[32] O. Pironneau, F. Hecht, A. L. Hyaric, and J. Morice.          applications. Finite Elem. Anal. Des., 40:1599–1617,
+     FreeFEM, 2005. Universitè Pierre et Marie Curie              July 2004.
+     Laboratoire Jacques-Louis Lions,                         [36] H. G. Weller, G. Tabor, H. Jasak, and C. Fureby. A
+     http://www.freefem.org/.                                      tensorial approach to computational continuum
+[33] T. Rompf and M. Odersky. Lightweight modular                  mechanics using object-oriented techniques. Comput.
+     staging: a pragmatic approach to runtime code                 Phys., 12:620–631, November 1998.
+     generation and compiled DSLs. In Proceedings of the
+

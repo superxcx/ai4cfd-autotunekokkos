@@ -1,0 +1,900 @@
+ Optimizing OpenFOAM for systems with CPUs
+  and GPUs and unified memory architecture.
+        Kumar Saurabh                  Leopold Grinberg                   Mattijs Janssens            Andrew Heather
+    Advanced Micro Devices,         Advanced Micro Devices,            Keysight Technologies,      Keysight Technologies,
+            U.S.A                           U.S.A                               U.K.                        U.K.
+
+
+
+   Abstract—OpenFOAM® is an open-source C++ library                developers to insert compiler directives within a code
+widely used for computational fluid dynamics (CFD) simu-           region to generate parallel code for the target system
+lations. While extensively optimized for distributed memory        automatically.
+computing over decades, adapting OpenFOAM to leverage
+modern GPU accelerators remains challenging. This paper               In this work, we focus on OpenMP based acceleration in
+examines the evolution of OpenFOAM towards GPU acceler-            the context of the OpenFOAM code base [4]. OpenFOAM
+ation using OpenMP offloading on AMD InstinctT M MI300A            is an open-source computational fluid dynamics (CFD)
+APU systems. We identify critical performance bottlenecks          software package widely used in both academia and in-
+inherent in GPU-offloaded OpenFOAM implementations,
+including excessive kernel launch overhead, excessive use of       dustry for simulating fluid flow, heat transfer, and related
+atomics, and inefficient memory management patterns. To            physical phenomena. The software provides a compre-
+address these challenges, we introduce several optimization        hensive suite of tools for pre-processing, solving, and
+techniques: kernel fusion via expression templates, multi-         post-processing CFD problems. OpenFOAM’s modular
+container indexing for boundary patch evaluation, face-to-         architecture allows users to customize and extend its
+cell loop transformations, and memory pooling strategies.
+Our approach achieves substantial performance improve-             capabilities to suit specific applications. Having a fast
+ments on standard CFD benchmarks—the HPC Motor-                    and accurate simulation is critical for various engineering
+Bike and OpenFOAM HPC Challenge problems—delivering                applications, including aerospace, automotive, energy, and
+significant speedups over CPU baselines while requiring            environmental studies.
+minimal modifications to the existing codebase.
+   Index Terms—APU, CFD, OpenFOAM, OpenMP, Unified
+                                                                      Despite advances in programming models, achieving
+Shared Memory                                                      optimal performance on heterogeneous systems remains
+                                                                   challenging. Previous work has demonstrated the advan-
+                     I. I NTRODUCTION                              tages of using Accelerated Processing Unit (APU) archi-
+   Recent years have witnessed a dramatic shift in compu-          tectures featuring unified physical memory and a unified
+tational architecture toward accelerator-based computing.          virtual address space for OpenFOAM [5]. Tandon et al.
+This evolution is evident in the Top500 rankings [1], where        [5] explored the advantages of using unified memory
+GPUs power more than 50% of listed systems, including              for OpenFOAM, specifically by avoiding the CPU-to-
+nine of the top ten supercomputers. Although these hetero-         GPU page-migration penalties that can arise from irregular
+geneous architectures provide a high performance per-watt          access patterns and host–device interactions on discrete
+advantage in comparison to the traditional homogeneous             systems. Furthermore, it helps reduce the software com-
+CPU-based systems, porting, tuning, and maintaining sci-           plexity [6]. However, unified memory alone is insufficient
+entific applications containing millions of code lines that        to fully utilize GPU capabilities; expressing parallelism
+have been optimized for decades for distributed memory             suitable for devices supporting O(1M)-way concurrency
+parallelism and CPUs is tedious and challenging.                   is essential.
+   Numerous approaches have been developed to make use                In this paper, we focus on the evolution of OpenFOAM
+of accelerator capabilities for general-purpose computing,         architecture to better adapt to modern hardware archi-
+such as vendor-specific programming models (e.g., CUDA,            tectures. We outline recent advancements and evaluate
+HIP), directive-based models (e.g., OpenACC, OpenMP),              their impact on application performance. We organize the
+and high-level programming frameworks (e.g., Kokkos                paper as follows: We begin by visiting the essential data
+[2], RAJA [3]). The desire for user applications to run            structures and algorithms and identify the key bottleneck
+efficiently across a variety of accelerators often renders         in Sec. II and discuss the key performance bottlenecks
+non-portable vendor-specific programming impractical, as           observed in offloading work to the GPU in Sec. III. Sec. IV
+application developers may lack detailed knowledge of a            presents optimization strategies to mitigate these bottle-
+specific accelerator and its hardware intricacies, as well         necks. We present the performance results in Sec. V on
+as growing concerns around code maintainability and                two standard CFD benchmark problems: HPC MotorBike
+duplication. Directive-based programming models allow              [7], and OpenFOAM HPC challenge [8], and compare
+
+
+
+                                                               1
+the results with the CPU baseline results. Finally, we                     information of the mesh, including cell connectivity, face
+summarize our findings and discuss the best practices for                  connectivity, and boundary conditions.
+running OpenFOAM simulation in Sec. VI.                                       GeometricField is the primary data structure in
+   Related works: Recent efforts to accelerate OpenFOAM                    OpenFOAM that represents a field variable defined on the
+fall into two broad categories: a) full GPU solver/operator                mesh. It is a templated class that can store various data
+ports; and b) external linear-algebra integration - each with              types, including scalar values, vectors, and tensors. The
+clear limitations. Early work by Tomczak et al. [9] imple-                 GeometricField class provides methods for accessing and
+mented complete PISO/SIMPLE solvers on CUDA GPUs                           manipulating field data, including interpolation, gradient,
+and introduced GPU-oriented sparse formats, demonstrat-                    and divergence calculations. GeometricField comprises
+ing speedups on then-current hardware. However, such an                    two main components: the internal field and the boundary
+approach makes tracking new physics and features within                    field. The internal field stores the values of the field
+OpenFOAM non-trivial as the code evolves. Complemen-                       variable at the cell centers, while the boundary field
+tary to this, PETSc4Foam [10] plugs PETSc [11] into                        stores the values of the field variable at the boundary
+OpenFOAM to access scalable Krylov/multigrid solvers                       patches. Since each boundary patch can have different
+and preconditioners with comparatively limited changes                     boundary conditions (e.g., fixed value, zero gradient), the
+to the application. The main drawback of this approach                     boundary field is implemented as a polymorphic class
+is that it primarily targets the linear-system solve and                   that can handle these conditions. This design allows for
+does not directly address OpenFOAM-specific accelerator                    flexibility in defining and applying boundary conditions
+bottlenecks, such as boundary-condition fragmentation,                     to the field variable. Each boundary patch has its own
+operator temporaries, kernel-launch overhead, or atomic-                   data structure to store the field values and the associated
+heavy face-based updates. More recently, SPUMA [12]                        boundary condition type. In simple terms, we can consider
+presents a minimally invasive, portable GPU port tar-                      GeometricField as a combination of multiple vectors of
+geting AMD and NVIDIA GPUs and adopts a unified-                           size boundary patches + 1 (for internal field values).
+memory–based pool manager. While it provides valuable
+end-to-end GPU results and highlights atomics/face-loop
+patterns as key bottlenecks, full-stack GPU approaches
+still face the recurring challenge of mitigating OpenFOAM                  III. O PEN FOAM O FFLOADING S TRATEGY FOR APU S
+fine-grained kernel structure and maintaining performance
+portability across architectures and runtime memory be-                       Tandon et al. [5] describes the porting of OpenFOAM
+haviors. Finally, Tandon et al. [5] emphasizes that unified-               to APU systems using OpenMP offloading. The approach
+memory APU-style systems can simplify directive-based                      relies on compiler directives to offload the computation to
+offload and reduce penalties associated with host–device                   the accelerator. We highlight key compiler directives used
+interaction (e.g., page migration/management costs that                    in our implementation:
+can be amplified by irregular access patterns on discrete
+GPUs). Building on these observations, our work system-                      • #pragma omp target teams distribute
+atically removes OpenFOAM specific GPU pathologies                             parallel for if(N>CUTOFF):                This     set
+within the operator layer while keeping the approach                           of directives a) expresses parallelism and b)
+largely transferable across accelerator architectures and                      conditionally offloads the work to the GPU when
+particularly effective on systems with the unified memory,                     conditions in the if clause evaluate to true.
+such as AMD InstinctT M MI300A.                                              • #pragma omp declare target: This directive
+                                                                               is used to mark functions and variables that should
+       II. K EY DATA STRUCTURES IN O PEN FOAM                                  be made available on the target device (GPU). It
+    We begin by briefly introducing the basic data structure                   indicates that the following function or variable can
+inside OpenFOAM. The mesh is the basic building block                          be called or accessed from within a target region.
+of any CFD simulation in OpenFOAM. The mesh is com-                          • #pragma omp requires
+posed of a collection of small arbitrary polyhedral cells.                     unified_shared_memory: This directive is
+1
+  . Each cell can have an arbitrary number of faces, while                     used to indicate that the run time will not make
+each face can be shared by at most two cells. Furthermore,                     any attempts to manage memory and that allocated
+faces are classified as either internal or boundary. Internal                  memory (using any memory allocator) is addressible
+faces are shared between two cells, while boundary faces                       by the GPU threads.
+are associated with only one cell and a boundary patch.
+                                                                             While this methodology offers benefits in performance,
+The mesh data structure in OpenFOAM is designed to
+                                                                           memory efficiency, and code maintainability, significant
+efficiently store and access the geometric and topological
+                                                                           performance bottlenecks persist due to transition from
+  1 A cell is also known as a control volume in Finite Volume Method       a sequential data processing to parallel. The following
+(FVM) simulations.                                                         section discusses these key performance challenges.
+
+
+
+                                                                       2
+           Bottleneck 1                                                               that the resultant computation is bottlenecked by the large
+                                                                                      number of small kernel launches and high-latency data
+           OpenFOAM’s current design results in multi-
+                                                                                      access, leading to significant performance penalties.
+           ple small kernel launches, leading to significant
+           kernel-launch latency overhead and low occu-                                   Bottleneck 2
+           pancy.
+                                                                                          Looping over face loops in a multithreaded region
+         While the GeometricField class provides a conve-                                 often requires use of global atomics, causing seri-
+      nient and flexible way to represent field variables in                              alization and performance degradation.
+      OpenFOAM, its design can lead to performance bot-
+      tlenecks when offloading computations to accelerators.                             OpenFOAM often implements traversing data via loops
+      For example, consider the evaluation of the following                           over cells’ faces to perform operations that involve both in-
+      expression on GeometricFields A and B:                                          ternal and boundary faces. Face loops iterate over all faces
+                                                                                      in the mesh, applying operations that may require altering
+                      C = sin(A) + cos(B);
+                                                                                      data associated with the adjacent cells, e.g., applying cell
+                                                                                      limiters or integration per cell. When offloading these face
+                                   9ms 932µs 281ns
+                                                                                      loops to accelerators, a significant performance bottleneck
+                                                                                      arises due to the need for global atomic operations. Code
+                                                                                      Snippet 1 shows the loop from applying the cellLimited-
+ GPU                                                                                  Grad scheme for internal faces. Recall that each face is
+activity
+                  sin(A)                  cos(B)               Addition               shared by two cells (denoted by own and nei). Lines 11
+                                                                                      and 12 in Code Snippet 1 can lead to a race condition
+                                                                                      between competing faces executing in parallel. Therefore,
+                                                                                      atomic operations are needed to ensure data consistency
+           Internal                        Boundary Field                             when multiple threads attempt to read or write the same
+                                                                                      memory location simultaneously.
+      Fig. 1. Figure showing GPU activity for the computation of field variable          Such global atomic operations can lead to serialization
+      C = sin(A) + cos(B), where A and B are also field variables. The top            of threads, as only one thread can update the memory
+      subfigure shows the overall GPU activity. We can see that the overall           location at a time. This serialization negates the benefits
+      computation is split into three separate evaluations: a) evaluation of
+      sin(A), b) evaluation of cos(B), and c) Addition of the result from a)          of parallel execution on the accelerator, leading to per-
+      and b), leading to the final evaluation. The bottom figure zooms into           formance degradation. The use of global atomics in face
+      the evaluation of the term cos(B). We observe that computing cos(B)             loops can become a significant bottleneck, especially in
+      requires multiple small kernel launches: one for the internal field and
+      one per boundary patch, leading to significant kernel-launch overhead.          scenarios where there is a high degree of contention for
+                                                                                      shared data among threads.
+         Fig. 1 illustrates the evaluation of the above expression
+      on a GPU in OpenFOAM. There are two key perfor- 12 //                Loop over all internal faces
+                                                                       forAll(owner, facei)
+      mance bottlenecks in the expression evaluation. First, the 3 {
+      expression evaluates three separate terms: sin(A), cos(B), 45           const label own = owner[facei];
+                                                                              const label nei = neighbour[facei];
+      and their sum. Each of these evaluations is performed 6
+      using separate kernel launches on the accelerator. This is 78           const Type& vsfOwn = vsf[own];
+                                                                              const Type& vsfNei = vsf[nei];
+      a consequence of C++’s operator overloading mechanism, 9
+      where overloaded operators trigger a chain of nested 10                 // Race condition (need atomics for GPU)
+                                                                   11         maxVsf[own] = max(maxVsf[own], vsfNei);
+      function calls, with GPU dispatch occurring at the leaf 12              maxVsf[nei] = max(maxVsf[nei], vsfOwn);
+      level of each call chain. Such implementation eliminates 13 }
+      reusing data from registers and significantly reduces the Code Snippet 1: Face-based loop pseudo-code showing potential race
+                                                                      conditions when parallelized on GPU.
+      likelihood of reusing data from near caches (L1, L2),
+      thereby increasing pressure on the memory BW to the
+      last-level cache and the main memory. Furthermore, when             Bottleneck 3
+      computing on GPUs, each term evaluation spawns multiple
+      small kernel launches: one for the internal field and one           Frequent allocation and deallocation of GPU mem-
+      for each boundary patch, some of which spawn only a                 ory leads to significant performance degradation.
+      few hundred threads. In that case, it will not fully occupy
+      all the GPU compute units (CUs), consequently under-               Modern C++ leverages dynamic memory allocation and
+      utilizing the available computational power. Fig. 1 shows deallocation for efficient memory management. However,
+      the zoomed-in GPU activity for different kernel launches on accelerators, frequent memory allocation and dealloca-
+      for the evaluation of the term cos(B). We can clearly see tion can severely degrade performance due to the overhead
+
+
+
+                                                                                  3
+     associated with registering pages to the GPU page tables.                This implementation creates a temporary Vector object to
+     In OpenFOAM, temporary data structures are frequently                    store the result of the addition, leading to multiple mem-
+     allocated and deallocated throughout the simulation work-                ory allocations and deallocations when chaining multiple
+     flow. When these operations are offloaded to GPU, the                    additions. For example, consider the expression res = A
+     cumulative cost of device memory management becomes                      + B + C. This expression results in two separate kernel
+     a significant performance bottleneck. To mitigate this bot-              launches, each creating a temporary Vector object to store
+     tleneck, strategies such as memory pooling, pre-allocation               the intermediate result. Additionally, each of the kernels
+     of buffers, and reusing existing memory allocations can be               performs two loads, one store, and one mathematical
+     employed (discussed later in Sec. IV-C). These approaches                operation.
+     can help reduce the overhead associated with dynamic                        We now introduce expression templates as a way to
+     memory management on accelerators, thereby improving                     implement better kernel fusion strategies. Expression tem-
+     the overall performance of OpenFOAM simulations.                         plates are a C++ metaprogramming technique that allows
+                                                                              complex expressions such as res = A + B + C; to be
+                   IV. O PTIMIZATION S TRATEGIES                              represented as types, enabling lazy evaluation and reducing
+                                                                              the need for temporary objects. We describe some of the
+        In Sec. II, we discussed the key performance bottle-
+                                                                              key ingredients for implementing expression templates by
+     necks in the current OpenMP offloading implementation
+                                                                              considering a vector class that can add multiple vectors.
+     in OpenFOAM due to the transition from sequential data
+                                                                                   a) Expression interface
+     processing to a parallel data processing. In this section,
+                                                                                 We begin by defining a generic expression interface
+     we present various optimization strategies we have de-
+                                                                              (Code Snippet 3) using the Curiously Recurring Template
+     veloped to mitigate these bottlenecks and improve the
+                                                                              Pattern (CRTP). This interface exposes operator [] and
+     overall performance in GPU accelerated implementation
+                                                                              size() methods that can be used by derived expression
+     of OpenFOAM.
+                                                                              classes to implement specific operations.
+                                                                          1    template <typename Derived>
+     A. Minimizing kernel launches                                        2    class Expression
+                                                                               {
+        Minimizing the number of kernel launches is critical 34                public:
+     for achieving optimal performance on accelerators. Each 5                     size_t size() const
+                                                                                   {
+     kernel launch incurs a certain amount of overhead, in- 67                         return static_cast<const Derived&>(*this).size()
+     cluding the time taken to set up the kernel execution                                  ;
+                                                                                   }
+     environment, transfer data between the host and device, 89                    auto operator[](size_t i) const
+     followed by host–device synchronization. As mentioned 10                      {
+                                                                                      return static_cast<const Derived&>(*this)[i];
+     in Sec. II, the number of kernels launched can be very 11   12                }
+     high due to the design of the GeometricField class and the 13             };
+     way mathematical expressions are evaluated. To overcome               Code Snippet 3: Expression interface using CRTP.
+     this bottleneck, we propose three key strategies: a) kernel
+     fusion through expression templates, b) merging boundary          b) Vector wrapper class
+     patch evaluations using multi-container indexing, and c)         We now define a simple vector wrapper Vec that inter-
+     merging similar boundary patches at the mesh preprocess- nally uses std::vector<double> and derives from
+     ing step.                                                      Expression<Vec>.
+       1) Kernel fusion through expression templates               1           class Vec : public Expression<Vec>
+                                                                               {
+       To address the kernel launch latency bottleneck dis- 23                 private:
+     cussed in Sec. II, we propose a kernel fusion strategy using 4                std::vector<double> data_;
+                                                                               public:
+     expression templates. We begin by revisiting the traditional 56               Vec(size_t n) : data_(n) {}
+     approach to vector addition using operator overloading and 7                  size_t size() const { return data_.size(); }
+                                                                   8               double& operator[](size_t i) { return data_[i]; }
+     OpenMP offloading (Code Snippet 2).                           9               const double& operator[](size_t i) const
+                                                                         10                            { return data_[i]; }
+ 1    Vector operator+(const Vector& a, const Vector& b)                 11
+ 2    {                                                                  12        template <typename E>
+ 3        Vector result(a.size());                                       13        Vec& operator=(const Expression<E>& exprBase) {
+ 4        #pragma omp target teams distribute parallel for               14            const E& expr = static_cast<const E&>(exprBase)
+ 5        for (size_t i = 0; i < a.size(); ++i)                                             ;
+ 6        {                                                              15            data_.resize(expr.size());
+ 7            result[i] = a[i] + b[i];                                   16
+ 8        }                                                              17            #pragma omp target teams distribute parallel
+ 9        return result;                                                                    for
+10    }                                                                  18            for (size_t i = 0; i < expr.size(); ++i)
+     Code Snippet 2: Vector addition using operator overloading. Each 19                   // triggers evaluation of the expression
+     thread perform two load, one store and one mathematical operation. 20                 data_[i] = expr[i];
+                                                                         21            }
+     Additionally, a temporary vector is allocated during the execution. 22            return *this;
+
+
+
+
+                                                                         4
+23         }                                                                  The resultant expression object x encapsulates the entire
+24    };
+                                                                           expression tree, but no computation has been performed
+                    Code Snippet 4: Vector wrapper class Vec.              yet. The final evaluation occurs when we assign the
+                                                                           expression object to a Vec object res. This triggers the
+          c) Expression Node for Vector Addition
+                                                                           evaluation of the entire expression tree in a single pass,
+        To implement vector addition using expression tem-
+                                                                           avoiding the creation of temporary objects and reducing
+     plates, we define an expression node class VecAdd that
+                                                                           memory allocations. Comparing the traditional approach
+     represents the addition of two vector expressions. This
+                                                                           in Code Snippet 2 with the expression template approach,
+     class derives from Expression<VecAdd> and imple-
+                                                                           we see that the latter launches only a single kernel for
+     ments the operator [] and size() methods to perform the
+                                                                           the entire expression, significantly reducing kernel launch
+     addition operation.
+                                                                           overhead and improving performance. Further, the kernel
+ 1    template <typename LHS, typename RHS>
+ 2    class VecAdd : public Expression<VecAdd<LHS, RHS>>
+                                                                           performs three loads, one store, and two mathematical
+ 3    {                                                                    operations, improving the flop-to-byte ratio compared to
+ 4    private:
+ 5        const LHS& lhs_;
+                                                                           the one in Code Snippet 2 by a factor of 1.5×. With more
+ 6        const RHS& rhs_;                                                 complex expressions, the benefits of expression templates
+ 7    public:
+ 8        VecAdd(const LHS& lhs, const RHS& rhs) : lhs_(lhs),
+                                                                           become even more pronounced, as they have the multiple
+                rhs_(rhs) {}                                               potential benefits: a) no additional memory storage; b)
+ 9        size_t size() const { return lhs_.size(); }
+10        double operator[](size_t i) const { return lhs_[i]
+                                                                           improved performance by reducing the number of kernel
+               + rhs_[i]; }                                                launches; c) reuse of data stored in registers, thereby
+11    };
+                                                                           increasing the arithmetic intensity of the computation
+               Code Snippet 5: Expression node for vector addition.        and moving the implementation from memory bandwith
+                                                                           limited towards flop limited. More importantly, expression
+     We note that the VecAdd class does not store the data itself
+                                                                           templates can be integrated into existing codebases with
+     but rather references to the left-hand side (LHS) and right-
+                                                                           minimal changes, making them a practical solution for
+     hand side (RHS) expressions, allowing for the construction
+                                                                           optimizing performance on accelerators. We defer the
+     of complex expressions without immediate evaluation.2
+                                                                           interested readers to Iglberger et al. [13], Wiemann [14]
+          d) Operator overloading
+                                                                           for more details on expression templates.
+        We define the operator + to create a VecAdd expression
+     node when two vector expressions are added together. This                Expression template within OpenFOAM context:
+     operator overload returns a VecAdd object that encapsu-               Here, we briefly describe the expression template structure
+     lates the addition operation.                                         within OpenFOAM context. At the core of OpenFOAM
+                                                                           is the List class, which is used by other classes like
+ 1    template <typename LHS, typename RHS>
+ 2    VecAdd<LHS, RHS>                                                     GeometricField for performing mathematical operations.
+ 3    operator+(const Expression<LHS>& lhs,                                We create an expression class to support different unary
+ 4              const Expression<RHS>& rhs)
+ 5    {                                                                    pointwise operations (e.g., sin, cos, exp, mag) and bi-
+ 6        return (                                                         nary operations (e.g., addition, subtraction, multiplication).
+ 7        VecAdd<LHS, RHS>
+ 8        (static_cast<const LHS&>(lhs),                                   Each expression class inherits from a common base class
+ 9         static_cast<const RHS&>(rhs))                                   that defines the interface for evaluating the expression.
+10        );
+11    }                                                                    The expression classes store references to their operands,
+                                                                           allowing for the construction of complex expressions with-
+           Code Snippet 6: Operator overloading for vector addition.
+                                                                           out immediate evaluation.
+     Since we have both VecAdd and Vec deriving from                          We leverage the list expression class to define Geo-
+     Expression class, this allows for the operator + to                   metricField expression classes that can represent oper-
+     work seamlessly between Vec and VecAdd objects, en-                   ations on GeometricField objects. Each GeometricField
+     abling the construction of complex expression trees like              can take three types of expressions: a) Internal Field
+     VecAdd<VecAdd<Vec,Vec>,Vec> for A + B + C.                            Expression, b) Coupled Boundary Field Expression, and c)
+          e) Usage example                                                 Uncoupled Boundary Field Expression. Internal boundary
+        With the expression template framework in place, we                field expression represents operations on the internal field
+     can now perform vector addition without creating tempo-               of the GeometricField and do not share any boundary
+     rary objects.                                                         faces, while coupled boundary field expression handles
+ 1    Vec A, B, C, res;                                                    operations on boundary patches that are coupled with other
+ 2    auto x = A + B + C;
+ 3    res = x; // triggers evaluation of the entire                        patches. Uncoupled boundary field expression manages
+           expression                                                      operations on boundary patches that are independent. Each
+                       Code Snippet 7: Expression Usage.                   GeometricField expression class inherits from a common
+                                                                           base class that defines the interface for evaluating the
+       2 Here we assume that the size of lhs and rhs matches.              GeometricField expression. Using this structure, we can
+
+
+
+                                                                       5
+                                3ms 545µs 414ns                                 the original implementation. However, when working with
+                                                                                variables of a type GeometricField, the computation still
+                                                                                results in launching multiple kernels: one for the internal
+ GPU                                                                            field and one for each of the boundary patches. Fig. 2
+activity
+                   Internal                        Boundary                     shows the kernel launched during the execution.
+       Fig. 2. GPU activity timeline for computing field variable C as C           2) Flattening nested loops over boundary patches and
+       = sin(A.expr()) + cos(B.expr()). The expression template                       faces within the patches through multi-container
+       approach fuses operations at the mathematical level: each thread i loads
+       Ai and Bi , then computes Ci = sin(Ai ) + cos(Bi ) in a single kernel.         indexing
+       While this merges the kernel at the arithmetic levels, separate kernels     Expression templates help merge multiple small kernel
+       are still launched for the internal field and each boundary patch. This
+       approach reduces the number of kernel launches compared to the original
+                                                                                launches at the mathematical expression level. However,
+       OpenFOAM implementation (Fig. 1) – by a factor of 2.8× but still incurs each expression evaluation still results in multiple kernel
+       significant overhead due to multiple small kernel launches for boundary  launches: one for the internal field and one for each
+       patches.
+                                                                                boundary patch. To further reduce the number of kernel
+                                                                                launches, we propose a multi-container indexing (MCI)
+       construct complex expressions involving GeometricField strategy that merges the internal field and all boundary
+       objects without immediate evaluation. The evaluation of patch evaluations into a single kernel launch. The key
+       the GeometricField expression results in multiple list ex- idea behind MCI is to create a unified indexing scheme
+       pression evaluations for the internal field and each bound- that allows access to elements across multiple containers
+       ary patch. For example, consider the expression from (internal fields and boundary patches) using a single global
+       earlier, but using the expression object for the Geometric index. This approach enables us to evaluate the entire
+       Field                                                                    GeometricField (internal field + all boundary patches) in
+       auto x = sin(A.expr()) + cos(B.expr()); a single kernel launch, thereby reducing kernel launch
+       volScalarField res = x;                                                  overhead and improving overall performance.
+                                                                                   Algorithm 1 outlines the MCI approach. The algorithm
+          • A.expr() and B.expr() return the expression
+                                                                                begins by initializing a data structure that holds references
+              object representing the GeometricField A and B, to all the containers of interest. Next, we compute the
+              respectively.                                                     offsets for each container, which helps in mapping a
+          • x is an expression object representing the entire
+                                                                                global index to the corresponding local index within each
+              expression sin(A) + cos(B) without immediate container. The total size of MCI is computed as the
+              evaluation. typeid(x).name() results in                           sum of all individual container sizes. The two core func-
+              GF_add<GF_sin<GF_expression>,                                     tions in MCI are WhichVecElem and Evaluate. The
+                            GF_cos<GF_expression>>                              WhichVecElem function takes a global index as input
+                                                                                and performs a binary search on the offsets array to deter-
+              Note that the expression object x encapsulates the mine which container the global index belongs to. It then
+              entire expression tree, but no computation has been computes the local index within that container and returns
+              performed yet.                                                    both the pair information containing the container index
+          • The final evaluation occurs when we assign the ex-                  and the local index. The Evaluate function performs the
+              pression object to a GeometricField object res. This actual evaluation of the expression across all containers. It
+              triggers the evaluation of the entire expression tree in iterates over the total size of MCI in a GPU-parallel loop,
+              a single pass. This results in a single kernel launch retrieves the value from the expression using the global
+              for the internal field and one for each boundary patch. index, maps it to the corresponding container and local
+              Each kernel performs the following computation:                   index using WhichVecElem, and assigns the value to
+              List_add<List_sin<const List<Type>&>, the appropriate location in the destination container.
+                            List_cos<const List<Type>&>>.                          In the context of evaluation for boundary field expres-
+                            evaluate(...)                                       sion using MCI, we create an MCI object that holds
+                                                                                references to the coupled (MCI_coupled) and uncoupled
+          The evaluation of this expression results in each thread (MCI_uncoupled) boundary field patches. Additionally,
+       loading an entry of A and B, evaluating sin(A[i]) + we store an index mapping that maps each container in
+       cos(B[i]), and storing the result in C[i]. This leads to MCI to the corresponding boundary patch in the Geomet-
+       improvement in the flop-to-byte ratio compared to the ricField. We note that MCI is constructed in such a way
+       original implementation, where we perform 4 loads and 3 that the size of MCI_coupled and MCI_uncoupled is
+       stores spread across three different kernel launches (1 load equal to the number of boundary elements with coupled
+       + 1 store for each for sine and cosine evaluation kernel, boundary patches and uncoupled boundary patches. Dur-
+       and 2 loads + 1 store for addition kernel (Fig. 1)). Overall, ing evaluation of the boundary field expression, we invoke
+       we see a 2.8× reduction in computation time compared to the Evaluate function on both MCI_coupled and
+
+
+
+                                                                        6
+           Algorithm 1 MCI: Multi-Container Indexing                                     Fig. 3 shows the GPU activity for the evalua-
+           Require: Lists               {L0 , L1 , . . . , Ln−1 }        with           sizes tion of the same expression C = sin(A.expr()) +
+               {|L0 |, |L1 |, . . . , |Ln−1 |}                                                  cos(B.expr()), but with merged boundary kernels.
+           Ensure:PMulti-container indexed access via global index g ∈
+               [0, i |Li |)                                                                     We see that the entire expression evaluation is performed
+            1: Initialize data ← [&L0 , &L1 , . . . , &Ln−1 ] ▷ References to all using just a couple of kernel launches: one for the internal
+               containers                                                                       field, and one for all uncoupled boundary patches.3
+            2: Compute of f sets[i] ← i−1
+                                              P
+                                                j=0 |Lj | for i = 0, . . . , n      ▷ Offset
+               computation for global→local           mapping                                      Finally, we showcase a realistic case study involving the
+            3: Set total size ← n−1                                                             evaluation of a more complex expression from the k − ω
+                                        P
+                                          i=0 |Li |
+            4:                                                                                  turbulence model function kOmegaSSTBase::F1. The
+            5: function W HICH V EC E LEM(i) ▷ O(log n) global→local mapping
+            6:     j ← B INARY S EARCH(offsets, i) − 1                                          core expression is as follows:
+            7:     k ← i − offsets[j]                                                         1   tmp<volScalarField> arg1 = min(min(max(
+            8:     return (j, k)                                                              2       (scalar(1)/betaStar_)*
+            9: end function                                                                   3       sqrt(k_)/(omega_*y_),
+           10:                                                                                4       scalar(500)*
+           11: function SIZE ()                                   ▷ O(1) total size retrieval 5       (this->mu()/this->rho_)/
+           12:      return total size                                                         6       (sqr(y_)*omega_)),
+           13: end function                                                                   7       (4*alphaOmega2_)*k_/
+                                                                                              8       (CDkOmegaPlus*sqr(y_))),
+           14:                                                                                9       scalar(10)
+           15: function E VALUATE(exprWrapper, map)                                          10   );
+           16:      N ← this → size()                                                        11   auto res = tanh(pow4(arg1));
+           17:      for i ← 0 to N − 1 do                             ▷ GPU-parallel loop 12 return res;
+           18:          value ← (∗this)[i]                          ▷ Iterator-based access
+                                                                                                Code Snippet 8: Original version of the F1 function from
+           19:          (j, k) ← W HICH V EC E LEM(i) ▷ (j,k): Location within MCI
+                                                                                                kOmegaSSTBase class.
+           20:          exprWrapper(map[j], k) ← value                   ▷ Assign value to
+               destination container with correct mapping
+           21:      end for                                                                     In order to change the implementation of Code Snippet 8
+           22: end function                                                                     to an expression template format, we rewrite the same
+                                                                                       function as:
+                                      1ms 655µs 563ns                              1    auto arg1 = min(min(max(
+                                                                                   2            (one.expr()/betaStar_.expr())*
+                                                                                   3            sqrt(k_.expr())/(omega_.expr()*y_.expr()),
+                                                                                   4            scalar_500.expr()*
+ GPU                                                                               5            (this->mu().expr()/this->rho_.expr())/
+activity                                                                           6            (sqr(y_.expr())*omega_.expr())
+                               Internal                         Boundary           7        ),
+           Fig. 3. Figure showing GPU activity for the computation of field vari- 8         (4*alphaOmega2_.expr())*k_.expr()/
+           able C as C = sin(A.expr()) + cos(B.expr()) with merged 9                        (CDkOmegaPlus.expr()*sqr(y_.expr()))),
+           boundary patches. The overall computation consists of only two kernel 10         scalar10.expr());
+                                                                                  11    auto res = tanh(pow4(arg1));
+           launches —a significant reduction in the number of kernels compared to 12    return tmp<volScalarField>::New("F1()",CDkOmega.mesh()
+           Fig. 1 — leading to a 6× speedup.                                                 ,res);
+                                                                                       Code Snippet 9: Expression template version of the F1 function from
+           MCI_uncoupled objects with reference to the boundary                        kOmegaSSTBase class.
+           field (bfld), which stores all the Field information along                     The expression involves chain of mathematical opera-
+           with the map that converts the patch id within MCI to the                   tions on GeometricField objects. Fig. 4 shows the GPU
+           corresponding patch id in the boundary field evaluation.                    activity for evaluating the F1 function using the original
+           The overall computation results in a single kernel launch                   implementation in Code Snippet 8 and the expression
+           for all coupled boundary patches and another single kernel                  template implementation in Code Snippet 9. We note
+           launch for all uncoupled boundary patches:                                  that the code requires minimal changes to convert it to
+           coupled.evaluate(bfld, coupledID);                                          expression template format. The main change involves
+           uncoupled.evaluate(bfld, uncoupledID);                                      adding .expr() to each of the variable which enables the
+                                                                                       expression template evaluation. As expected, the original
+           Thus, the entire boundary field evaluation is performed                     implementation results in multiple small kernel launches
+           using just two kernel launches, significantly reducing                      for each intermediate operation. In contrast, the expression
+           the kernel launch overhead compared to the previous                         template implementation performs the entire evaluation
+           approach, where each boundary patch required a separate                     using just three kernel launches.
+           kernel launch. We note that our approach incurs additional                     3) Merge patches at pre-processing step
+           overhead, as each thread performs a binary search to                           Although the above approach of expression templates
+           find the correct (j, k) pair within MCI. Typically, the                     and merging boundary patch evaluations significantly re-
+           offset array over which the binary search has a size                        duces kernel launch overhead, it can currently only be
+           of O(100). This overhead is negligible compared to the                      applied to mathematical pointwise expressions. To further
+           overall performance gain achieved by reducing the number
+           of kernel launches.                                                           3 We did not have any coupled boundary patches in this case
+
+
+
+
+                                                                                  7
+                                  34ms 542µs 111ns                                19                    maxVal = max(maxVal, vsf[own]);
+                                                                                  20               }
+                                                                                  21          }
+                                                                                  22          maxVsf[celli] = maxVal;
+                                                                                  23    }
+                     (a) Original implementation (Code Snippet 8)
+                                  2ms 159µs 142ns                                           Code Snippet 10: Face to cell loop transformation pseudo-code.
+
+                                                                                          Code Snippet 10 shows the face-to-cell loop transfor-
+                                                                                       mation applied to the face loop from Code Snippet 1 from
+               (b) Expression template implementation (Code Snippet 9)                 cellLimitedGrad in OpenFOAM. The transformed loop
+                                                                                       iterates over all cells in parallel. For each cell, it retrieves
+     Fig. 4. GPU activity comparison for F1 function evaluation from k-
+     ω SST turbulence model using original and expression template imple-              the faces associated with that cell and iterates over them. If
+     mentations. The expression template implementation combines multiple              the face is an internal face, it identifies the neighboring cell
+     operations and the boundary patches used in F1 function evaluation                and updates the maximum value accordingly. If the face
+     into just three kernels, significantly reducing kernel launch overhead and
+     improving GPU utilization. Also note the reduction in time by a factor            is a boundary face, it directly updates the maximum value
+     of 16× by using expression templates.                                             using the owner cell. Finally, the computed maximum
+                                                                                       value is assigned to the corresponding cell in the maxVsf
+     mitigate kernel launch overhead, we propose a mesh                                array.
+     preprocessing step that merges similar boundary patches                              We note that the face-to-cell loop transformation may
+     (of the same type and value) into a single larger patch.                          lead to an uneven load balance among threads, as different
+     This approach reduces the number of boundary patches in                           cells may have varying number of faces. However, the
+     the mesh, thereby reducing the number of kernel launches                          benefits of eliminating global atomic operations outweigh
+     required for boundary patch evaluations. The preprocess-                          the potential load imbalance issues. Overall, the face-
+     ing step involves iterating over all boundary patches in                          to-cell loop transformation is an effective strategy for
+     the mesh, identifying identical patches by type and value,                        optimizing mesh traversal in OpenFOAM simulations on
+     and merging them into a single patch. The merged patch                            APU systems.
+     retains the properties of the original patches, ensuring that                     C. Use memory pool for dynamic memory management
+     the simulation results remain accurate. We store the map
+     from the old mesh to the new mesh, which is then further                             We noticed earlier that frequent memory allocation and
+     used to map the field variables.                                                  deallocation on accelerators can lead to significant perfor-
+                                                                                       mance degradation due to the overhead associated with
+     B. Face to cell loop                                                              device memory management. To mitigate this bottleneck,
+        OpenFOAM implements a data structure to efficiently                            we allocated all memory via the Umpire library [15].
+     traverse the mesh via face loops, as the arrays are ordered                       Umpire is a resource management library that allows
+     and resized this way. This can lead to better memory                              the discovery, provision, and management of memory on
+     access patterns (like memory coalescing and prefetching)                          machines with multiple memory devices like NUMA and
+     on CPUs. However, as discussed in Sec. II, face loops may                         GPUs. Umpire provides a memory pool mechanism that
+     require global atomic operations on accelerators, leading                         pre-allocates a large block of memory on the device and
+     to serialization and performance degradation. To mitigate                         manages subsequent allocations and deallocations from
+     this bottleneck, we propose a face-to-cell loop transforma-                       this pool. This approach significantly reduces the over-
+     tion that converts face-based loops into cell-based loops.                        head associated with dynamic memory management on
+     This transformation eliminates the need for global atomic                         accelerators, thereby improving the overall performance
+     operations, as each cell can be processed independently                           of OpenFOAM simulations. Any large chunk of memory
+     without contention for shared memory address.                                     (> cutoff) is allocated through the Umpire memory pool,
+                                                                                       while smaller memory allocations are performed using
+ 1    // Parallel Loop over all cells
+ 2    forAll(cells, celli)                                                             standard routines. This hybrid approach ensures efficient
+ 3    {                                                                                memory management while minimizing the potential per-
+ 4        const auto& cellFaces = cells[celli];
+ 5        Type maxVal = vsf[celli];                                                    formance bottlenecks associated with the fragmentation of
+ 6        forAll(cellFaces, f)                                                         memory blocks using a memory pool. Umpire interface
+ 7        {
+ 8            const label facei = cellFaces[f];                                        allows for different memory pool options: host, device
+ 9            if (isInternalFace(facei))                                               and managed system memory that can be set through
+10            {
+11                 const label own = owner[facei];                                     environment variable FOAM_MEMORY_POOL.
+12                 const label nei = neighbour[facei];
+13                 const label upd = celli ˆ own ˆ nei;                                D. AMD InstinctT M MI300A compute partitioning modes
+14                 maxVal = max(maxVal, vsf[upd]);
+15            }                                                                           for better resource utilization
+16
+17
+              else
+              {
+                                                                                        AMD InstinctT M MI300A is AMD’s latest data center
+18                 const label own = owner[facei];                                     APU that combines a high-performance CPU and GPU in
+
+
+
+                                                                                  8
+a single package. The MI300A features six GPU accel-                     a compressed column format in L, and the upper off-
+erator compute dies (XCDs). The CPU component of the                     diagonal elements are stored in a compressed row
+MI300A consists of 24 cores based on AMD’s EPYCT M                       format in U. This format is ideal for the sequential
+“Zen” 4 architecture, providing high single-threaded and                 LU solvers implemented in OpenFOAM. We have in-
+multi-threaded performance. The CPU and GPU compo-                       troduced an additional storage mode that compresses
+nents are interconnected via AMD’s Infinity FabricT M ,                  the low-off-diagonal part in a compressed row format
+enabling high-bandwidth and low-latency communication                    in Lcsr, enabling sparse linear algebra routines in
+between the two components. The MI300A also features a                   OpenFOAM to use Lcsr as needed. The use of Lcsr
+unified memory architecture, allowing both the CPU and                   resolves atomic contention during matrix operations.
+GPU to access the same memory space, simplifying data                 2) One of the most popular smoothers used in
+management and improving performance for workloads                       OpenFOAM is Gauss-Seidel. This smoother tends to
+that require frequent data transfers between the CPU and                 be sequential within each processor, making it hard
+GPU.                                                                     to parallelize on accelerators. We have implemented
+   MI300A supports three different compute partition                     a so-called parallel Two-Stage Gauss-Seidel smoother
+modes:                                                                   [17]. Algorithm 2 describes the pseudo-code of the
+  1) SPX (Single Partition): This partition combines all six             two-stage Gauss-Seidel smoother. It is important to
+     GPU XCDs into one monolithic GPU device with 228                    note that each step of the two-stage smoother can
+     CUs. This mode is for workloads with high degree                    be parallelized independently, thereby offering sig-
+     of parallelism, such as deep learning training, and for             nificant performance improvements on accelerators.
+     workloads requiring minimal CPU cycles.
+  2) CPX (Core Partitioned): Exposes each XCD as an                  Algorithm 2 Two-stage Gauss-Seidel smoother
+     independent logical GPU (six partitions per socket),            Require: Current iterate u; modified RHS b′ ; A = L + D + U ;
+     each with 38 CUs. This mode is particularly benefi-                 polynomial order P ∈ Z≥0 ; Jacobi weight ω
+                                                                     Ensure: Updated u after one sweep
+     cial for workloads that can be parallelized into multi-          1: R ← Au                    ▷ cell-parallel SpMV using Lcsr format
+     ple smaller tasks, workloads with high sensitivity to            2: r ← b′ − R                               ▷ Element-wise operation
+                                                                      3: z ← D   −1
+     reuse of data from the L2 cache and when more CPU                         ( r (zi ← ri /Dii )                ▷ Element-wise operation
+     cycles per process is needed. In all our experiments                         ω, P = 0,
+                                                                      4: σ ←
+                                                                                  1, P ≥ 1
+     with OpenFOAM, the CPX mode helped to achieve
+                                                                      5: u ← u + σ z                              ▷ Element-wise operation
+     the best performance.                                            6: m ← −1
+  3) TPX (Triple Partition): Splits the GPU into three                7: for (k = 1; k <= P; ++k) do                  ▷ Empty loop if P=0
+     partitions, each with two XCDs (76 CUs each).                    8:     for each cell i do    ▷ cell-parallel SpMV using Lcsr format
+                                                                      9:         wi ← (U z)i
+     TPX offers a balanced approach for medium-sized                 10:     end for
+     workloads that require more resources than CPX but              11:     if k < P then
+     still benefit from partitioning for concurrency and             12:         for each i do                    ▷ Element-wise operation
+                                                                     13:             zi ← wi /Dii
+     resource sharing.                                               14:             ui ← ui + m zi
+   We defer the interested readers to [16] for further details       15:         end for
+                                                                     16:     else
+on compute and memory partitioning on MI300A devices.                17:         for each i do                    ▷ Element-wise operation
+As we will see later in Sec. V-B, the correct choice                 18:             ui ← ui + m wi /Dii
+of partition modes can lead to significant performance               19:         end for
+                                                                     20:     end if
+improvements for OpenFOAM simulations on MI300A                      21:     m ← −m
+APU systems.                                                         22: end for
+
+E. Introducing Shared Memory Parallel Algorithms in
+   OpenFOAM                                                                                    V. R ESULTS
+   Over several decades, OpenFOAM was developed and                     In this section, we showcase the performance improve-
+optimized for distributed memory parallelism and sequen-             ments achieved through the proposed optimization strate-
+tial execution within each process. Computing on GPUs                gies on a couple of standard benchmark cases with varying
+necessitates the adoption of a shared memory and fine-               mesh sizes: the HPC motorbike large case [7] and the
+grained parallelism, which can be easily supported on                OpenFOAM HPC challenge case (OHC-1) [8]. Both setups
+OpenFOAM in the majority of its functions and macros.                use the k–ω shear stress transport (SST) turbulence model
+However, several key algorithms suitable for shared mem-             and semi-implicit method for pressure-linked equations
+ory parallelism had to be introduced.                                (SIMPLE) algorithm for steady-state solution. Sec. A
+  1) Traditionally, OpenFOAM stores Sparse operators in              and Sec. B provide additional mesh and solver details
+      a DLU format, where the diagonal elements are stored           respectively. All simulations are performed on the MI300A
+      in an array D, the low off-diagonal part is stored in          APU system in CPX mode, unless otherwise stated. Each
+
+
+
+                                                                 9
+simulation was run for 100 timesteps, and the average time                                   6
+for the last five timesteps was computed. We ran each                                                           5.26
+simulation 5 times and report the average of all these runs.
+
+
+
+
+                                                                Time / timestep (s)
+We are primarily interested in the speedup achieved with
+respect to the CPU alone implementation and compare                                          4
+                                                                                                                       CPU baseline
+different optimization strategies discussed in Sec. IV.
+   All simulations were performed using ROCmT M 6.4.1
+on the MI300A node with four AMD InstinctT M MI300A                                          2
+Accelerators distributed across four sockets. Each socket                                                                   1.34
+                                                                                                                                          1.11
+                                                                                                                                                     0.83
+has 24 CPU cores. We carefully set the affinity for                                                                                                            0.49      0.35
+memory, GPU devices, and CPU cores for each pro-
+cess to keep memory and compute on the same socket.                                          0
+                                                                                                             No    MemPool FaceToCell               Kernel    2APU       4APU
+OpenFOAM v2412 [4] was used for comparison with the                                                        MemPool         Transform                Fusion   12 ranks   24 ranks
+CPU performance. For the baseline CPU performance, we                               6 MPI ranks / 1 APU / 1 socket
+run the simulation using all 96 CPU cores (24 cores per                 Fig. 5. HPC Motorbike performance comparison across different opti-
+socket). For APU runs, we performed simulation in three                 mizations. The dashed red line indicates the CPU baseline. CPU baseline
+                                                                        is obtained using 96 MPI ranks distributed across all four MI300A
+configurations: i) single APU in CPX mode with six MPI                  sockets. Single-APU simulations are performed with six MPI ranks
+ranks bound to a single socket, ii) two APUs each in                    bound to CPU cores on the same socket. 2APU simulation is performed
+CPX mode with 12 MPI ranks (six MPI ranks per socket)                   using 12 MPI ranks distributed across two sockets, whereas 4APU
+                                                                        simulation was performed using 24 MPI ranks distributed across all four
+distributed across two sockets, and iii) four APUs each in              MI300A sockets.
+CPX mode with 24 MPI ranks (six MPI ranks per socket)
+distributed across four sockets, and each socket containing                                                1
+a single APU.                                                                                                                                                 0.87         0.89
+                                                                                                                                   0.85           0.83
+                                                                                                                  0.82
+A. Performance model for APU advantage
+                                                                                      Time/timestep (s)
+
+
+                                                                                                          0.8
+   We begin by formulating an approximate performance
+model to estimate the expected performance improvements
+                                                                                                          0.6                                                 0.54         0.55
+when running on CPU and APU systems. We assume that                                                                                0.48            0.5
+                                                                                                                  0.47
+OpenFOAM kernels are memory bandwidth-limited. To
+estimate the memory bandwidth of the CPU and APU,                                                         0.4
+we use the standard daxpy kernel on both systems. We                                                                                                           17M cells/APU
+compute the memory bandwidth as:                                                                                                                               34M cells/APU
+                                                                                                          0.2
+                           Total Data Transferred (Bytes)                                                         1 APU         2 APU             4 APU       8 APU      16 APU
+      Memory Bandwidth =                                                                                          6 ranks      12 ranks          24 ranks    48 ranks    96 ranks
+                               Time taken (Seconds)                                                                                                          2 nodes     4 nodes
+                                                                                                 1 node
+We compare the memory bandwidth achieved on MI300A                      Fig. 6. Weak scaling of the HPC motorbike benchmark. We observe
+node with CPU using 96 cores and 4 APUs. We achieve                     excellent weak scaling of approximately 85% for 17M cells/APU and
+a memory bandwidth of about 1.2 TB/s on the CPU and                     92% for 34M cells/APU. Better weak scaling is expected for larger
+                                                                        problem sizes due to a better compute-to-communication ratio.
+about 12.4 TB/s on the APU. Therefore, we can expect
+a speedup of about 10.4× when running OpenFOAM
+simulations on APU systems compared to CPU systems.                        Weak scaling experiments were further performed using
+                                                                        the HPC motorbike benchmark to evaluate the perfor-
+B. HPC motorbike simulation                                             mance. We considered two workloads with 17M cells per
+   Fig. 5 shows the performance comparison for the HPC                  APU (the medium case in [7]) and 34M cells per APU (the
+motorbike for various optimization strategies discussed in              large case in [7]). Larger meshes were created by mirroring
+Sec. IV. We see that using the memory pool provides a                   the original mesh according to the official benchmark
+significant performance improvement. Eliminating global                 specifications [7]. The results demonstrate a very good
+atomics results in about 20% performance gains. Kernel                  weak scaling efficiency of about 85% for 17M cells/APU
+fusion via expression templates and merging boundary                    case and about 92% for 34M cells/APU, as shown in
+patches further improves performance from about 1.11 s                  Fig. 6. We note that the weak-scaling efficiency is slightly
+to 0.83 s. Using 12 APU cores in CPX mode distributed                   better for the larger workload, likely due to improved
+across two sockets further reduces the runtime from 0.83 s              GPU resource utilization and reduceds relative impact of
+to 0.49 s, and finally, using all 24 APU cores in CPX mode              communication overhead. Overall, these results demon-
+further improves performance to about 0.35 s per timestep,              strate the effectiveness of our optimization strategies in
+resulting in a total speedup of about 9.7× compared to the              improving the performance of OpenFOAM simulations
+CPU implementation on a node basis.                                     on APU systems and showcase good scalability across
+
+
+
+                                                               10
+                       multiple APUs.                                                                  of a memory pool, we observe significant performance
+                            a) Memory pool                                                             degradation. We note that, as in the previous case, face-to-
+                          We further compare the performance of using different                        cell loop transformation results in a performance improve-
+                       memory pools available in UMPIRE that can be set                                ment of about 20%. Fig. 7 compares the improvements for
+                       through the environment variable FOAM_MEMORY_POOL:                              different strategies. Overall, we achieve a total speedup of
+                       host, device, and system memory. We use one socket in                           about 10.3× compared to the CPU implementation on a
+                       CPX mode (see the next section) and six MPI ranks. We                           node basis. This is close to the estimated speedup of 10.4×
+                       observe that we are able to achieve ≈ 0.83s per timestep,                       predicted by our approximate memory bandwidth model.
+                       irrespective of the choice of memory pool.                                         To validate our solution accuracy, we extended the
+                            b) Implication of APU partitioning                                         simulation to 10,000 timesteps and computed the non-
+                          We compare the performance while using different GPU                         dimensional mean drag (Cd ), lift (Cl ), and side-force (Cs )
+                       compute partition modes: SPX, CPX and TPX. Tab. I                               coefficients by averaging over the final 3,000 timesteps.
+                       shows the performance comparison. We can see that CPX                           Our computed values of Cd ≈ 0.265, Cl ≈ 0.0772,
+                       mode provides the best performance. One of the primary                          and Cs ≈ 0.011 are in excellent agreement with the
+                       reasons can be attributed to using more CPU cores and                           reference values reported in the challenge (Cd = 0.262,
+                       better L2 cache utilization within each XCD [18].                               Cl = 0.0787, Cs = 0.0116).
+
+                                                  SPX        TPX          CPX                                                  VI. C ONCLUSION
+                                                 1 rank     3 ranks      6 ranks                          In this work, we identified key performance bottle-
+                                     Time (s)    0.98       0.91      0.83                             necks in the current OpenMP offloading implementation
+                       Table I. Motorbike performance comparison across different partition            of OpenFOAM on APU systems. We proposed several
+                       modes. All simulations are performed using 1 APU with MPI ranks
+                       bound to the CPU cores within the same socket.
+                                                                                                       optimization strategies, including kernel fusion through
+                                                                                                       expression templates, merging boundary patch evalua-
+                                                                                                       tions using multi-container indexing or as a preprocessing
+                      125                                                                              step, face-to-cell loop transformation, use of a memory
+                                                                                                       pool for dynamic memory management, and implementa-
+                              120
+                      120                                                                              tion of the parallel GPU-friendly two-stage Gauss-Seidel
+                                                                                                       smoother. Our results demonstrate significant performance
+Time / timestep (s)
+
+
+
+
+                                                                                                       improvements across standard benchmark cases, achiev-
+                      24                                                                               ing speedups of up to 10.3× compared to CPU imple-
+                                           CPU baseline                                                mentations. These optimizations pave the way for more
+                      21
+                                                                                                       efficient CFD simulations on APU architectures, enabling
+                      18                                                                               researchers and engineers to tackle larger, more complex
+                                                                                                       problems with greater computational efficiency. 4
+                        3                       2.56                                                      We highlight some of the best practices for develop-
+                                                                  2.11              2.03
+                                                                                                       ers and application users looking to run and optimize
+                                                                                                       OpenFOAM for APU systems:
+                        0                                                                                1) Minimize the number of boundary patches.
+                              No             MemPool           FaceToCell       KernelFusion             2) Use memory pool for large memory allocations.
+                            MemPool                          Transformation                              3) Run the simulation in CPX mode for better resource
+                                                                                                             utilization.
+                       Fig. 7. HPC Challenge performance comparison across different opti-
+                       mizations. All the simulations were performed using four APUs with
+                                                                                                         4) Prefer cell loops over face loops to avoid global
+                       24 MPI ranks distributed across four sockets. Each socket has six MPI                 atomics.
+                       ranks and a single APU. Similar to the previous case, we see significant          5) Leverage expression templates for mathematical ex-
+                       improvements over the CPU baseline and an overall speedup of 10.3× per
+                       node. This is very close to the maximum estimated speedup of 10.42×
+                                                                                                             pressions to fuse kernels and increase data reuse from
+                       based on the APU versus CPU peak BW ratio.                                            the registers.
+
+                       C. OpenFOAM HPC challenge (OHC-1) [8]
+                          We further validate our optimization strategies on the                          4 Although we have demonstrated the results on unified memory
+
+                       OHC-1 case. This mesh is significantly larger than the                          APUs, we note that the optimization techniques introduced in this work
+                                                                                                       are hardware-agnostic code/algorithm changes and should carry over
+                       previous mesh (≈ 8×). Because of the larger memory                              unchanged to discrete GPUs (MI250X/MI300X and NVIDIA). These
+                       capacity required, we can only use the system or host                           optimization techniques primarily reduce kernel count, improve access
+                       memory allocator, as allocations with the device memory                         patterns, and reduce atomic contention. Umpire-based pooling is likewise
+                                                                                                       portable (multi-backend), reduces the need for memory page registration,
+                       allocator are limited to 96GB per socket. We see similar                        and enables flexible performance tuning across different architectures,
+                       improvement trends as in the previous case. In the absence                      including APU-like and discrete GPUs.
+
+
+
+
+                                                                                                  11
+                      R EFERENCES                                       F. Bottau, “Spuma: a minimally invasive approach to
+ [1] (2026) TOP500 Supercomputer Sites. TOP500, ISC                     the gpu porting of openfoam®,” Computer Physics
+     Group. [Online]. Available: www.top500.org                         Communications, p. 110009, 2025.
+ [2] H. C. Edwards, C. R. Trott, and D. Sunder-                    [13] K. Iglberger, G. Hager, J. Treibig, and U. Rüde,
+     land, “Kokkos: Enabling manycore performance                       “Expression templates revisited: a performance anal-
+     portability through polymorphic memory access                      ysis of current methodologies,” SIAM Journal on
+     patterns,” Journal of Parallel and Distributed                     Scientific Computing, vol. 34, no. 2, pp. C42–C69,
+     Computing, vol. 74, no. 12, pp. 3202 – 3216,                       2012.
+     2014, domain-Specific Languages and High-Level                [14] P. Wiemann, “Cuda expression templates,” 2011.
+     Frameworks for High-Performance Computing.                    [15] D. A. Beckingsale, M. J. McFadden, J. P. Dahm,
+     [Online]. Available: http://www.sciencedirect.com/                 R. Pankajakshan, and R. D. Hornung, “Umpire:
+     science/article/pii/S0743731514001257                              Application-focused management and coordination
+ [3] D. A. Beckingsale, J. Burmark, R. Hornung,                         of complex hierarchical memory,” IBM Journal of
+     H. Jones, W. Killian, A. J. Kunen, O. Pearce,                      Research and Development, vol. 64, no. 3/4, pp. 00–
+     P. Robinson, B. S. Ryujin, and T. R. Scogland, “Raja:              1, 2019.
+     Portable performance for large-scale scientific appli-        [16] “AMD        Instinct     MI300A    APU     Overview
+     cations,” in 2019 IEEE/ACM International Workshop                  2014; AMD GPU Driver (amdgpu) 30.20.1
+     on Performance, Portability and Productivity in HPC                —         instinct.docs.amd.com,”     https://instinct.
+     (P3HPC). IEEE, 2019, pp. 71–81.                                    docs.amd.com/projects/amdgpu-docs/en/latest/
+ [4] “OpenFOAM           v2412      —     openfoam.com,”                gpu-partitioning/mi300a/overview.html, [Accessed
+     https://www.openfoam.com/news/main-news/                           04-12-2025].
+     openfoam-v2412, [Accessed 07-12-2025].                        [17] L. Berger-Vergiat, B. Kelley, S. Rajamanickam,
+ [5] S. Tandon, L. Grinberg, G.-T. Bercea, C. Bertolli,                 J. Hu, K. Swirydowicz, P. Mullowney, S. Thomas,
+     M. Olesen, S. Bna, and N. Malaya, “Porting HPC                     and I. Yamazaki, “Two-stage gauss–seidel precondi-
+     Applications to AMD Instinct™ MI300A using Uni-                    tioners and smoothers for krylov solvers on a gpu
+     fied Memory and Openmp®,” in ISC High Per-                         cluster,” 04 2021.
+     formance 2024 Research Paper Proceedings (39th                [18] A. Abouelmagd, D. Boehme, S. Brink, J. Burmark,
+     International Conference). Prometeus GmbH, 2024,                   M. McKinsey, A. Skjellum, and O. Pearce, “Gpu
+     pp. 1–9.                                                           partitioning, power, and performance of the amd
+ [6] J. C. Suyash Tandon, “MI300A - Exploring the                       mi300a,” in Proceedings of the Supercomputing Asia
+     APU advantage — rocm.blogs.amd.com,” https:                        and International Conference on High Performance
+     //rocm.blogs.amd.com/software-tools-optimization/                  Computing in Asia Pacific Region, 2026, pp. 215–
+     mi300a-programming/README.html,            [Accessed               227.
+     04-12-2025].
+ [7] “HPC motorbike · Wiki · Committees /
+     HPC · GitLab — develop.openfoam.com,”
+     https://develop.openfoam.com/committees/hpc/-/
+     wikis/HPC-motorbike, [Accessed 01-12-2025].
+ [8] S. Lesnik, G. Olenik, and M. Wasserman, “1st
+     openfoam hpc challenge,” Sep. 2025. [Online].
+     Available: https://doi.org/10.5281/zenodo.17063427
+ [9] T. Tomczak, K. Zadarnowska, Z. Koza, M. Matyka,
+     and Ł. Mirosław, “Complete piso and simple
+     solvers on graphics processing units,” arXiv preprint
+     arXiv:1207.1571, 2012.
+[10] S. Bna, I. Spisso, M. Olesen, and G. Rossi,
+     “Petsc4foam: A library to plug-in petsc into the
+     openfoam framework,” PRACE White paper, vol. 60,
+     2020.
+[11] R. T. Mills, M. F. Adams, S. Balay, J. Brown,
+     A. Dener, M. Knepley, S. E. Kruger, H. Morgan,
+     T. Munson, K. Rupp et al., “Toward performance-
+     portable petsc for gpu-based exascale systems,” Par-
+     allel Computing, vol. 108, p. 102831, 2021.
+[12] S. Bná, G. Giaquinto, E. Fadiga, T. Zanelli, and
+
+
+
+                                                              12
+                           A PPENDIX
+A. Mesh statistics
+   Tab. II shows the mesh statistics for both the HPC mo-
+torbike and the OpenFOAM HPC mesh challenge cases.
+
+
+        Metric              HPC motorbike         OHC-1
+         points                 40,619,216      256,157,767
+         faces                  109,162,132     726,263,835
+         cells                   34,613,476     235,741,179
+         faces per cell             6.16            6.09
+         boundary patches            73              55
+         Max Faces/Cell              21              24
+Table II. Mesh Statistics for HPC motorbike and HPC challenge cases.
+
+
+B. Solver options
+   Tab. III shows the solver settings used for both the
+benchmark cases for reproducibility. We note that we
+have used the same tolerance from the benchmark cases
+provided in [7, 8] but have a different choice of solvers
+for better performance on APU systems.
+       Parameter          p                      U / k /omega
+       solver             GAMG                   PBiCGStab
+       smoother           twoStageGaussSeidel    -
+       tolerance          1e-07                  1e-08
+       relTol             0.01                   0.1
+       preconditioner     -                      diagonal
+Table III. Solver settings used for the motorbike case and HPC Chal-
+lenge.
+
+
+
+
+                                                                       13
+

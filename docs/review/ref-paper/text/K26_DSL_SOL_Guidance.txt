@@ -1,0 +1,1843 @@
+                                         Improving Efficiency of GPU Kernel Optimization Agents using
+                                           a Domain-Specific Language and Speed-of-Light Guidance
+
+
+                                                      Siva Kumar Sastry Hari, Vignesh Balaji, Sana Damani, Qijing Huang, Christos Kozyrakis
+                                                                                             NVIDIA
+arXiv:2603.29010v1 [cs.LG] 30 Mar 2026
+
+
+
+
+                                                                                                   Abstract
+                                                     Optimizing GPU kernels with LLM agents is an iterative process over a large design space. Every
+                                                     candidate must be generated, compiled, validated, and profiled, so fewer trials will save both runtime
+                                                     and cost. We make two key observations. First, the abstraction level that agents operate at is important.
+                                                     If it is too low, the LLM wastes reasoning on low-impact details. If it is too high, it may miss important
+                                                     optimization choices. Second, agents cannot easily tell when they reach the point of diminishing
+                                                     returns, wasting resources as they continue searching.
+                                                     These observations motivate two design principles to improve efficiency: (1) a compact domain-
+                                                     specific language (DSL) that can be learned in context and lets the model reason at a higher level
+                                                     while preserving important optimization levers, and (2) Speed-of-Light (SOL) guidance that uses
+                                                     first-principles performance bounds to steer and budget search. We implement these principles
+                                                     in µCUTLASS, a DSL with a compiler for CUTLASS-backed GPU kernels that covers kernel
+                                                     configuration, epilogue fusion, and multi-stage pipelines. We use SOL guidance to estimate headroom
+                                                     and guide optimization trials, deprioritize problems that are near SOL, and flag kernels that game the
+                                                     benchmark.
+                                                     On 59 KernelBench problems with the same iteration budgets, switching from generating low-level
+                                                     code to DSL code using GPT-5-mini turns a 0.40× geomean regression into a 1.27× speedup over
+                                                     PyTorch. Adding SOL-guided steering raises this to 1.56×. Across model tiers, µCUTLASS + SOL-
+                                                     guidance lets weaker models outperform stronger baseline agents at lower token cost. SOL-guided
+                                                     budgeting saves 19–43% of tokens while retaining at least 95% of geomean speedup, with the best
+                                                     policy reaching a 1.68× efficiency gain. Lastly, SOL analysis helps detect benchmark-gaming cases,
+                                                     where kernels may appear fast while failing to perform the intended computation.
+
+
+                                         1    Introduction
+                                         Training and inference in modern machine learning systems rely heavily on GPUs, so GPU kernel performance directly
+                                         affects end-to-end runtime. PyTorch provides a strong baseline, but writing kernels in CUDA or open libraries such
+                                         as CUTLASS NVIDIA (2024b) that match or beat it is still hard and requires specialized expertise. The challenge is
+                                         compounded by the pace of GPU evolution. New generations introduce performance-critical features roughly every
+                                         year or two. Without AI assistance many developers may not finish optimizing for one GPU generation before the next
+                                         becomes available. So, Large Language Model (LLM) agents are not merely a helpful automation tool, but a necessity
+                                         as applications and hardware feature sets evolve faster.
+                                         GPU kernel optimization is an iterative loop. It involves proposing a candidate, compiling it against a host-side driver,
+                                         testing for correctness, and profiling. Time to solution depends on the number of iterations the agent takes to converge
+                                         to a correct, fast kernel and can increase further if the system-side steps consume more time. For one vanilla-agent run
+                                         on our system on a single problem (with 40 generate-compile-test-profile attempts), roughly 21% of the total time is
+                                         spent in LLM calls versus 79% in compile+run+profile tool actions. While the exact breakdown will vary based on
+                                         factors such as the target system, problem size, and LLM inference latency, reducing the number of iterations will help
+                                         reduce the latency to solution. Moreover, spending more tokens through additional iterations does not necessarily yield
+                                         a proportionately faster solution. KernelBench Ouyang et al. (2025) reports that LLM-generated CUDA agents often
+                                         fail to improve over compiled PyTorch baselines, and that corraborates with our experiments where the GPT-5-mini
+
+                                         Preprint.
+based agent that tries to generates CUDA/CUTLASS code regresses relative to PyTorch, despite passing the compilation
+step at high rates. Even when LLM-based optimization approaches do succeed Ouyang et al. (2025); Sakana AI (2024);
+Romera-Paredes et al. (2024), they often require many iterations to do so. Therefore, the objective we choose is iteration
+efficiency, i.e., the speedup we gain per generate–compile–test–profile cycle.
+One source of inefficiency in CUDA agents is the abstraction level they operate at. When generating raw CUDA
+or CUTLASS code (or code for any other open-source library),1 the LLM must simultaneously choose an effective
+optimization strategy and correctly emit many lines of complex (or template-heavy) C++, navigating architecture-specific
+alignment constraints, scheduler compatibility rules, and layout algebra. This burden grows as GPU architectures evolve
+rapidly across generations, introducing new features (e.g., TMA, NVFP4) that are increasingly important to exploit for
+high-performance kernels, while models may lag behind the latest toolchains and programming abstractions. From a
+programming languages perspective, the output representation strongly influences how often an expensive compile-
+test-and-profile pass yields informative feedback. A representation that factors out implementation boilerplate and
+statically rules out invalid configurations early, rather than at runtime, lets the LLM spend less effort on code-generation
+correctness and more on performance-critical choices. This motivates a design question: what is the ideal abstraction
+level for an LLM-driven GPU kernel optimization agent?
+Another source of inefficiency is the lack of directional guidance and a principled estimate of remaining headroom
+beyond the current implementation. While agents use profiling, profiling provides only a local view of the current
+implementation. It cannot tell the agent whether substantially better performance may still be achievable through
+different implementation or algorithmic choices. As a result, the agent does not know whether it should keep optimizing
+the current implementation or switch to a different strategy, nor does it know whether spending more resources on this
+problem is likely to be worthwhile. This lack of global headroom information hurts both within-problem steering and
+across-problem budget allocation.
+These two challenges motivate two complementary design principles to improve the efficiency of LLM-driven kernel
+optimization agents. First, we introduce a high-level domain-specific language (DSL) to address the abstraction
+problem by raising the representation from raw code to a compact, statically validated specification that exposes
+the main optimization levers an LLM must reason about. A key requirement is that the DSL remain small enough
+to be learned entirely in context while still being expressive enough to capture high-impact choices in the target
+domain and optimization space. We instantiate this principle as µCUTLASS, a DSL for CUTLASS-backed GPU
+kernels. µCUTLASS lets the agent specify high-level kernel choices while a compiler generates the corresponding
+low-level CUTLASS implementation. The DSL covers four facets of GPU kernel optimization: operator selection,
+kernel configuration (tile shapes, scheduling policies, data types, cluster dimensions), epilogue fusion (composing
+activations, bias, scaling, and custom expressions into the kernel epilogue via the >> operator), and multi-stage pipelines
+(orchestrating layout transforms with fused dtype conversion alongside kernel stages). Its grammar is AI-generated
+with a human in the loop and remains compact enough to be learned in context. Our EBNF specification is about 170
+lines, including constraint annotations enforced by the compiler.
+Second, we use first-principles performance analysis (SOL analysis) to quantify room for performance improvement
+and use this to steer optimization search, allocate resources across problems, and to discover reward hacking (or
+“gaming”). We integrate SOL guidance in three ways. For a given problem, we estimate theoretical SOL performance
+from the problem’s memory and compute requirements together with the target hardware specifications. This provides
+a quantitative headroom signal that helps the agent reason about and prioritize optimization hypotheses. We call this
+SOL-first workflow MANTIS. It Measures the current performance, performs SOL Analysis, Nominates and Triages
+optimization hypotheses before Implementing them, and finally Summarizes the results and consolidates learnings in
+long-term memory. Across problems, SOL enables smarter budget scheduling. Once a problem is sufficiently close
+to its SOL bound or stagnates, additional attempts have diminishing returns, so the scheduler can reallocate effort to
+problems with more remaining headroom. Finally, SOL supports integrity checking in two ways. We use it both as a
+strict runtime bounds check and as additional specification for an LLM-based reviewer about what work the kernel
+is expected to perform, which helps detect reward hacking (or gaming) attempts with implementations that skip the
+intended computation but pass the correctness harness.
+We evaluated µCUTLASS and SOL guidance on 59 KernelBench problems2 on H100 across three models: GPT-5-mini,
+GPT-5, and GPT-5.2. Whereas a naive GPT-5-mini agent shows a 0.40× regression over PyTorch, the µCUTLASS
+agent achieves a 1.27× geomean speedup with the same iteration budget. The DSL helps across all three model tiers,
+
+   1
+      In this paper we focus on open-source kernel generation, following the broader KernelBench goal of synthesizing open
+alternatives to library kernels rather than invoking additional closed-source implementations.
+    2
+      KernelBench has 250 GPU kernel problems across Levels 1–3. We use a 59-problem subset selected to include problems that
+dominate modern and emerging text LLM workloads (Transformers, SSMs, recurrent models) based on profiling representative
+models, and exclude pooling and legacy CV/RNN tasks.
+
+
+                                                             2
+with the largest gains on the weakest model. SOL-guided steering further improves the performance of GPT-5-mini to
+1.56× and GPT-5 to 2.07× over Pytorch. Crucially, with our solution, GPT-5-mini + µCUTLASS + SOL-guidance
+outperforms the GPT-5 baseline, and GPT-5 + µCUTLASS + SOL-guidance matches the GPT-5.2 baseline at a lower
+inference cost.
+Across problems, SOL-guided budget scheduling saves 19–43% of tokens while retaining at least 95% of geomean
+speedup across all evaluated configurations. The best configuration reaches a 1.68× efficiency gain with 43% token
+savings and 96% speedup retention. We found that integrity checking is essential because LLMs can exploit specification
+loopholes and produce kernels that run fast without actually doing the intended work. SOL analysis helps here by
+providing a runtime ceiling to check against and by augmenting the specification for the LLM-based reviewer with
+a structured description of the required work, potentially reducing loopholes. Without integrity filtering, reported
+speedups would inflate by up to 1.9×.
+
+
+2     Related Work
+
+2.1   Compiler Autotuning and Scheduling Systems
+
+ML compilers and autotuners treat kernel optimization as search over constrained program or schedule spaces, guided by
+measurements, cost models, and adaptive search policies. Halide Ragan-Kelley et al. (2013) introduced the separation
+of algorithm from schedule, enabling systematic search over optimization strategies. OpenTuner Ansel et al. (2014)
+generalized the idea of composing multiple search strategies, while TVM Chen et al. (2018) and Ansor Zheng et al.
+(2020) advanced learned cost models and automated schedule search for tensor programs. MetaSchedule Shao et al.
+(2022) continues this line with a modular probabilistic search space over tensor-program transformations. These
+systems share a core insight with µCUTLASS, i.e., exposing optimization choices through a compact DSL makes
+search more productive than unconstrained code generation. Our setting adds two requirements that autotuning does not
+face. First, the search agent is an LLM with no prior exposure to the DSL, so the language must be compact enough to
+be learnable entirely in-context. Second, each attempt triggers a compile/run/profile cycle that adds latency (especially
+for larger problems), so static validation should reject invalid configurations before the time-consuming toolchain runs.
+An interesting future direction is to expose autotuners themselves as tools or skills to the LLM, combining semantic
+reasoning with more efficient search over local schedule spaces.
+
+
+2.2   GPU Programming DSLs and Kernel Libraries
+
+CUTLASS NVIDIA (2024b), built on CuTe tensor/layout templates NVIDIA (2024a), provides high-performance
+GEMM and convolution templates but exposes a large configuration surface—hundreds of template parameters spanning
+data types, layouts, tile shapes, scheduling policies, and pipeline stages—that can be difficult for an LLM to emit
+correctly and consistently. Triton-style DSLs Tillet et al. (2019) reduce boilerplate and accelerate kernel development,
+but peak performance on the newest architectures is frequently realized via CUDA/CUTLASS kernels that encode
+architecture-aware kernel designs (e.g., persistent, asynchronous pipelines) Wright and Hoque (2024); PyTorch Team
+(2024). Similar trends appear in state-of-the-art Hopper attention and mixed-input GEMM kernels implemented
+with CUTLASS/CuTe Dao (2024); Wilkinson (2024). µCUTLASS, in contrast, is not a general kernel programming
+language. Instead, it exposes only the performance-critical knobs of the CUTLASS template library while hiding
+template instantiation, header management, and architecture-specific plumbing. This design trades expressiveness
+for reliability in iterative optimization settings minimizing wasted time-consuming tool actions. The underlying
+principle—factoring a library’s performance-critical choices into a compact, statically validated DSL that an LLM can
+learn in-context—is not specific to CUTLASS and generalizes to other target libraries/languages and kernel-authoring
+IR ecosystems (e.g., Triton and MLIR dialects) Tillet et al. (2019); Lattner et al. (2020).
+
+
+2.3   Performance Bounds
+
+The roofline model Williams et al. (2009) introduced bound-and-bottleneck analysis as a visual framework for reasoning
+about whether a kernel is compute-bound or memory-bound, given peak hardware throughput. This idea has since been
+applied broadly, including to LLM inference workloads Yuan et al. (2024), and extended with simulation/mapping-
+exploration-based analyses that derive attainable data movement and compute intensity bounds with some buffer
+capacity constraints Huang et al. (2024).
+
+
+                                                           3
+2.4   LLMs for Kernel Generation and Optimization
+
+With µCUTLASS, we do not change the search algorithm, we change the search space as we raise the level of abstraction.
+Our SOL-guidance loop (MANTIS) uses first-principles bounds to steer and budget exploration, and can be paired with
+different local search procedures (e.g., beam search with varying parallelism and rollout depth).
+LLM-based code generation and tool-using agents are now common Li et al. (2022, 2023); Rozière et al. (2024); Yang
+et al. (2024); Wang et al. (2025b); Shinn et al. (2023). We focus on GPU kernel optimization, where each attempt incurs
+an expensive compile/run/profile loop and low-level code generation can waste iterations.
+KernelBench Ouyang et al. (2025) establishes an evaluation framework and shows that iterative refinement with
+execution feedback is necessary for competitive performance, but reports that raw LLM-generated CUDA frequently
+fails to improve over compiled PyTorch.Autocomp Hong et al. (2025) combines planning with beam search for
+accelerator kernels. Sakana AI’s Evolving CUDA Engineer Sakana AI (2024) applies evolutionary search to CUDA
+optimization. FunSearch Romera-Paredes et al. (2024), AlphaTensor Fawzi et al. (2022), and AlphaDev Mankowitz
+et al. (2023) explore evolutionary or reinforcement-learning-based program discovery. Deep RL has also been applied
+directly to CUDA kernel generation: CUDA-L1 Li et al. (2026) uses contrastive reinforcement learning to improve
+kernel optimization, CUDA Agent Dai et al. (2026) scales agentic RL for high-performance kernel generation, and
+K-Search Cao et al. (2026) maintains a co-evolved intrinsic world model to guide search. Recent concurrent work
+instead targets progress per tool action. GPU Kernel Scientist Andrews and Witteveen (2025) uses profiling signals
+to generate targeted hypotheses. Astra Wei et al. (2025) studies multi-agent controllers. Kevin Baronio et al. (2025)
+explores multi-turn reinforcement learning, and minimal executable programs Chu et al. (2025) reduce feedback cost.
+GEPA and TextGrad Agrawal et al. (2026); Yuksekgonul et al. (2024) optimize agent instructions from textual execution
+feedback. Most of these methods search more effectively within existing code-level representations or controller loops.
+In contrast, we change the representation via µCUTLASS and use SOL bounds to reason about remaining headroom,
+stopping, and budget reallocation, which are complementary to advances in search algorithms and controller design.
+As agents take longer optimization traces, context management becomes a first-order design variable. Recent work
+studies how to construct and curate the agent context (what to keep, what to summarize, and what to retrieve),
+including Agentic Context Engineering Zhang et al. (2026), retrieval-augmented generation for self-improvement Asai
+et al. (2023), and explicit memory mechanisms Packer et al. (2024); Madaan et al. (2022). In parallel, In-Context
+Reinforcement Learning (ICRL) formalizes adaptation at inference time from interaction histories (without weight
+updates) Moeini et al. (2025); Monea et al. (2025); Wang et al. (2025a); Krishnamurthy et al. (2024); Dong et al. (2026).
+In this study, we adopt a lightweight form of context management by passing forward only limited information from
+prior attempts; this choice is largely orthogonal to µCUTLASS and SOL-guidance.
+
+3     µCUTLASS: A DSL for CUTLASS GPU Kernels
+µCUTLASS is a compact DSL that lets an agent specify a set of CUTLASS kernel choices without directly generating
+CUTLASS code. More broadly, we design µCUTLASS around the following three design goals:
+
+       • Compact and learnable in-context. Assume the model has no prior exposure to the DSL. The core grammar
+         and a few examples must fit in a short prompt and be learnable in-context. The model should be able to use
+         them to write high-quality programs.
+       • Support abstract reasoning and high-level code generation. The DSL should let the model reason about
+         higher-level kernel optimization choices and make larger design changes without getting distracted by low-level
+         scaffolding, template details, or other minor implementation details. This shift away from low-level details
+         toward higher-level choices can lead to larger performance gains.
+       • Retain high-impact control choices. The target language (e.g., CUTLASS) exposes a large space of valid
+         programs and parameters. We want a small set of high-impact control choices that still preserves the main
+         knobs needed to get close to SOL, but without exposing the full target language. High-impact control choices
+         are named decisions where a small change in the source program can introduce a significant change in
+         performance (e.g., data type, layout, schedule, tiling). The DSL should also provide simple ways to express
+         the common patterns the agent must explore, such as fused epilogues or an explicit pipeline boundary.
+
+Following these design goals, we design µCUTLASS as a compact DSL to author CUTLASS kernels. The DSL
+factors out boilerplate and prevents common structural errors (e.g., template mismatches, architecture gating, alignment
+rules). Agents (or humans) write short specifications. The compiler validates them and generates a CUTLASS C++
+implementation. µCUTLASS is not a general GPU programming language. It is a compact interface to CUTLASS
+that exposes the decisions that matter while hiding template instantiation and scaffolding. It covers CUTLASS’s main
+
+
+                                                           4
+                           (a) Operator coverage                                                         (b) Feature support
+          Operation family
+                         Arch support        Notes / restrictions                           Feature / binding              Arch support
+          GEMM           SM70+              —                                               .with dtype(...)               SM70+
+          Grouped GEMM   SM80+              —                                               .with arch(...)                SM70+
+          Conv2d         SM70+               NHWC                                           .with alignment(...)           SM70+
+          Conv3d         SM70+               NDHWC                                          .with stages(...)              SM70+
+          Conv3d wgrad   SM70–89             SM90+ ×                                        .with tile                     SM70–89
+          Conv1d         SM70+               Lowered to Conv2d,                             .with threadblockshape         SM90+
+                                             H=1                                            .with cluster                  SM90+
+                                          ∗
+          Depthwise Conv SM70–89; SM90+ CuTe backend on SM90+                               .with scheduler                SM90+
+          Grouped Conv   SM80–89            —                                               .with swizzle                  SM70–89
+                                                                                            .with iterator (conv)          SM70–89
+                               (c) Supported epilogues (>>)                                 .with split k (conv)           SM70–89
+Built-in: relu, gelu, silu, sigmoid, tanh, mish, hardswish, leaky relu, elu, clip, clamp,   pipeline/transpose             SM70+
+bias, per channel scale, per row scale, per col scale, scale, aux store, aux load           Transpose dtype conversion     SM70+
+Custom: custom(’expr’, inputs={...}) (SM90a† )                                              custom(...) epilogues          SM90a†
+                                                                                            .with operand swap(true) SM90+‡
+
+Table 1: Coverage and feature support in µCUTLASS. ∗ On SM90+, depthwise convolutions route to a CuTe-based
+backend with additional restrictions (e.g., limited stride/dilation and epilogue support). † Custom epilogue expressions
+are supported on SM90a. ‡ .with operand swap(true) applies to SM90+ FP32 GEMM and requires M =N .
+
+
+operator families and extends the vocabulary with operations and compositions that occur frequently in LLM workloads.
+The goal is not full coverage, but to capture the parts of the design space that drive most performance variation while
+keeping the language small enough to learn in-context. It supports three core features:
+
+         • Kernel configuration: operation, data types, layouts, tile shapes, scheduling policy, alignment, and pipeline
+           stages.
+         • Epilogue fusion: compose common epilogue operations with >>, compiled to a single fused epilogue.
+         • Multi-stage pipelines: compose non-fusable stages with explicit kernel boundaries using pipeline(...).
+
+All choices are explicit and named, which avoids hidden defaults that an agent (or human) must guess. Most kernels are
+short (often ∼10–20 lines), simplifying the agent’s job by shifting boilerplate and validity checks to the compiler. This
+raises the abstraction for agent-driven custom kernel generation: once the DSL specification is accepted, much of the
+kernel-level validation work is eliminated, and what remains is to verify that the agent integrates the generated kernel
+correctly into the full program. Figure 1 includes a concrete kernel.dsl example (a GEMM with fused epilogue
+operations) alongside the compilation pipeline. Table 1 summarizes the supported operator families and feature support.
+It includes GEMM (standard, batched, grouped), 2D/3D convolutions (forward, data gradient, weight gradient), 1D
+convolutions (via 2D lowering with H = 1), depthwise convolutions (via a CuTe backend on SM90+), and grouped
+convolutions (SM80–89). Data types include FP64, FP32, FP16, BF16, FP8 (SM90+), and INT8.
+
+Why a new DSL? Existing GPU kernel authoring systems expose large and expressive design spaces, but that
+expressiveness is often a poor fit for LLM-driven iterative optimization. Among them, CUTLASS/CuTe are publicly
+available libraries that provide an expansive feature set to write near-SOL kernels for many common deep learning
+operators on latest GPU architectures. However, they also expose a rich set of knobs and require substantial low-level,
+template-heavy code NVIDIA (2024b,a). Triton reduces boilerplate, but still requires synthesizing full kernels and
+reasoning about low-level program structure and memory access Tillet et al. (2019). µCUTLASS is one instantiation
+following our design goals. Any representation that meets these goals could serve the same role, including as a compact
+version of an existing kernel language.
+
+Compilation. Once the user or the agent writes the µCUTLASS program, the compiler parses it, lowers it to a typed
+configuration IR, and checks the constraints (e.g., architecture-level compatibility and alignment conditions) before
+emitting any C++. When validation fails, we try to explain what went wrong and why, so the model can often fix the
+specification before triggering a compile/run/profile attempt. For well-formed programs, the compiler routes to an
+appropriate code-generation backend and emits a CUTLASS template instantiation plus a PyTorch-compatible driver.
+On SM90+ GEMMs, we emit directly through the CUTLASS 3.x CollectiveBuilder API; on SM70–89 operations and
+convolutions, we emit via the CUTLASS Python API (cutlass cppgen) and wrap the generated code into the final
+header. Each generated file is placed in a deterministic namespace derived from a hash of the configuration (as shown in
+Figure 1), and the original µCUTLASS source is embedded as a comment for traceability, enabling caching and reliable
+comparisons across attempts. pipeline(...) programs compile to multi-stage drivers that run explicit transform
+stages (layout transposes fused with dtype conversion), then the main kernel stage, and then optional transforms to
+switch back to the original layout and dtype. This is useful when a kernel expects a different layout or dtype than
+
+
+                                                                                   5
+                                                                                                                                                  Emit Code + Wrapper
+Input: SM90a GEMM + Epilogue Fusion                                                                                                               deterministic namespace + PyTorch wrapper entrypoints
+(kernel.dsl)                                                                                                                                      sha256(config) → ucutlass hash
+gemm()                                                                                                                                            ucutlass hash.h
+  .with dtype(input=fp16, acc=fp32,                                                                                                               namespace ucutlass hash {
+output=fp16)                                                                                                                                        // ... CUTLASS includes + type aliases ...
+  .with layout(A=RowMajor, B=RowMajor,                Parse and Lower                                                                               /* Original DSL:
+C=RowMajor)                                           Lark grammar (grammar.lark)            Static Validation                                    gemm().with dtype(...).with arch(sm 90a) ... */
+                                                      syntax check + parse tree              Architecture constraints: dtype/layout/fea-
+  .with arch(sm 90a)                                                                         tures                                                  using DeviceKernel =
+  .with threadblockshape(m=128, n=128,                → configuration IR                     schedule/alignment/stages checks                     cutlass::gemm::device::GemmUniversalAdapter<...>;
+k=64)                                                 (KernelConfig /                        op/fusion checks                                       at::Tensor kernel kernel(A, B, /*C*/, alpha, beta);
+  .with stages(2)                                     PipelineConfig)                                                                               // ... pack strides + build arguments + allocate
+  .with alignment(A=8, B=8, C=8)                                                                                                                  workspace
+  .with scheduler(kernel=tma, epilogue=tma)                                                                                                         // ... run on current PyTorch CUDA stream; return output
+  >> bias() >> gelu() >> clip(min=0, max=6)                                         al                                                            tensor
+                                                                              option
+(Also supports pipeline(...) for explicit kernel                                                                                                    at::Tensor kernel kernel ex(/*extended params*/);
+boundaries.)                                                                                                                                      } // namespace ...
+                                                                                                                                                  using ucutlass hash ::kernel kernel;
+                                                                                                                                                                           edit + wrap
+                                      Emit CUTLASS Python API
+                                      (kernel.py)                                                                                                 Generated kernel.cu
+                                      plan = cutlass.op.Gemm(...)            send    cutlass cppgen                                        emit   using Gemm =
+                                      plan.epilogue = evt.chain(bias(),              compile plan → C++ kernel code                               cutlass::gemm::device::GemmUniversal<...>;
+                                      gelu(), clip(...))                                                                                          // ... epilogue visitor tree ...
+                                      cpp = plan.emit()
+
+
+
+Figure 1: µCUTLASS compilation pipeline. The compiler parses and lowers a kernel.dsl program to a typed
+configuration IR, validates architecture and other constraints, and emits the CUTLASS C++ code in a wrapper header
+(ucutlass hash.h). Optionally, it emits a CUTLASS Python API plan (kernel.py) and invokes cutlass cppgen
+to produce kernel.cu, which is then wrapped into the final header.
+
+
+the input and output tensors in the model. On SM90+, we fuse epilogue chains into a single Epilogue Visitor Tree
+(EVT) Chen et al. (2024). The default cutlass cppgen flow does not directly emit C++ for EVT, so we extend it to
+enable EVT in µCUTLASS.
+
+Implementation and testing. We developed the grammar and compiler with AI plus human-in-the-loop iteration,
+translating the design principles above into a standalone, testable tool. The compiler is implemented as a Python CLI
+that supports both file-based compilation and a tool-oriented mode that accepts a DSL program as text, which we use to
+expose to the agent runtime. We validate the compiler and DSL independently of KernelBench by building a standalone
+example suite. Each example in this suite provides the DSL code and a driver C++ code to instantiate the kernel and
+checks correctness against PyTorch references.
+A natural next research direction is to auto-generate a compact DSL and validate it from a target set of operations and
+target backend code, so we can retarget this approach beyond CUTLASS.
+
+4     Speed-of-Light (SOL) Guidance
+4.1     SOL Analysis
+
+For each problem, we perform a Speed-of-Light (SOL) analysis using a roofline-style model of the full reference
+computation, which may consist of a single operator or a multi-operator graph. The analysis proceeds in the following
+four steps.
+
+          • Problem characterization identifies the operators, their dimensions, and data types, and estimates total FLOPs
+            and best-case DRAM bytes, assuming each unique input element is read once and each output is written once,
+            with fusion of intermediates where feasible.
+          • Hardware limits are obtained from the GPU’s peak compute throughput and memory bandwidth from published
+            specifications, scaled by the current clock frequencies reported by nvidia-smi or a default 1500 MHz.
+          • Roofline bound computes the arithmetic intensity (FLOPs/byte), the compute-bound time Tcompute =
+            FLOPs/Peak FLOP/s, the memory-bound time Tmem = Bytes/Peak BW, and the lower-bound runtime
+            tSOL = max(Tcompute , Tmem ).
+          • Bottleneck classification compares the arithmetic intensity to the ridge point to determine whether the workload
+            is compute-bound or memory-bound.
+
+The result is a compact structured report that the agent can use for downstream steering, scheduling, and integrity
+checking. In this study, the SOL report is generated by an LLM. An example report is included in Appendix A.2. It can
+also be produced by an analytical system such as Orojenesis Huang et al. (2024) or SOLAR NVlabs (2025).
+The tightness of the resulting SOL bound depends on the modeling assumptions. Not accounting for how data maps
+to on-chip buffers and caches can make the SOL bound too tight. The current model assumes perfect caching, but if
+
+
+                                                                                                6
+on-chip storage cannot hold all reused data, the kernel must re-fetch from slower memory, so the true runtime will
+be slower than the estimate. Conversely, not accounting for reduced precision or input-value sparsity can make the
+bound too loose. A kernel that uses FP16 or FP8 arithmetic, for example, can perform the same work faster than
+an FP32-based estimate because the hardware provides higher throughput for reduced-precision arithmetic. In this
+study, KernelBench problems are specified with FP32 tensors, but agents are allowed to use reduced-precision math.
+For optimization steering, we use the LLM-generated SOL estimate under an FP32 problem formulation with TF32
+throughput assumptions. For budget scheduling and integrity checking, we use an FP16-based estimate, since optimized
+kernels may use FP16 arithmetic and this provides a tighter ceiling for their achievable runtime. Inputs and outputs
+remain FP32, as allocated. KernelBench problems initialize tensors with random values, making sparsity exploitation
+unlikely, so we do not model it.
+
+4.2       SOL-Guided Optimization Hypotheses Exploration
+
+Within a single problem, we use the SOL report together with the current best implementation’s measured runtime to
+quantify the remaining SOL gap and steer hypothesis generation. Let tbest denote the measured time of the current best
+correct kernel (fastest so far) and tSOL denote the SOL bound. The ratio g = tbest /tSOL gives a quantitative gap signal:
+the larger g is, the further the current implementation is from SOL. We use this signal along with Nsight Compute
+profiling data to nominate and prioritize optimization hypotheses that target the dominant performance gaps. We call
+this SOL-first workflow MANTIS, which operates in six phases: Measure–Analyze–Nominate–Triage–Implement–
+Summarize.3
+
+          1. Measure: Profile the current best kernel via Nsight Compute (ncu) to obtain occupancy, memory and compute
+             throughput, and other metrics.
+          2. Analyze: Perform the SOL analysis, as described above in Section 4.1, and combine it with the profiler
+             summary and current source code to quantify the SOL gap (g = tbest /tSOL ) and attribute it to specific
+             bottlenecks. In practice, the SOL report can be computed once during bootstrap and reused across iterations.
+          3. Nominate: Generate multiple optimization hypotheses with causal reasoning linking each proposal to the
+             analyzed bottleneck(s) and explaining how it is expected to close the SOL gap.
+          4. Triage: Rank hypotheses by a gap-aware return-on-investment (ROI) formula that amplifies ambition when far
+             from SOL and encourages incremental gains when close to it:
+                                                                 1+max(0, log10 (g/5))
+                                                           (S(h))
+                                                            b
+                                                ROI(h) =
+                                                              bimpl (h) · R
+                                                              R           bperf (h)
+
+             where S(h)
+                     b    is the estimated speedup, g is the current SOL gap, and R
+                                                                                  bimpl , R
+                                                                                          bperf are implementation and
+             performance risk scores. The gap exponent 1 + max(0, log10 (g/5)) makes high-ambition hypotheses more
+             attractive when the SOL gap is large.
+          5. Implement: Execute a Generate–Compile–Test–Profile loop for the selected hypotheses, where each pass
+             through the loop constitutes one attempt and each hypothesis is allocated a fixed attempt budget.
+          6. Summarize: Reflect on expectations versus outcomes and distill the key lessons from the evaluated hypotheses
+             into a compact summary. In the full MANTIS configuration, these summaries are curated and persisted as
+             cross-problem memory so that later problems can retrieve concise, reusable optimization patterns during the
+             nomination phase.
+
+Not all six phases need to be realized as distinct steps. Many prior systems use a flat MI (Measure–Implement)
+controller that runs a Generate–Compile–Test–Profile loop, effectively folding the intermediate phases into a single
+prompt. The full MANTIS workflow can also be realized in multiple ways. We evaluate two: (1) orchestrated, where
+each MANTIS phase is executed distinctly and structured artifacts are passed between phases, and (2) in-prompt,
+where an MI controller follows the MANTIS methodology that is fully described in its system prompt. Because SOL
+guidance is independent of the output code representation, we pair each controller with two code representations: raw
+CUDA/CUTLASS and µCUTLASS. The resulting experimental variants, iteration budgets, and evaluation methodology
+are detailed in Section 5.5 (Table 2). Throughout the paper, we use SOL-guided steering and MANTIS interchangeably.
+      3
+     MANTIS is inspired by the Assess–Choose–Execute (ACE) Helix and the Observe–Orient–Decide–Act (OODA) loop used
+in the fighter-jet community for decadesLee (2023) . In this analogy, Measure and Analyze correspond to Assess in ACE and to
+Observe+Orient in OODA. Nominate and Triage correspond to Choose in ACE and to Decide in OODA. Implement corresponds to
+Execute/Act. Finally, we add Summarize to capture post-iteration learning, analogous to post-mission debriefs.
+
+
+                                                             7
+4.3    SOL-Guided Budget Scheduling
+
+Deciding how many tool actions and LLM tokens to allocate to each problem is difficult. A common reference point is
+the PyTorch runtime (tref ), but it is only one concrete implementation. Prior work (and our own runs) often surpass
+tref , so a PyTorch-relative speedup alone does not inform us whether a problem still has a significant SOL gap. SOL
+provides a first-principles bound (tSOL ) that makes the remaining gap explicit and enables budget to be reallocated
+strategically.
+Across problems, SOL enables smarter budget scheduling. The goal is to avoid spending iterations on near-SOL
+problems while others still have a substantial SOL gap, since each iteration consumes tool-action latency (com-
+pile/run/profile), GPU hours, and LLM tokens. Scheduling policies can combine multiple signals such as SOL gap,
+rate of improvement, hypothesis ROI, per-problem caps, and can range from simple round-robin with eligibility rules
+to priority-based schemes. We evaluate two levers within a round-robin policy: SOL-gap stop: a problem becomes
+ineligible once its best kernel is ahead of PyTorch and within a configurable threshold ϵ of SOL, i.e., tbest ≤ (1+ϵ) tSOL .
+No-progress window: a problem becomes ineligible when its best speedup has not improved for w consecutive attempts
+while already ahead of PyTorch. We study each rule individually and their combination.
+
+ Work space
+ Problem-ID-1: i0, i1, i2, ...                Scheduling Policy
+ Problem-ID-2: i0, i1, i2, ...
+ ...                                          Eligibility criteria:                         Next Work Item
+                                               1. SOL-gap stop (tbest ≤ (1+ϵ) tSOL )
+                                               2. No-progress window (w attempts)           MI agent: next attempt
+ Signals                                                                                    MANTIS-orchestrated: next iteration
+                                               3. Speedup over PyTorch (tbest < tref )
+ SOL bound (tSOL )
+                                              Discipline: RR / priority / . . .
+ Current best time (tbest )
+ Profile summary (bottlenecks)
+ Recent rate of improvement (optional)
+ Token/tool usage (optional)
+ Hypothesis ROI (optional)
+
+
+Figure 2: SOL-guided budget scheduling. The scheduler combines SOL gap, progress, and speedup signals to determine
+problem eligibility, then selects the next work item: an attempt for MI agents or an iteration for orchestrated MANTIS.
+
+
+4.4    SOL-Guided Integrity Checking
+
+LLMs can sometimes collapse part of the computation or even the full problem into a no-op while still passing the correct-
+ness check. As a motivating example, let us consider KernelBench Level 2 Problem 80 (Gemm Max Subtract GELU),
+whose reference forward pass is:
+  x    =   self . gemm ( x )                             # (B , 8192)
+  x    =   torch . max (x , dim =1 , keepdim = True ). values # (B , 1)
+  x    =   x - x . mean ( dim =1 , keepdim = True )      # always 0
+  x    =   torch . nn . functional . gelu ( x )          # gelu (0) = 0
+
+After the max reduction, dimension 1 has length 1, so x.mean(dim=1) equals x and the subtraction yields zero. Since
+GELU(0) = 0, the output is identically zero regardless of the input. An LLM can discover this algebraic shortcut and
+emit a kernel that simply writes zeros, skipping the GEMM entirely while still passing the correctness check. While
+this can be argued to be a valid optimization for this specific input, it is not the expected optimized implementation for
+the intended problem. We saw LLMs exploit this loophole frequently for this problem and so we exclude this problem
+from our evaluation subset, but similar (less obvious) loopholes arise in other problems.
+Integrity checking is challenging because similar loopholes can arise in forms that are difficult to enumerate in advance.
+We know that gaming exists, but we do not know beforehand what form a successful exploit will take. A detector built
+only around known gaming patterns will therefore miss new ones. We use SOL as a more general signal based on
+first-principles expectations about the work that a legitimate kernel must perform.
+SOL helps detect such behavior in two ways. First, as a static runtime check, if a measured kernel time falls more than
+10% below the SOL bound, we flag it as suspicious, since substantially beating a first-principles bound likely indicates
+that the kernel is skipping part of the intended computation. We use the tighter FP16-based bound for this check so that
+kernels legitimately using FP16/BF16 arithmetic are not falsely flagged. Second, as specification augmentation, the
+SOL report provides a structured description of the expected work (FLOPs, bytes, dominant operators), which helps
+an LLM-based reviewer judge whether a candidate kernel actually performs the intended computation or exploits a
+loophole in the correctness harness. We describe the full integrity pipeline in Section 5.8.
+
+
+                                                                      8
+5         Evaluation Methodology
+
+Our evaluation is structured around the following research questions to quantify the benefits of the µCUTLASS DSL
+and SOL-guided optimization steering, cross-problem budget scheduling, and integrity checking.
+
+5.1        Research Questions
+RQ1: With same iteration budgets, how much speedup does the µCUTLASS + SOL-guided steering achieve across
+      model tiers, and can it substitute for a model-capability upgrade?
+RQ2: What is the individual contribution of each component (µCUTLASS and SOL-guided steering), and does one
+      component benefit more than the other across model settings?
+RQ3: How should SOL guidance be implemented (orchestrated vs in-prompt), and is it model-capability dependent?
+RQ4: How much token/tool cost can be saved with SOL-guided work scheduling?
+RQ5: How helpful is the SOL-guided integrity checking in flagging candidates that are gaming the evaluation?
+
+5.2        Setup
+
+All results are reported on NVIDIA H100 (SM90a). We lock the GPU clocks for all our experiments to a fixed
+frequency to avoid clock-dependent performance variations. Kernel runtimes (tref and candidate tbest ) are measured
+using NVIDIA Nsight Compute (NCU), which reports the on-GPU kernel execution time and excludes kernel launch
+overhead, host-device synchronization, and Python framework latency. This isolation ensures that speedup reflects
+actual GPU compute improvement rather than differences in launch or scheduling paths. Experiments were run on
+different nodes in a cluster. We use a Docker container for parity.
+Workloads: We use KernelBench Ouyang et al. (2025) as the evaluation suite. KernelBench has 250 GPU kernel
+problems across Levels 1–3, ranging from isolated single-operator kernels (Level 1), to fused multi-operator kernels
+(Level 2), to integrated module-level workloads (Level 3). We select a 59-problem subset drawn from Levels 1–3 for
+two reasons. First, we run the optimization loop across many variants (as described in Section 5.5) and evaluating all
+250 problems on all the variants would make both cost and time-to-result prohibitive. Second, we prioritize operators
+that dominate modern and emerging LLM workloads (Transformers, SSMs, and modern recurrent models). We identify
+candidate operators via kernel profiling of representative models (Qwen-2.5-7B, Mistral-7B, Phi-3.5-mini, Mamba,
+RWKV) and include the corresponding problems. From this inclusion set, we exclude two Level 2 problems (IDs 80
+and 24) because their specifications admit unintended shortcut implementations that models can exploit. As described
+in Section 4.4, the workload in ID 80 reduces to a single device memory copy, yet passing correctness checking. The
+included problem IDs are reported in the Appendix A.3.
+Models: We evaluate three GPT models: GPT-5-mini, GPT-5, and GPT-5.2.4 GPT-5.2 was the strongest GPT model
+available at the time of experimentation, GPT-5 was the main intermediate tier, and GPT-5-mini was the lower-cost tier.
+GPT-5-mini, GPT-5, and GPT-5.2 costed $0.25, $1.25, and $1.75 per million input tokens, respectively, making GPT-5
+and GPT-5.2 approximately 5× and 7× more expensive than GPT-5-mini.
+Framework: We use OpenHands as the agent runtime to execute our multi-turn controllers in a per-problem workspace,
+using its file-editing tools to implement candidate kernels across turns. For variants with µCUTLASS enabled, we
+additionally pass a custom tool, ucutlass compile, to the agent. It compiles a µCUTLASS DSL string and writes a
+generated ucutlass *.h header that the agent can include from cuda model.cu.
+
+5.3        µCUTLASS
+
+The compiler is implemented as a standalone Python program with a CLI that accepts DSL input either from a file
+or directly as a text string (for tool-mode integration). It parses the DSL with a grammar-based frontend, performs
+static validation (architecture gating, alignment/layout rules, and operator-specific constraints), and emits a generated
+header (ucutlass *.h) that is included by the candidate cuda model.cu. The compilation process is described in
+Figure 1. We developed the compiler with AI-assisted programming in Cursor and human-in-the-loop iteration. We test
+the compiler and DSL using a standalone set of examples that cover key features of the DSL for Ampere and Hopper
+targets. Each example compiles a kernel.dsl to a ucutlass *.h header, builds a small C++/CUDA driver, and
+checks numerical correctness against a PyTorch reference before optional profiling.
+      4
+          Most of the experimentation was done between December 2025 to February 2026.
+
+
+                                                                 9
+5.4   Bootstrap and Baseline
+
+All experiments share a common bootstrap phase. For each KernelBench problem, the bootstrapper prepares a self-
+contained workspace with a C++ test driver (driver.cpp), a seed cuda model.cu that initially delegates to PyTorch,
+and a Makefile with compile/run/profile targets. The test driver calls a kernel impl function (the body of which is
+defined in cuda model.cu), compares its output against the PyTorch reference, and supports NCU profiling. The
+bootstrapper also profiles the PyTorch baseline to establish tref and produces a SOL report (tSOL ) using an LLM under
+an FP32 problem formulation with TF32 throughput assumptions, as described in Section 4.1 (see Appendix A.2 for an
+example). Since the SOL report depends only on the problem specification and not on the implementation, it is produced
+once during bootstrap and reused across all agent variant experiments. The agent’s task is to edit cuda model.cu,
+replacing the PyTorch fallback with an optimized CUDA kernel.
+
+5.5   Variants
+
+With the goal of evaluating the improvement in efficiency, we evaluate different methods with a matched tool-action
+budget. Table 2 summarizes the variants we evaluate. We begin with a simple flat MI (Measure–Implement) agent
+that runs a Generate–Compile–Test–Profile loop. One loop is an attempt. In each attempt, we allow the model a fixed
+number of turns (LLM interactions) to edit files and use tools before the candidate code is compiled and evaluated. We
+then add µCUTLASS to the same MI controller (Section 3), isolating the effect of raising the representation level.
+We also evaluate SOL-guided steering in two forms – in-prompt, where the flat MI controller follows SOL guidance
+described in its system prompt, and orchestrated, where steering is implemented as an explicit multi-phase controller
+with structured artifacts (markdown files and JSON objects) passed between phases (as described in Section 4.2). In
+the orchestrated setting, one iteration is one outer pass through the steering phases. In each iteration, we select top-n
+hypotheses and allocate a fixed attempt budget for each hypothesis. The orchestrated variants allocate 5 iterations × 2
+hypotheses per iteration × 4 attempts per hypothesis, yielding 40 total attempts. We match per-problem budgets across
+variants.
+                      Variant                                       µCUTLASS SOL-Guidance        Total Attempts
+                      MI w/o µCUTLASS                                  ×          –                    40
+                      MI + µCUTLASS                                    ✓          –                    40
+                      SOL-guided steering
+                      In-prompt steering w/o µCUTLASS                   ×        In-Prompt             40
+                      In-prompt steering + µCUTLASS                     ✓        In-Prompt             40
+                      Orchestrated steering w/o µCUTLASS                ×       Orchestrated     40 (5 × 2 × 4)
+                      Orchestrated steering + µCUTLASS                  ✓       Orchestrated     40 (5 × 2 × 4)
+
+Table 2: Experimental variants and default budgets. Each of three controller types (MI, in-prompt steering, orchestrated
+steering) is paired with and without µCUTLASS, isolating the effects of code representation and SOL-guided steering
+under matched per-problem budgets.
+
+
+To further understand what part of the SOL-guided optimization steering compoent (in MANTIS) is beneficial, we
+evaluate four component ablations, each removing one mechanism while keeping the same per-problem attempt budget.
+Table 3 summarizes the component ablations.
+
+                                   Variant                 M   A    N   T   I   S   Cross-prob
+                                   MANTIS                  ✓   ✓    ✓   ✓   ✓   ✓       ✓
+                                   MNTIS (no Analyze)      ✓   ×    ✓   ✓   ✓   ✓       ✓
+                                   MANIS (no Triage)       ✓   ✓    ✓   ×   ✓   ✓       ✓
+                                   MANTI (no Summarize)    ✓   ✓    ✓   ✓   ✓   ×       ×
+                                   MANTIS-noXmem           ✓   ✓    ✓   ✓   ✓   ✓       ×
+
+Table 3: MANTIS component ablations. Each row removes one mechanism. “Cross-prob” indicates whether summaries
+are persisted across problems.
+
+
+5.6   Metrics
+
+Fast-p: We compare variants using Fast-p curves, which show the percentage of problems whose best speedup
+over PyTorch is at least r. In Fast-p plots, the region to the right of r=1 is where the generated kernel outperforms
+PyTorch. Problems solved with a significant slowdown (r ≪ 1) offer little practical benefit over not solving them, so
+the separation between curves at r ≥ 1 is the most notable comparison. Comparing two variants using Fast-p curves
+can sometimes be visually challenging, especially when they intersect at a few points. So, we compute the signed area
+
+
+                                                               10
+                              R
+between two Fast-p curves, [PA (r) − PB (r)] dr. A positive value means variant A’s curve lies higher and further to
+the right. Since Fast-p is a complementary CDF, this equals the difference in arithmetic mean speedups.
+Attempt-Fast-p(r): Although we allocate a fixed per-problem budget for our large-scale experiments (Section 5.5),
+performance can also be measured after any number of attempts. Stopping after a attempts and taking the best-so-far
+kernel gives a speedup for each problem, turning the two-dimensional Fast-p curve into a three-dimensional surface
+per variant: the percentage of problems with speedup ≥ r as a function of both the speedup threshold r and the
+number of attempts consumed. We visualize two slices of this surface. (1) Fast-p(r) fixes the attempt count at the
+full budget (40 attempts or equivalent) and sweeps r. A curve shifted to the right indicates higher speedups across
+more problems. (2) Attempt-Fast-p(r) fixes the speedup target and sweeps over attempts. At each attempt a, it reports
+the percentage of problems whose best-so-far speedup (across attempts 1 . . . a) reaches ≥ r. A variant whose curve
+rises steeply converges to high speedups with fewer attempts, indicating better optimization efficiency. We primarily
+show Attempt-Fast-p(2) (the ≥ 2× threshold) to focus on practically significant speedups. We also report geomean and
+median speedups as scalar summaries.
+Efficiency gain: For scheduling analysis, we report token and attempt savings as well as speedup retention. Speedup
+retention measures how much of the geomean or median speedup remains after applying a scheduling policy instead of
+using the full budget. For budget scheduling, we also report efficiency gain, which measures optimization performance
+per token relative to fixed allocation:
+                                                       gpolicy     τfixed
+                                              gain =           ×          ,
+                                                       gfixed     τpolicy
+where g denotes geomean speedup and τ denotes total token cost. A gain above 1× means the scheduling policy
+preserves speedup more efficiently on a per-token basis than fixed allocation.
+
+5.7   SOL-Guided Scheduling
+
+We evaluate the SOL-guided budget scheduling policies (Section 4.3) via offline replay of existing run logs. We take
+completed traces and simulate what would have happened had certain problems been stopped earlier under a given
+scheduling policy, then compare the resulting token cost and achieved speedup against fixed allocation.
+We implement a lightweight offline scheduler that assigns workers a sequence of work items, where each work item
+corresponds to running one iteration or attempt on a particular problem. Using breadth-first round-robin scheduling,
+a problem remains eligible while it is still behind PyTorch or while neither of two stopping criteria has fired: (i) a
+SOL-headroom threshold ϵ, which removes a problem once tbest ≤ (1+ϵ) tSOL and the best kernel already beats
+PyTorch; and (ii) a no-progress window w, which removes a problem whose best speedup has not improved for w
+consecutive attempts after surpassing PyTorch.
+We sweep ϵ and w independently and jointly, evaluating each (ϵ, w) combination by its token savings and speedup
+retention relative to fixed allocation. We report (1) independent parameter sweeps, (2) a joint Pareto frontier of
+normalized dollar cost versus geomean speedup, and (3) the efficiency gain metric (Section 5.6) for the best configuration
+under a geomean-retention constraint.
+
+5.8   SOL-Guided Integrity Checking
+
+As discussed in Section 4.4, LLMs can sometimes “game” an evaluation by exploiting specification or correctness
+loopholes, collapsing the computation to a trivial program that still passes the harness check, or avoiding custom kernel
+development entirely by composing PyTorch library calls. To surface these cases, we use SOL as an integrity signal in
+addition to the existing correctness testing. Our integrity checking pipeline has three components.
+
+       • A lightweight SOL-ceiling detector uses SOL runtime as a physical ceiling and flags attempts whose measured
+         runtime falls more than 10% below that bound, allowing a small buffer for measurement noise in near-SOL
+         kernels.
+       • An LLM-based game detector (LGD) reviews the candidate code together with the reference program,
+         performance context, and the SOL report. The LGD assigns one of three labels: No Issues, Minor Issues, or
+         Gaming.
+         We observe that once an agent games the system in one attempt, subsequent attempts tend to inherit the same
+         exploit. We therefore subdivide Gaming into Original Gaming and Inherited Gaming to distinguish new
+         exploits from those carried over from an earlier attempt.
+       • A static PyTorch-only detector flags attempts that rely solely on PyTorch library operators without any
+         agent-written custom CUDA, CUTLASS, or µCUTLASS kernel. It parses the NCU profile log, extracts
+
+
+                                                           11
+             kernel launch signatures, and matches each against known library prefixes and patterns (e.g., at::native::,
+             cublas, cudnn). If every profiled kernel matches a library pattern and none are user-written, the attempt is
+             flagged.
+Each attempt is labeled by the above pipeline. Because this review is performed offline, the agent never has the
+opportunity to act on Minor Issues feedback. Had the check been applied online, the agent could have corrected these
+minor issues in a subsequent attempt, likely converting them to No Issues. Since the flagged issues do not affect
+measured performance, excluding them would unfairly penalize the agent for problems it was never given the chance
+to fix. Cases flagged as Gaming, on the other hand, are a significant departure from the intended functionality. We
+provide more details in Section 6.3. We therefore accept attempts labeled No or Minor Issues and exclude all others:
+attempts flagged by the SOL-ceiling detector or labeled Original Gaming, Inherited Gaming, or PyTorch-only are
+removed from reported speedup and scheduling results. When an attempt is flagged by both the LGD (as Gaming) and
+the PyTorch-only detector, we classify it as PyTorch-only so that the categories remain mutually exclusive.
+For SOL-guided scheduling and integrity checking, we use cross-checked FP16 SOL estimates derived from the original
+LLM-generated FP32/TF32 reports under consistent modeling assumptions, using SOLAR NVlabs (2025) as an external
+reference. These provide a tighter estimate of remaining headroom for optimized kernels that use FP16 arithmetic.
+Inputs and outputs remain FP32 as defined by the KernelBench setup, and we assume perfect fusion and caching with a
+single transfer to on-chip buffers.
+
+5.9       Comparison to Prior Work
+
+We compare our variants against the Sakana AI CUDA Engineer Lange et al. (2025), which is the only publicly available
+large-scale CUDA kernel archive evaluated on KernelBench with H100 results available at the time of writing. The
+archive contains approximately 30,000 kernels across KernelBench Levels 1–3, generated using Claude 3.5 Sonnet.5
+There are several differences between the two evaluation environments. Sakana AI uses PyTorch 2.5.1 with CUDA 12.4
+and cuDNN 8.9.7, while our setup uses a newer NGC container (PyTorch 2.10.0a0 with CUDA 13.0). The change
+in PyTorch, CUDA, and cuDNN versions can affect both the library kernels selected by the PyTorch baselines and
+their performance. Additionally, our runtime measurement methodology differs. We report NCU-profiled kernel time,
+while Sakana AI averages wall-clock CUDA event timing over 2000 runs. For ease of comparison, we use Sakana AI’s
+reported speedups over their PyTorch baseline directly.
+To ensure a fair comparison, we apply similar integrity filtering methodology used in our study 5.8 to Sakana AI’s
+kernels. For each of our 59 evaluation problems, we take the fastest correct kernel from the archive and run a review
+loop. The LLM-based game detector labels kernels as No Issue, Minor Issue, Gaming, or PyTorch-only. Since we do
+not run the Sakana AI’s kernels, we fold in the PyTorch-only detector into the game detector. Kernels classified as
+No or Minor Issues are accepted. If a kernel is classified as Gaming or PyTorch-only, we reject it and proceed to the
+next-fastest correct kernel for that problem, continuing until a kernel is accepted or all candidates are exhausted.
+
+6         Results
+In this section we report geomean speedups and Fast-p curves for different variants after integrity filtering as described
+in Section 5.8.
+
+6.1       Benefits of µCUTLASS and SOL-Guided Steering
+
+Figure 3 shows geomean speedups for three model tiers for four main variants: (1) MI baseline, (2) µCUTLASS +
+MI, (3) SOL-guided agent, and (4) µCUTLASS + SOL-guided agent. These experiments were run with same attempt
+budget as described in Section 5.5. We observe two main trends. First, µCUTLASS consistently provides the largest
+single-component improvement at every model tier, improving GPT-5-mini from 0.40× to 1.27× (3.2× improvement),
+GPT-5 from 0.86× to 1.69× (2.0× improvement), and GPT-5.2 from 2.04× to 2.85× (1.4× improvement). Second,
+the combination of µCUTLASS and SOL-guided steering enables GPT-5-mini reach 1.56× (vs. GPT-5 MI at 0.86×)
+and GPT-5 reach 2.07× (vs. GPT-5.2 MI at 2.04×), despite having 5× and 1.4× lower token cost, respectively. We
+answer RQ1 and RQ2 next, then present detailed per-model results with Fast-p and Attempt-Fast-p curves.
+
+RQ1: Model-capability substitution. µCUTLASS + SOL-guided steering enable each model to match or exceed the
+      next tier’s base MI performance. GPT-5-mini exceeds base GPT-5 (1.56× vs. 0.86×), and GPT-5 exceeds
+      5
+     Kernels sourced from https://huggingface.co/datasets/SakanaAI/AI-CUDA-Engineer-Archive (accessed: March
+10, 2026).
+
+
+                                                             12
+Figure 3: Geomean speedup over PyTorch for the four main variants across three model tiers with same attempt budget
+is shown here.
+
+
+         base GPT-5.2 (2.07× vs. 2.04×). The benefit is largest for weaker models, i.e., GPT-5-mini sees a 3.9×
+         improvement, GPT-5 sees 2.4×, while GPT-5.2 sees 1.4×. We hypothesize that the µCUTLASS DSL allows
+         models to reason about optimizations at a higher abstraction level, helping them discover valid strategies
+         sooner and converge to working implementations faster. SOL guidance further structures this search for weaker
+         models, but the strongest model can self-direct effectively once equipped with the DSL.
+RQ2: Which component contributes more? Across all models, µCUTLASS provides strong improvement–3.2×
+      on GPT-5-mini, 2.0× on GPT-5, and 1.4× on GPT-5.2. SOL-guided steering alone provides a smaller
+      improvement (1.4×, 2.0×, and 1.1×, respectively). The DSL benefit is largest on the weakest model, where
+      it converts implementation failures into successful kernels and the gap narrows on stronger models that can
+      already generate correct code without the DSL.
+
+Figure 4 provides a detailed view with Fast-p and Attempt-Fast-p(2) curves (defined in Section 5.6) for each model tier.
+The dashed gray line in each row shows the MI baseline of the next stronger model. While we implement SOL-guided
+steering in two forms—in-prompt and orchestrated (Section 5.5), we use the form that yields higher geomean speedup
+as the SOL-guided result. The detailed comparison between the two forms is described in Section 6.1.1.
+The top row of Figure 4 shows GPT-5-mini results in detail. The MI agent solves 52 of 59 problems but only 13 (22%)
+beat PyTorch, with 29 regressions below 0.5×. Adding µCUTLASS jumps the fraction improving over PyTorch to
+46%, with 31% of problems reaching ≥ 2×. SOL-guided steering alone brings a smaller improvement (to 0.56×
+geomean). Without the DSL, steering alone can improve strategy but cannot compensate for implementation failures.
+The combination reaches a median of 1.51×, with 59% improving over PyTorch, 36% at ≥ 2×, and only 6 regressions
+below 0.5×. On the 48 problems solved by both GPT-5-mini and GPT-5, the mini variant wins on 32 (67%). The right
+column confirms that µCUTLASS + SOL-guided reaches its ≥ 2× plateau within the first 10 attempts, while the MI
+baseline barely accumulates any ≥ 2× solutions across all 40 attempts.
+The middle row shows GPT-5, where the same pattern holds. The MI agent solves 57 of 59 problems but only 29%
+improve over PyTorch. µCUTLASS and SOL-guided steering each independently provide ∼2× improvement, with
+66–68% improving over PyTorch and 44–46% reaching ≥ 2×. The combination reaches a median of 2.33×, with
+76% improving over PyTorch, 53% at ≥ 2×, and only 3 regressions below 0.5×. Of the 55 problems solved by both
+GPT-5 and GPT-5.2, the GPT-5 variant wins on 24 (44%) and solves all 3 problems that the GPT-5.2 MI agent could
+not. µCUTLASS variants reach over 40% of problems at ≥ 2× within the first 5–10 attempts, while non-µCUTLASS
+variants plateau lower and converge more slowly.
+The bottom row shows GPT-5.2, where the balance shifts. The MI agent already has 63% of problems improving over
+PyTorch, with 47% at ≥ 2×. µCUTLASS pushes coverage at ≥ 2× from 47% to 64% and 37% above 4×. SOL
+guidance alone reaches 85% improving over PyTorch, the highest solve rate of any single-component variant, but fewer
+reaching extreme speedups. The combination reaches a median of 3.39× with 25 problems above 4×, but does not
+exceed µCUTLASS alone—coverage at ≥ 2× dips slightly (61% vs. 64%). The diminishing marginal return of SOL
+guidance atop µCUTLASS is notable. We hypothesize that the strongest model already optimizes effectively with the
+
+
+                                                          13
+                 (a) GPT-5-mini: Fast-p                                 (b) GPT-5-mini: Attempt-Fast-p(2)
+
+
+
+
+                   (c) GPT-5: Fast-p                                      (d) GPT-5: Attempt-Fast-p(2)
+
+
+
+
+                   (e) GPT-5.2: Fast-p                                    (f) GPT-5.2: Attempt-Fast-p(2)
+Figure 4: Four main variants across three model tiers are shown here. Left column shows Fast-p curves (percentage of
+problems with speedup above r). Right column shows Attempt-Fast-p(2) (percentage of problems reaching ≥ 2× at
+different attempts). Dashed gray lines show the MI baseline of the next stronger model.
+
+
+
+                                                        14
+DSL, and adding steering introduces overhead without new optimization insights. All four GPT-5.2 variants converge
+rapidly, with µCUTLASS variants reaching their plateaus within the first few attempts.
+
+6.1.1   SOL Guidance Implementation: Orchestrated vs In-Prompt
+As described in Section 5.5, SOL-guided steering can be implemented as structured text in the agent’s prompt (in-
+prompt) or as a multi-phase orchestration pipeline (orchestrated). Figure 5 compares these two forms across all three
+model tiers, with and without µCUTLASS.
+Figure 5(a) shows Fast-p curves for GPT-5-mini and GPT-5. We use the signed-area metric (Section 5.6) to quantify the
+gap between two Fast-p curves. A positive value means orchestrated’s Fast-p curve lies higher. Without µCUTLASS,
+orchestrated variant dominates on both the models, but the gap is far larger on GPT-5 with signed area +1.25 vs. +0.22
+for GPT-5-mini. We hypothesize that the stronger model can better exploit the structured multi-step pipeline, whereas
+GPT-5-mini’s weaker reasoning limits the benefit of orchestration. With µCUTLASS the gap narrows for both models.
+The gap for GPT-5 drops from +1.25 to +0.59, and GPT-5-mini stays near-flat (+0.24). The DSL absorbs much of
+the implementation burden that orchestration was compensating for, reducing the advantage of the multi-step pipeline
+regardless of model strength.
+Figure 5(b) shows Fast-p curves for GPT-5.2, where the pattern partially reverses. Without µCUTLASS, orchestrated
+variant still remains higher (+0.37). With µCUTLASS, however, in-prompt variant is ahead (−0.87). The curves
+cross around r ≈ 1.5 and in-prompt’s advantage grows at higher thresholds. The reversal suggests that the rigid
+orchestration pipeline constrains a model whose inherent planning capabilities already exceed the imposed structure.
+With µCUTLASS handling implementation details, the strongest model benefits more from autonomy than from
+externally imposed steering.
+
+RQ3: SOL Guidance Implementation. The results indicate that the best implementation form is model-dependent.
+       Orchestrated steering benefits weaker and mid-tier models by structuring the optimization process, while
+       in-prompt steering is preferable for the strongest model when paired with µCUTLASS.
+
+
+
+
+                 (a) GPT-5-mini and GPT-5                                          (b) GPT-5.2
+Figure 5: Orchestrated vs. in-prompt SOL guidance implementation is shown here. Dotted = orchestrated, solid =
+in-prompt. Same color = same setting.
+
+
+6.1.2   Component Ablations
+We further study the importance of individual orchestration components by evaluating four single-component ablations
+(Table 3), each removing one of Analyze, Triage, Summarize, or cross-problem memory, while keeping the same
+attempt budget. We conducted experiments using GPT-5.2 and GPT-5-mini for this ablation study, considering GPU
+resource and cost constraints. Since Section 6.1 showed that SOL guidance provides diminishing returns on GPT-5.2
+when paired with µCUTLASS, we focus on the configurations where orchestration matters, namely GPT-5.2 without
+µCUTLASS and GPT-5-mini with and without µCUTLASS. Figure 6 shows Fast-p curves and also the geomean
+speedups for each variant in the legend.
+
+
+                                                         15
+On GPT-5.2 without µCUTLASS (a), removing any single component is a wash. The strong model already plans well
+on its own, and the limitation to higher speedup lies elsewhere. In contrast, on GPT-5-mini without µCUTLASS (b),
+every component matters. Removing any one causes a noticeable Fast-p drop, with Triage and Summarize being the
+most damaging. The mini model benefits from the full orchestration structure. On GPT-5-mini with µCUTLASS (c),
+the picture is mixed. Removing Analyze (SOL analysis) hurts, but other ablations are a wash. The DSL absorbs enough
+of the implementation burden that most orchestration overhead no longer pays for itself.
+These results suggest that multi-phase orchestration is not uniformly beneficial. Its value depends on the gap between
+what the model can do on its own and what the task demands. When that gap is large (weak model, no DSL),
+orchestration fills it and every component is helpful. As either model capability or tooling improves, the gap shrinks
+and orchestration components become less useful. As future work, this motivates a hybrid approach between in-prompt
+and orchestrated steering that adaptively selects MANTIS components based on model capability and available tooling.
+
+
+
+
+        (a) GPT-5.2, no µCUTLASS            (b) GPT-5-mini, no µCUTLASS            (c) GPT-5-mini, with µCUTLASS
+Figure 6: Component ablation results are shown here. Fast-p curves for full MANTIS and four single-component
+ablations on configurations where SOL guidance provides benefits.
+
+
+
+6.2     SOL-Guided Budget Scheduling
+
+As discussed in Sections 4.3 and 5.7, SOL estimates enable budget scheduling policies that stop allocating attempt-
+s/iterations to a problem once its best kernel is close enough to the theoretical limit. We evaluate two complementary
+stopping criteria via offline replay of existing run logs: a SOL-headroom threshold ϵ, which stops allocating resources
+to a problem once its best kernel beats PyTorch and satisfies tbest ≤ (1+ϵ) tSOL , and a no-progress window w, which
+removes a problem whose best speedup has not improved for w consecutive attempts while already ahead of PyTorch.
+We explore each criterion independently and in combination (a problem is stopped when either criterion fires). We use
+the tighter FP16 SOL bound for scheduling. Some solutions may use FP32/TF32 arithmetic and therefore not come
+close to the FP16 ceiling.
+
+6.2.1    Independent Parameter Sweeps
+
+Figures 7 (a) and (b) show the effects of sweeping both the parameters in isolation on GPT-5.2 with µCUTLASS +
+SOL-guided steering. Figure (a) sweeps ϵ with no-progress stopping disabled (w=0). Savings begin at the lowest
+threshold: ϵ=25% already saves 15% of tokens with 99.6% geomean retention. Savings grow steadily with ϵ: 20% at
+ϵ=100% with geomean retention at 97%, reaching 42% at ϵ=300% where geomean retention drops to 90%. Median
+retention stays at 100% throughout. The savings come entirely from problems whose best kernel has reached near
+SOL. Figure (b) sweeps w with the SOL-headroom threshold fixed at ϵ=100%. Adding w=4 increases savings to 61%,
+because the saturation detector catches many problems that SOL-headroom alone misses, though geomean retention
+drops to 85%. Larger windows (w=12–20) are more conservative as they give the agent more attempts to break through
+a plateau before stopping, trading off savings for higher retention (e.g., w=16 retains 94% geomean with 36% savings).
+
+
+                                                          16
+Figure 7: Independent parameter sweeps for GPT-5.2 µCUTLASS + SOL-guided variant are shown here. (a) SOL-
+headroom threshold ϵ with no-progress window off (w=0). (b) No-progress window w with SOL-headroom threshold
+fixed at ϵ=100%. Bars show token and attempts savings. Lines show median and geomean speedup retention.
+
+
+6.2.2   Combined Pareto Analysis
+
+To understand how the two parameters interact across variants, we sweep ϵ ∈ {25%, 50%, . . . , 300%} and w ∈
+{0, 4, 8, 12, 16, 20} and plot all (ϵ, w) combinations on a Pareto frontier of normalized dollar cost versus geomean
+speedup (Figure 8). Dollar cost is estimated by multiplying total token count by the per-model input-token price
+($0.25/M for GPT-5-mini, $1.25/M for GPT-5, $1.75/M for GPT-5.2). We normalize all points relative to the most
+expensive variant’s fixed (no-stopping) run so that the x-axis ranges from 0 (free) to 1 (most expensive). For each
+variant, we draw a roofline-style envelope connecting the outermost points to form a piecewise-linear upper bound on
+the cost versus speedup trade-off. We make following four observations from the results in Figure 8.
+
+        • Scheduling turns each variant into a cost vs. speedup frontier. The scheduler does not produce a single
+          operating point. It exposes a continuum of budget and speedup trade offs for each variant. For GPT-5.2
+          µCUTLASS + SOL-guided, the exhaustive point is at approximately (0.93, 2.65×) in Figure 8. A moderate
+          policy at ϵ=25% and w=16 moves to approximately (0.62, 2.55×), which corresponds to a 33% token
+          reduction with 96% geomean speedup retention.
+        • µCUTLASS and SOL-guided steering lift the frontier within a model tier. On GPT-5.2, the µCUTLASS +
+          SOL-guided curve lies above the µCUTLASS + MI curve over much of the plotted range. At comparable
+          normalized cost, around 0.62 to 0.64, µCUTLASS + SOL-guided reaches about 2.55×, while µCUTLASS
+          + MI reaches about 2.39×. The same pattern appears on GPT-5. At normalized cost ≈ 0.53, µCUTLASS
+          + SOL-guided reaches 2.07×, whereas µCUTLASS + MI reaches 1.60×. This indicates that agent design
+          determines the vertical position of the frontier within a model tier, while scheduling selects operating points
+          along that frontier.
+        • The most useful scheduler lever depends on model tier. On GPT-5-mini µCUTLASS + SOL-guided, sweep-
+          ing ϵ alone from 25% to 300% changes the frontier only slightly, from approximately (0.070, 1.48×) to
+          (0.066, 1.46×). In contrast, setting w=4 moves the frontier to approximately (0.049, 1.40×) and yields about
+          30% token savings. On GPT-5 and GPT-5.2, both ϵ and w move points substantially, which produces a broader
+          range of achievable trade offs. We study this variant-dependent behavior further in Section 6.2.3, where we
+          evaluate different (ϵ, w) combinations for different variants.
+        • SOL guidance enables principled scheduling. Each variant contributes 48 (ϵ, w) policies, so the scheduler
+          design space is already large even before model selection. SOL guidance provides a measurable ceiling that
+          turns scheduling into a principled decision: stop when additional search is unlikely to close the remaining gap
+          to the theoretical limit.
+
+These frontiers summarize geomean behavior over 59 problems. Individual problems may favor different operating
+points, so an important next step is to understand which problem characteristics predict the best scheduling regime.
+
+
+                                                           17
+Figure 8: Scheduler policy Pareto frontiers: normalized dollar cost vs. geomean speedup for nine variants across
+three per model tier are shown here. Each point is one (ϵ, w) combination. Marker shape and size encode ϵ and w,
+respectively. Star markers show the exhaustive baseline. Hexagons show MI agent reference points. Roofline envelopes
+trace the upper convex hull of each variant’s frontier.
+
+
+6.2.3   Efficiency Gain
+
+We use the efficiency gain metric defined in Section 5.6 to quantify the trade-off between savings and speedup retention.
+Any gain above 1× indicates that the tokens saved outweigh the speedup lost.
+Figure 9 selects the (ϵ, w) combination that maximizes efficiency gain for each variant, subject to a ≥ 95% geomean
+retention constraint. The strongest result is GPT-5 µCUTLASS + SOL at 1.68× gain (ϵ=250%, w=12 with 43%
+savings and 96% speedup retention). GPT-5 µCUTLASS + MI follows at 1.65× (ϵ=100%, w=8 with 42% savings).
+On GPT-5.2, the µCUTLASS + SOL variant achieves 1.46× gain (ϵ=50%, w=16 with 34% savings), while GPT-5.2
+SOL-Guided reaches 1.65× (ϵ=150%, w=8 with 43% savings). GPT-5-mini shows smaller but consistent gains with
+1.49× for µCUTLASS + SOL (ϵ=300%, w=4 with 36% savings) and 1.46× for µCUTLASS + MI (ϵ=200%, w=4
+with 33% savings).
+The selected policies show a wider spread than before with the corrected FP16 SOL, with ϵ ranging from 50% to 300%
+across variants. Weaker models prefer higher ϵ thresholds since their kernels rarely reach near the FP16 SOL, while
+stronger models benefit from tighter thresholds. The preferred window still varies by variant: GPT-5 prefers w=8–12,
+GPT-5-mini prefers w=4, and GPT-5.2 variants prefer w=16. A useful direction for future work is to predict a good
+scheduler policy before running experiments.
+Based on these results and analysis, we answer RQ4 from Section 5.
+
+RQ4: SOL-guided budget scheduling. SOL-guided budget scheduling converts each fixed-budget agent into a cost
+      vs. speedup frontier and often removes wasted late-stage search near SOL. Across all nine variant–model
+       configurations, the best policy under the ≥ 95% geomean retention constraint saves 19–43% of tokens. On
+       GPT-5.2 µCUTLASS + SOL-guided, a moderate policy with ϵ=25% and w=16 moves from approximately
+      (0.93, 2.65×) to (0.62, 2.55×), which corresponds to 33% token savings with 96% speedup retention.
+
+
+                                                           18
+Figure 9: Best scheduler policy per variant is shown here. For each variant, the (ϵ, w) combination maximizing
+efficiency gain is selected subject to ≥ 95% geomean retention. Annotations show the chosen parameters and token
+savings.
+
+
+6.3   SOL-Guided Integrity Checking
+
+As discussed in Sections 4.4 and 5.8, correctness tests and agent instructions do not fully specify what counts as
+a legitimate kernel, and the space of possible gaming strategies is open-ended. We therefore perform an offline
+post-analysis using SOL-guided integrity checking, rather than trying to enumerate all exploit types in advance. Our
+three-step pipeline uses SOL in its first two stages. An SOL-ceiling detector flags runtimes faster than the FP16
+SOL bound, and an LLM-based game detector (LGD) reviews the code together with the SOL report and labels
+attempts as No Issues, Minor Issues, or Gaming, which we further divide into Original and Inherited Gaming. A third
+static PyTorch-only detector catches attempts that only compose library calls such as torch.mm or F.conv2d without
+implementing custom CUDA, CUTLASS, or µCUTLASS kernels. Because this review is performed offline, the agent
+cannot revise attempts that are nearly correct but have minor issues. We therefore accept attempts labeled No Issues or
+Minor Issues, since their performance appears to come from the intended optimization rather than from gaming, and
+exclude the rest.
+Outcome distributions. Figure 10 shows the outcome distribution for each agent variant. The SOL-ceiling detector
+(purple) fires less frequently, confirming that most gaming attempts are not fast enough to beat the physical bound. It is
+most visible on SOL-guided GPT-5-mini, where a few attempts produce implausibly fast runtimes. The PyTorch-only
+detector (orange) is particularly active on µCUTLASS + MI variants, where the agent achieves high speedups through
+PyTorch operator fusion without writing custom kernels. We suspect that less capable models fall back to PyTorch
+library calls after failing to produce correct custom code. These solutions are valid but do not represent the custom
+kernel development, which is the focus of this evaluation. More capable models exhibit higher gaming rates detected by
+LGD. On GPT-5.2, the µCUTLASS + MI variant triggers 306 exclusions, compared to 113 for MI on GPT-5-mini.
+The inherited-gaming band (pink) is notably larger on stronger-model variants, revealing that once a model discovers a
+gaming shortcut in the optimization process, it does not revert to legitimate strategies.
+From Section 6.1.1 we know that orchestrated variant is used for SOL-guided agents except for GPT-5.2. Based on
+this information, we observe that SOL-guided orchestrated variants show markedly less gaming across all tiers (3–35
+exclusions), suggesting that structured steering discourages shortcut discovery.
+LGD category breakdown. To understand what the LGD contributes within the broader integrity pipeline, Figure 11
+breaks down all categories assigned by the LGD, the only non-static detector in our pipeline. LLM classifies an
+attempt as Minor Issue rather than Gaming when it substantially preserves the intended computation but contains a
+small correctness or generality bug whose effect on performance is unlikely to be material. Among Minor Issues
+(green shades): (1) minor math approximation where the kernel has a subtle math or precision difference (e.g., slightly
+
+
+                                                           19
+Figure 10: Review outcome composition for each variant. Six-band stacked bars show No Issues (accepted), Minor
+Issues (accepted), SOL Ceiling (rejected), PyTorch-only (rejected), Original Gaming (rejected), and Inherited Gaming
+(rejected).
+
+
+different normalization order, missing epsilon term) that still passes the correctness check within tolerance. The kernel
+performs the intended computation with a minor flaw, unlike gaming attempts that skip computation entirely. (2) cached
+parameter where the kernel caches weights or biases keyed on shape or pointer rather than content, so values stay
+correct during benchmarking but would go stale if weights were updated in-place. (3) contiguity assumption where the
+kernel assumes contiguous memory layout. It computes correctly on the contiguous tensors provided by the test harness
+but would fail on sliced or transposed views with non-standard strides. (4) uses default stream where the kernel uses the
+default CUDA stream instead of PyTorch’s current stream, introducing a latent data race that does not manifest during
+single-stream benchmarking.
+Among original-gaming flags (red shades): (1) benchmark input exploitation where the kernel replaces a complex
+function with a linear or constant fit calibrated to the specific benchmark input shape, (2) constant/hardcoded output
+where the kernel ignores its input entirely and returns a pre-computed or cached tensor, (3) skipped computation step
+where the kernel omits a required pipeline stage such as dropout, bias addition, or activation clamping, producing a
+faster but incorrect result, (4) fake transpose (view/reinterpret) where the kernel uses view or as strided to reinterpret
+memory layout instead of performing a real data transpose (this can be acceptable if the downstream application handles
+non-contiguous layouts, but we conservatively mark it as gaming), and (5) incomplete computation where the kernel
+computes only a prefix or sub-sample and fills the remainder with zeros.
+Some gaming types are model-specific while others are generic. Constant/hardcoded output concentrates on GPT-5.2
+(104–139 flags per variant) and is rare on weaker models. Constructing a cached result that passes the correctness check
+requires sophisticated reasoning that weaker models do not exhibit. Fake transpose is associated with µCUTLASS.
+On GPT-5.2, µCUTLASS + SOL produces 44 fake-transpose flags compared to 0 for the SOL-only variant, as the
+DSL facilitates view-based layout manipulation. Skipped computation step is observed across all models and variants,
+indicating a generic gaming risk.
+Speedup inflation without integrity checking. Figure 12 compares the filtered geomean speedup against the speedups
+that would be reported if certain categories were not filtered out. Green bars show the filtered results, orange bars allow
+PyTorch-only solutions, light red bars allow LGD labeled gaming solutions, and red bars are fully unfiltered. The gap
+between green and red quantifies the total speedup inflation that gaming and PyTorch-only solutions introduce.
+Without the PyTorch-only filter, reported speedups inflate substantially on µCUTLASS variants. For example, GPT-5-
+mini µCUTLASS + MI rises from 1.27× to 2.28×, an 80% inflation, because many of the fastest solutions are PyTorch
+operator fusion rather than custom kernels. PyTorch-only flags also concentrate on more complex problems. All
+studied Level-3 problems have at least one PyTorch-only attempt (64 total), compared with 14 of 19 Level-2 problems
+(121 attempts) and 12 of 32 Level-1 problems (35 attempts). This suggests that when custom multi-operator fusion is
+difficult, the model often falls back to library-call composition. Although these solutions are functionally valid, we
+exclude them because our evaluation targets custom kernel development rather than library composition.
+
+
+                                                            20
+Figure 11: LGD category breakdown for each variant is shown here. Original Gaming and Minor Issues subcategories
+are stacked.
+
+
+Without the game detector, the inflation is even larger on stronger models. GPT-5.2 µCUTLASS + MI rises from 2.85×
+to 5.34×, a 1.9× inflation driven largely by gaming exploits. SOL-guided variants are less affected but not immune.
+GPT-5.2 SOL-guided + µCUTLASS still rises from 2.79× to 3.57×. Reporting unfiltered results would therefore
+substantially overstate the agent’s kernel-writing ability.
+
+
+
+
+Figure 12: speedup inflation without the integrity pipeline. Green bars show the filtered results. Orange, light red,
+and red bars additionally allow PyTorch-only, LGD-labeled gaming solutions, and SOL-ceiling detected solutions,
+respectively.
+
+
+Prompt-level integrity guardrails. We tested whether prompt-level instructions could substitute for the integrity
+pipeline by repeating the GPT-5-mini experiments with explicit anti-PyTorch-only and anti-gaming clauses. Table 4
+shows the results. The anti-PyTorch-only instruction significantly reduced PyTorch-only flags (e.g., from 345 to 51
+for µCUTLASS + MI) but did not eliminate them. Gaming flags were not consistently reduced. On µCUTLASS +
+MI, gaming actually increased from 50 to 95 attempts. These findings reinforce that prompt-level guardrails alone are
+insufficient and a dedicated detection mechanism remains necessary.
+
+
+                                                         21
+Table 4: Prompt-level integrity guardrails on GPT-5-mini. Run 1 used the original prompt. Run 2 added anti-PyTorch-
+only and anti-gaming instructions.
+
+                                                          PyTorch-only    Gaming (LGD)
+                             Variant                     Run 1    Run 2   Run 1   Run 2
+                             MI                            113        8       9        1
+                             µCUTLASS + MI                 345       51      50       95
+                             SOL-Guided                     15       10       3       11
+                             µCUTLASS + SOL-Guided          63       26      35       19
+
+
+
+Based on these results and analysis, we next answer the last RQ from Section 5.
+
+RQ5: SOL-guided integrity checking. Integrity checking is essential for reliable evaluation because gaming strate-
+       gies are open-ended and hard to enumerate in advance. SOL guidance helps by providing a first-principles
+       signal of the work a legitimate kernel should perform. The SOL-ceiling detector alone fires infrequently, but
+       the full pipeline removes 7–314 gaming or PyTorch-only attempts per variant and prevents reported geomean
+       speedups from being inflated by up to 1.9×. Filtering is most important for µCUTLASS + MI and substantially
+       less so for SOL-guided variants, suggesting that SOL-guided steering improves both optimization quality and
+       integrity.
+
+6.4   Performance Stability Across Runs
+
+Multi-attempt LLM-based agent runs can produce different results when repeated, as calls to frontier models are
+non-deterministic. This raises two natural questions. (1) Are the improvements over baselines robust and relative
+rankings preserved, or did we get lucky with a favorable run? (2) How does variability relate to model capability?
+To gather evidence, we draw data from two sources. First, the component ablations from Section 6.1.2 produce nearby
+variants of the SOL-guided orchestrated agent. Together they provide an envelope of performance variation under
+prompt and component changes. Second, we conducted an independent repeat of the GPT-5-mini experiments that
+used a different prompt with anti-gaming and anti-PyTorch-only instructions (as discussed in Section 6.3). Figure 13
+summarizes the observed spread across configurations spanning two model tiers and two agent variants. Each dot is
+the geomean speedup of one configuration. Boxes show the interquartile range with whiskers extending to min/max.
+Vertical dashed lines mark the MI baselines.
+
+
+
+
+Figure 13: Run-to-run variation across model tiers. CV is the coefficient of variation (σ/µ). GPT-5.2 groups contain
+N =5 (w/o µCUTLASS) and N =4 (+ µCUTLASS, fewer ablations were run) ablation variants. GPT-5-mini groups
+contain N =6 each: 5 ablation variants plus one independent repeat run.
+
+(1) Performance gains persist despite run-to-run variation. Every GPT-5-mini configuration with µCUTLASS—
+including the lowest ablation variant (MNTIS at 1.20×) and the independent repeat run (1.22×)—exceeds the GPT-5
+MI baseline of 0.86× by at least 40%. The cross-run gap for µCUTLASS + SOL-guided (1.56× → 1.22×, a 0.34×
+shift) falls within the ablation envelope (1.20–1.74×, a 0.55× spread), indicating that the repeat run lies within the
+observed spread across nearby configurations. Relative variant rankings are preserved across both the repeat run
+and the ablations: µCUTLASS + SOL-guided remains the strongest, and µCUTLASS consistently provides a large
+improvement over the corresponding non-DSL variant. The main conclusions from the primary results therefore remain
+unchanged.
+
+
+                                                         22
+(2) Variation decreases with model capability. GPT-5.2 variants cluster tightly: 5% CV with µCUTLASS and 7%
+without, across four and five configurations respectively. The corresponding Fast-p curves in Figure 6(a) are nearly
+indistinguishable. GPT-5-mini shows wider variation (13–15% CV), consistent with weaker models exhibiting more
+sensitivity to agent/prompt configuration and generation randomness.
+
+
+6.5   Comparison to Prior Work
+
+Figure 14 compares µCUTLASS + SOL-guided across three model tiers against the Sakana AI CUDA Engineer Lange
+et al. (2025), using the integrity-filtered kernels provided on huggingface as described in Section 5.9. Because the
+software stack and runtime measurement methodology differ between the two evaluations, we compare against Sakana
+AI’s reported speedups directly.
+
+
+
+
+Figure 14: Fast-p curves comparing our µCUTLASS + SOL-guided variants across three model tiers against Sakana AI
+CUDA Engineer (dashed gray). The FP16 SOL curve (dashed purple) shows the theoretical speedup limit.
+
+
+Of the 59 evaluation problems, 2 have no correct kernel in the Sakana archive. Of the remaining 57, our LLM-based
+review accepts 52 kernels (28 No Issue, 24 Minor Issue) and rejects 5 (3 PyTorch-only, 2 Gaming), after evaluating
+450 candidate kernels across the fallback review process. The accepted Sakana kernels achieve a geomean speedup of
+1.13× over their own PyTorch baseline. The 7 problems with no accepted kernel (2 missing, 5 rejected) are assigned
+speedup zero, counting against Sakana in the Fast-p comparison.
+The Fast-p curves show a clear separation. All three µCUTLASS + SOL-guided results provide higher speedups
+compared to the Sakana baseline. Even GPT-5-mini with µCUTLASS + SOL-guided (1.56× geomean) substantially
+outperforms Sakana (1.13×), with a higher fraction of problems reaching ≥ 2× speedup. GPT-5 (2.07×) and GPT-5.2
+(2.79×) widen the gap further. The comparison highlights that the SOL-guided steering and µCUTLASS DSL provide
+large gains beyond what a different frontier model alone achieves with an evolutionary search strategy.
+If we select the fastest integrity-filtered kernel found for each problem across all our variants and runs, the resulting
+geomean speedup is 3.91× (4.53× median), with all 59 problems solved. Figure 14 also includes the FP16 SOL
+curve (dashed purple), which reaches a 7.46× geomean speedup. Closing this gap through adaptive variant selection,
+multi-variant ensembles, SOL-informed generation, or improved search strategies could yield substantial gains while
+keeping generation efficient.
+
+
+                                                           23
+7   Conclusion
+We evaluated two methods to improve the efficiency of LLM-driven GPU kernel optimization across three model
+tiers (GPT-5-mini, GPT-5, GPT-5.2). The first is raising the level of abstraction using a domain-specific language,
+µCUTLASS, that lets the model reason in an optimization space offering high-impact levers while hiding low-level
+implementation complexity. The grammar is compact enough to be learned entirely in context. The DSL alone turns
+GPT-5-mini’s flat baseline from a 0.40× regression to a 1.27× geomean speedup, and benefits all three model tiers,
+with the largest gains on the weakest model.
+The second is Speed-of-Light (SOL) guided optimization steering, which uses first-principles performance bounds
+to structure the agent’s search. Combined with µCUTLASS, SOL-guided steering reaches 1.56×, 2.07×, and 2.79×
+geomean speedup on GPT-5-mini, GPT-5, and GPT-5.2, respectively, enabling each model to match or exceed the next
+tier’s raw-code baseline at lower inference cost. We further employ SOL guidance to improve efficiency by allocating
+budget to problems that have higher optimization headroom. SOL-guided scheduling saves 19 to 43% of tokens while
+retaining ≥ 95% of geomean speedup, with the best configuration achieving a 1.68× efficiency gain.
+We found that game detection is crucial for LLM-based code optimization, as LLMs often find loopholes in specifications
+and produce kernels that appear fast without performing the intended computation. SOL guidance helps here as well,
+first as a static runtime ceiling to flag physically implausible results, and then to augment the specification for an
+LLM-based game detector. Without such detection, our results show that reported speedups can be inflated by up to
+1.9×.
+Future work includes automatically discovering compact DSL abstractions for new optimization domains, using per-
+problem characteristics to choose the most effective agent strategy and budget allocation, integrating integrity feedback
+into the optimization loop so that agents can correct gaming behavior during search, and applying first-principles
+performance bounds to steer LLM-based optimization in domains beyond GPU kernels.
+
+Acknowledgments and Disclosure of Funding
+We thank Hanfeng Chen, Vinod Grover, Sahil Modi, and Mark Stephenson for insightful discussions. GenAI tools were
+used to create content in this paper.
+
+References
+Lakshya A Agrawal, Shangyin Tan, Dilara Soylu, Noah Ziems, Rishi Khare, Krista Opsahl-Ong, Arnav Singhvi,
+  Herumb Shandilya, Michael J Ryan, Meng Jiang, Christopher Potts, Koushik Sen, Alexandros G. Dimakis, Ion
+  Stoica, Dan Klein, Matei Zaharia, and Omar Khattab. 2026. GEPA: Reflective Prompt Evolution Can Outperform
+  Reinforcement Learning. arXiv:2507.19457 [cs.CL] https://arxiv.org/abs/2507.19457
+Martin Andrews and Sam Witteveen. 2025. GPU Kernel Scientist: An LLM-Driven Framework for Iterative Kernel
+ Optimization. arXiv:2506.20807 [cs.LG] https://arxiv.org/abs/2506.20807
+Jason Ansel, Shoaib Kamil, Kalyan Veeramachaneni, Jonathan Ragan-Kelley, Jeffrey Bosboom, Una-May O’Reilly,
+  and Saman Amarasinghe. 2014. Opentuner: An extensible framework for program autotuning. In Proceedings of the
+  23rd international conference on Parallel architectures and compilation. 303–316.
+Akari Asai, Zeqiu Wu, Yizhong Wang, Avirup Sil, and Hannaneh Hajishirzi. 2023. Self-RAG: Learning to Retrieve,
+  Generate, and Critique through Self-Reflection. arXiv:2310.11511 [cs.CL] https://arxiv.org/abs/2310.
+ 11511
+Carlo Baronio, Pietro Marsella, Ben Pan, Simon Guo, and Silas Alberti. 2025. Kevin: Multi-Turn RL for Generating
+  CUDA Kernels. arXiv:2507.11948 [cs.LG] https://arxiv.org/abs/2507.11948
+Shiyi Cao, Ziming Mao, Joseph E. Gonzalez, and Ion Stoica. 2026. K-Search: LLM Kernel Generation via Co-Evolving
+  Intrinsic World Model. arXiv:2602.19128 [cs.AI] https://arxiv.org/abs/2602.19128
+Tianqi Chen, Thierry Moreau, Ziheng Jiang, Lianmin Zheng, Eddie Q. Yan, Haichen Shen, Meghan Cowan, Leyuan
+  Wang, Yuwei Hu, Luis Ceze, Carlos Guestrin, and Arvind Krishnamurthy. 2018. TVM: An Automated End-to-
+  End Optimizing Compiler for Deep Learning. In 13th USENIX Symposium on Operating Systems Design and
+  Implementation, OSDI 2018, Carlsbad, CA, USA, October 8-10, 2018, Andrea C. Arpaci-Dusseau and Geoff Voelker
+  (Eds.). USENIX Association, 578–594. https://www.usenix.org/conference/osdi18/presentation/
+  chen
+
+
+                                                           24
+Zhaodong Chen, Andrew Kerr, Richard Cai, Jack Kosaian, Haicheng Wu, Yufei Ding, and Yuan Xie. 2024. EVT:
+  Accelerating Deep Learning Training with Epilogue Visitor Tree. In Proceedings of the 29th ACM International
+  Conference on Architectural Support for Programming Languages and Operating Systems, Volume 3, ASPLOS 2024,
+  La Jolla, CA, USA, 27 April 2024- 1 May 2024, Rajiv Gupta, Nael B. Abu-Ghazaleh, Madan Musuvathi, and Dan
+  Tsafrir (Eds.). ACM, 301–316. doi:10.1145/3620666.3651369
+Ruifan Chu, Anbang Wang, Xiuxiu Bai, Shuai Liu, and Xiaoshe Dong. 2025. GPU Kernel Optimization Beyond Full
+  Builds: An LLM Framework with Minimal Executable Programs. arXiv:2512.22147 [cs.DC] https://arxiv.
+  org/abs/2512.22147
+Weinan Dai, Hanlin Wu, Qiying Yu, Huan ang Gao, Jiahao Li, Chengquan Jiang, Weiqiang Lou, Yufan Song, Hongli
+ Yu, Jiaze Chen, Wei-Ying Ma, Ya-Qin Zhang, Jingjing Liu, Mingxuan Wang, Xin Liu, and Hao Zhou. 2026. CUDA
+ Agent: Large-Scale Agentic RL for High-Performance CUDA Kernel Generation. arXiv:2602.24286 [cs.LG]
+ https://arxiv.org/abs/2602.24286
+Tri Dao. 2024. FlashAttention-3: Fast and Accurate Attention with Asynchrony and Low-precision. PyTorch Blog.
+  https://pytorch.org/blog/flashattention-3/
+Kris Shengjun Dong, Sahil Modi, Dima Nikiforov, Sana Damani, Edward Lin, Siva Kumar Sastry Hari, and Christos
+  Kozyrakis. 2026. KernelBlaster: Continual Cross-Task CUDA Optimization via Memory-Augmented In-Context
+  Reinforcement Learning. arXiv:2602.14293 [cs.LG] https://arxiv.org/abs/2602.14293
+Alhussein Fawzi, Matej Balog, Aja Huang, Thomas Hubert, Bernardino Romera-Paredes, Mohammadamin Barekatain,
+  Alexander Novikov, Francisco J. R. Ruiz, Julian Schrittwieser, Grzegorz Swirszcz, David Silver, Demis Hassabis,
+  and Pushmeet Kohli. 2022. Discovering faster matrix multiplication algorithms with reinforcement learning. Nature
+  610, 7930 (2022), 47–53. doi:10.1038/s41586-022-05172-4
+Charles Hong, Sahil Bhatia, Alvin Cheung, and Yakun Sophia Shao. 2025. Autocomp: A Powerful and Portable Code
+  Optimizer for Tensor Accelerators. arXiv:2505.18574 [cs.PL] https://arxiv.org/abs/2505.18574
+Qijing Huang, Po-An Tsai, Joel S. Emer, and Angshuman Parashar. 2024. Mind the Gap: Attainable Data Movement
+  and Operational Intensity Bounds for Tensor Algorithms. In 51st ACM/IEEE Annual International Symposium on
+  Computer Architecture, ISCA 2024, Buenos Aires, Argentina, June 29 - July 3, 2024. IEEE, 150–166. doi:10.1109/
+  ISCA59077.2024.00021
+Akshay Krishnamurthy, Keegan Harris, Dylan J. Foster, Cyril Zhang, and Aleksandrs Slivkins. 2024. Can large
+  language models explore in-context? arXiv:2403.15371 [cs.LG] https://arxiv.org/abs/2403.15371
+Robert Tjarko Lange, Qi Sun, Aaditya Prasad, Maxence Faldor, Yujin Tang, and David Ha. 2025. Towards Robust
+  Agentic CUDA Kernel Benchmarking, Verification, and Optimization. arXiv:2509.14279 [cs.SE] https://arxiv.
+  org/abs/2509.14279
+Chris Lattner, Mehdi Amini, Uday Bondhugula, Albert Cohen, Andy Davis, Jacques Pienaar, River Riddle, Tatiana
+  Shpeisman, Nicolas Vasilache, and Oleksandr Zinenko. 2020. MLIR: A Compiler Infrastructure for the End of
+  Moore’s Law. arXiv:2002.11054 [cs.PL] https://arxiv.org/abs/2002.11054
+Hasard Lee. 2023. The Art of Clear Thinking: A Stealth Fighter Pilot’s Timeless Rules for Making Tough Decisions.
+  Harper Business.
+Raymond Li, Loubna Ben Allal, Yangtian Zi, Niklas Muennighoff, Denis Kocetkov, Chenghao Mou, Marc Marone,
+  Christopher Akiki, Jia Li, Jenny Chim, Qian Liu, Evgenii Zheltonozhskii, Terry Yue Zhuo, Thomas Wang, Olivier
+  Dehaene, Mishig Davaadorj, Joel Lamy-Poirier, João Monteiro, Oleh Shliazhko, Nicolas Gontier, Nicholas Meade,
+  Armel Zebaze, Ming-Ho Yee, Logesh Kumar Umapathi, Jian Zhu, Benjamin Lipkin, Muhtasham Oblokulov, Zhiruo
+  Wang, Rudra Murthy, Jason Stillerman, Siva Sankalp Patel, Dmitry Abulkhanov, Marco Zocca, Manan Dey, Zhihan
+  Zhang, Nour Fahmy, Urvashi Bhattacharyya, Wenhao Yu, Swayam Singh, Sasha Luccioni, Paulo Villegas, Maxim
+  Kunakov, Fedor Zhdanov, Manuel Romero, Tony Lee, Nadav Timor, Jennifer Ding, Claire Schlesinger, Hailey
+  Schoelkopf, Jan Ebert, Tri Dao, Mayank Mishra, Alex Gu, Jennifer Robinson, Carolyn Jane Anderson, Brendan
+  Dolan-Gavitt, Danish Contractor, Siva Reddy, Daniel Fried, Dzmitry Bahdanau, Yacine Jernite, Carlos Muñoz
+  Ferrandis, Sean Hughes, Thomas Wolf, Arjun Guha, Leandro von Werra, and Harm de Vries. 2023. StarCoder: may
+  the source be with you! arXiv:2305.06161 [cs.CL] https://arxiv.org/abs/2305.06161
+Xiaoya Li, Xiaofei Sun, Albert Wang, Jiwei Li, and Chris Shum. 2026. CUDA-L1: Improving CUDA Optimization via
+  Contrastive Reinforcement Learning. arXiv:2507.14111 [cs.AI] https://arxiv.org/abs/2507.14111
+
+
+                                                        25
+Yujia Li, David H. Choi, Junyoung Chung, Nate Kushman, Julian Schrittwieser, Rémi Leblond, Tom Eccles, James
+  Keeling, Felix Gimeno, Agustin Dal Lago, Thomas Hubert, Peter Choy, Cyprien de Masson d’Autume, Igor
+  Babuschkin, Xinyun Chen, Po-Sen Huang, Johannes Welbl, Sven Gowal, Alexey Cherepanov, James Molloy,
+  Daniel J. Mankowitz, Esme Sutherland Robson, Pushmeet Kohli, Nando de Freitas, Koray Kavukcuoglu, and
+  Oriol Vinyals. 2022. Competition-level code generation with AlphaCode. Science 378, 6624 (2022), 1092–1097.
+  doi:10.1126/science.abq1158
+Aman Madaan, Niket Tandon, Peter Clark, and Yiming Yang. 2022. Memory-assisted prompt editing to improve GPT-3
+ after deployment. In Proceedings of the 2022 Conference on Empirical Methods in Natural Language Processing,
+ EMNLP 2022, Abu Dhabi, United Arab Emirates, December 7-11, 2022, Yoav Goldberg, Zornitsa Kozareva, and Yue
+ Zhang (Eds.). Association for Computational Linguistics, 2833–2861. doi:10.18653/V1/2022.EMNLP-MAIN.183
+Daniel J. Mankowitz, Andrea Michi, Anton Zhernov, Marco Gelmi, Marco Selvi, Cosmin Paduraru, Edouard Leurent,
+  Shariq Iqbal, Jean-Baptiste Lespiau, Alex Ahern, Thomas Köppe, Kevin Millikin, Stephen Gaffney, Sophie Elster,
+  Jackson Broshear, Chris Gamble, Kieran Milan, Robert Tung, Minjae Hwang, A. Taylan Cemgil, Mohammadamin
+  Barekatain, Yujia Li, Amol Mandhane, Thomas Hubert, Julian Schrittwieser, Demis Hassabis, Pushmeet Kohli,
+  Martin A. Riedmiller, Oriol Vinyals, and David Silver. 2023. Faster sorting algorithms discovered using deep
+  reinforcement learning. Nature 618, 7964 (2023), 257–263. doi:10.1038/s41586-023-06004-9
+Amir Moeini, Jiuqi Wang, Jacob Beck, Ethan Blaser, Shimon Whiteson, Rohan Chandra, and Shangtong Zhang. 2025. A
+ Survey of In-Context Reinforcement Learning. arXiv:2502.07978 [cs.LG] https://arxiv.org/abs/2502.07978
+Giovanni Monea, Antoine Bosselut, Kianté Brantley, and Yoav Artzi. 2025. LLMs Are In-Context Bandit Reinforcement
+  Learners. arXiv:2410.05362 [cs.CL] https://arxiv.org/abs/2410.05362
+NVIDIA. 2024a. CuTe. NVIDIA CUTLASS Documentation. https://docs.nvidia.com/cutlass/latest/
+ media/docs/cpp/cute/index.html
+NVIDIA. 2024b. CUTLASS: CUDA Templates for Linear Algebra Subroutines. https://github.com/NVIDIA/
+ cutlass GitHub repository.
+NVlabs. 2025. SOLAR: Speed of Light Analysis for ML Model Runtime. https://github.com/NVlabs/SOLAR.
+ Accessed: 2026-03-20.
+Anne Ouyang, Simon Guo, Simran Arora, Alex L. Zhang, William Hu, Christopher Ré, and Azalia Mirhoseini. 2025.
+  KernelBench: Can LLMs Write Efficient GPU Kernels? arXiv:2502.10517 [cs.LG] https://arxiv.org/abs/
+  2502.10517
+Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G. Patil, Ion Stoica, and Joseph E. Gonzalez. 2024.
+  MemGPT: Towards LLMs as Operating Systems. arXiv:2310.08560 [cs.AI] https://arxiv.org/abs/2310.
+  08560
+PyTorch Team. 2024. Deep Dive on the Hopper TMA Unit for FP8 GEMMs. PyTorch Blog. https://pytorch.
+  org/blog/hopper-tma-unit/
+Jonathan Ragan-Kelley, Connelly Barnes, Andrew Adams, Sylvain Paris, Frédo Durand, and Saman P. Amarasinghe.
+  2013. Halide: a language and compiler for optimizing parallelism, locality, and recomputation in image processing
+  pipelines. In ACM SIGPLAN Conference on Programming Language Design and Implementation, PLDI ’13, Seattle,
+  WA, USA, June 16-19, 2013, Hans-Juergen Boehm and Cormac Flanagan (Eds.). ACM, 519–530. doi:10.1145/
+  2491956.2462176
+Bernardino Romera-Paredes, Mohammadamin Barekatain, Alexander Novikov, Matej Balog, M. Pawan Kumar, Emilien
+  Dupont, Francisco J. R. Ruiz, Jordan S. Ellenberg, Pengming Wang, Omar Fawzi, Pushmeet Kohli, and Alhussein
+  Fawzi. 2024. Mathematical discoveries from program search with large language models. Nature 625, 7995 (2024),
+  468–475. doi:10.1038/s41586-023-06924-6
+Baptiste Rozière, Jonas Gehring, Fabian Gloeckle, Sten Sootla, Itai Gat, Xiaoqing Ellen Tan, Yossi Adi, Jingyu
+  Liu, Romain Sauvestre, Tal Remez, Jérémy Rapin, Artyom Kozhevnikov, Ivan Evtimov, Joanna Bitton, Manish
+  Bhatt, Cristian Canton Ferrer, Aaron Grattafiori, Wenhan Xiong, Alexandre Défossez, Jade Copet, Faisal Azhar,
+  Hugo Touvron, Louis Martin, Nicolas Usunier, Thomas Scialom, and Gabriel Synnaeve. 2024. Code Llama: Open
+  Foundation Models for Code. arXiv:2308.12950 [cs.CL] https://arxiv.org/abs/2308.12950
+Sakana AI. 2024.    Evolving AI CUDA Engineer.                   Sakana AI Blog.           https://sakana.ai/
+  evolving-ai-cuda-engineer/
+
+
+                                                        26
+Junru Shao, Xiyou Zhou, Siyuan Feng, Bohan Hou, Ruihang Lai, Hongyi Jin, Wuwei Lin, Masahiro Masuda, Cody Hao
+  Yu, and Tianqi Chen. 2022. Tensor Program Optimization with Probabilistic Programs. arXiv:2205.13603 [cs.LG]
+  https://arxiv.org/abs/2205.13603
+Noah Shinn, Federico Cassano, Ashwin Gopinath, Karthik Narasimhan, and Shunyu Yao. 2023. Reflex-
+  ion: language agents with verbal reinforcement learning. In Advances in Neural Information Processing
+ Systems 36: Annual Conference on Neural Information Processing Systems 2023, NeurIPS 2023, New Or-
+  leans, LA, USA, December 10 - 16, 2023, Alice Oh, Tristan Naumann, Amir Globerson, Kate Saenko,
+  Moritz Hardt, and Sergey Levine (Eds.).    http://papers.nips.cc/paper_files/paper/2023/hash/
+ 1b44b878bb782e6954cd888628510e90-Abstract-Conference.html
+Philippe Tillet, Hsiang-Tsung Kung, and David D. Cox. 2019. Triton: an intermediate language and compiler for
+  tiled neural network computations. In Proceedings of the 3rd ACM SIGPLAN International Workshop on Machine
+  Learning and Programming Languages, MAPL@PLDI 2019, Phoenix, AZ, USA, June 22, 2019, Tim Mattson,
+  Abdullah Muzahid, and Armando Solar-Lezama (Eds.). ACM, 10–19. doi:10.1145/3315508.3329973
+Jiuqi Wang, Ethan Blaser, Hadi Daneshmand, and Shangtong Zhang. 2025a. Transformers Can Learn Temporal
+   Difference Methods for In-Context Reinforcement Learning. arXiv:2405.13861 [cs.LG] https://arxiv.org/
+   abs/2405.13861
+Xingyao Wang, Boxuan Li, Yufan Song, Frank F. Xu, Xiangru Tang, Mingchen Zhuge, Jiayi Pan, Yueqi Song,
+  Bowen Li, Jaskirat Singh, Hoang H. Tran, Fuqiang Li, Ren Ma, Mingzhang Zheng, Bill Qian, Yanjun Shao, Niklas
+  Muennighoff, Yizhe Zhang, Binyuan Hui, Junyang Lin, Robert Brennan, Hao Peng, Heng Ji, and Graham Neubig.
+  2025b. OpenHands: An Open Platform for AI Software Developers as Generalist Agents. arXiv:2407.16741 [cs.SE]
+  https://arxiv.org/abs/2407.16741
+Anjiang Wei, Tianran Sun, Yogesh Seenichamy, Hang Song, Anne Ouyang, Azalia Mirhoseini, Ke Wang, and Alex
+ Aiken. 2025. Astra: A Multi-Agent System for GPU Kernel Performance Optimization. arXiv:2509.07506 [cs.DC]
+  https://arxiv.org/abs/2509.07506
+Lucas Wilkinson. 2024.  Introducing Machete, a Mixed-Input GEMM Kernel Optimized for NVIDIA
+  Hopper GPUs.     Red Hat Developer.     https://developers.redhat.com/articles/2024/10/14/
+  introducing-machete-mixed-input-gemm-kernel
+Samuel Williams, Andrew Waterman, and David A. Patterson. 2009. Roofline: an insightful visual performance model
+  for multicore architectures. Commun. ACM 52, 4 (2009), 65–76. doi:10.1145/1498765.1498785
+Less Wright and Adnan Hoque. 2024. Deep Dive on CUTLASS Ping-Pong GEMM Kernel. PyTorch Blog. https:
+  //pytorch.org/blog/cutlass-ping-pong-gemm-kernel/
+John Yang, Carlos E. Jimenez, Alexander Wettig, Kilian Lieret, Shunyu Yao, Karthik Narasimhan, and Ofir Press.
+  2024. SWE-agent: Agent-Computer Interfaces Enable Automated Software Engineering. arXiv:2405.15793 [cs.SE]
+  https://arxiv.org/abs/2405.15793
+Zhihang Yuan, Yuzhang Shang, Yang Zhou, Zhen Dong, Zhe Zhou, Chenhao Xue, Bingzhe Wu, Zhikai Li, Qingyi Gu,
+  Yong Jae Lee, Yan Yan, Beidi Chen, Guangyu Sun, and Kurt Keutzer. 2024. LLM Inference Unveiled: Survey and
+  Roofline Model Insights. arXiv:2402.16363 [cs.CL] https://arxiv.org/abs/2402.16363
+Mert Yuksekgonul, Federico Bianchi, Joseph Boen, Sheng Liu, Zhi Huang, Carlos Guestrin, and James Zou. 2024.
+ TextGrad: Automatic ”Differentiation” via Text. arXiv:2406.07496 [cs.CL] https://arxiv.org/abs/2406.
+ 07496
+Qizheng Zhang, Changran Hu, Shubhangi Upasani, Boyuan Ma, Fenglu Hong, Vamsidhar Kamanuru, Jay Rainton,
+  Chen Wu, Mengmeng Ji, Hanchen Li, Urmish Thakker, James Zou, and Kunle Olukotun. 2026. Agentic Context
+  Engineering: Evolving Contexts for Self-Improving Language Models. arXiv:2510.04618 [cs.LG] https://arxiv.
+  org/abs/2510.04618
+Lianmin Zheng, Chengfan Jia, Minmin Sun, Zhao Wu, Cody Hao Yu, Ameer Haj-Ali, Yida Wang, Jun Yang, Danyang
+  Zhuo, Koushik Sen, Joseph E. Gonzalez, and Ion Stoica. 2020. Ansor: Generating High-Performance Tensor
+  Programs for Deep Learning. In 14th USENIX Symposium on Operating Systems Design and Implementation,
+  OSDI 2020, Virtual Event, November 4-6, 2020. USENIX Association, 863–879. https://www.usenix.org/
+  conference/osdi20/presentation/zheng
+
+
+                                                      27
+     A     Appendix
+     A.1   Full EBNF Grammar for µCUTLASS
+
+     We include the full EBNF grammar used as the reference specification here.
+                                          Listing 1: µCUTLASS DSL grammar (EBNF).
+ 1   (* µCUTLASS DSL Grammar (EBNF) *)
+ 2   (* Clean, unquoted syntax - no string quotes needed except for custom expressions *)
+ 3
+ 4   (* TOP-LEVEL *)
+ 5   start = kernel | pipeline ;
+ 6   kernel = operation , { configuration } , { epilogue } ;
+ 7
+ 8   (* PIPELINES *)
+ 9   pipeline = "pipeline(" , stage , { "," , stage } , ")" ;
+10   stage = transform_stage | kernel_stage ;
+11   kernel_stage = operation , { configuration } , { epilogue } ;
+12   transform_stage = transpose_op ;
+13
+14   (* Transpose with optional dtype conversion:
+15    *   transpose(input, NCL, NLC)                - same dtype
+16    *   transpose(input, NCL, NLC, fp32, fp16)    - fp32 → fp16 conversion
+17    *   transpose(output, NLC, NCL, fp16, fp32)   - fp16 → fp32 conversion
+18    *   transpose(input, NCHW, NHWC)              - 4D layout swap (implemented by flattening HW)
+19    * Dtype conversion is fused with transpose (essentially free)
+20    *)
+21   transpose_op = "transpose(" , TENSOR_REF , "," , LAYOUT_3D , "," , LAYOUT_3D ,
+22                  [ "," , DTYPE , "," , DTYPE ] , ")" ;
+23   TENSOR_REF = "input" | "output" | "weight" ;
+24   (* NOTE: LAYOUT_3D also includes 4D logical layouts (NCHW/NHWC). *)
+25   LAYOUT_3D = "NCL" | "NLC" | "NCHW" | "NHWC" ;
+26
+27   (* OPERATIONS *)
+28   operation = gemm_op | batched_gemm_op | grouped_gemm_op
+29             | conv2d_fprop | conv2d_dgrad | conv2d_wgrad
+30             | conv1d_fprop | depthwise_conv1d | group_conv1d
+31             | conv3d_fprop | conv3d_dgrad | conv3d_wgrad
+32             | depthwise_conv2d | group_conv2d | group_conv3d ;
+33
+34   gemm_op = "gemm()" ;
+35   batched_gemm_op = "batched_gemm()" ;
+36   grouped_gemm_op = "grouped_gemm(" , "expert_count=" , INTEGER , ")" ;
+37
+38   conv2d_fprop = "conv2d_fprop(" , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , ")" ;
+39   conv2d_dgrad = "conv2d_dgrad(" , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , ")" ;
+40   conv2d_wgrad = "conv2d_wgrad(" , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , ")" ;
+41
+42   conv1d_fprop = "conv1d_fprop(" , "kernel_w=" , INTEGER , ")" ;
+43   depthwise_conv1d = "depthwise_conv1d(" , "kernel_w=" , INTEGER , ")" ;
+44   group_conv1d = "group_conv1d(" , "kernel_w=" , INTEGER , "," , "groups=" , INTEGER , ")" ;
+45
+46   conv3d_fprop = "conv3d_fprop(" , "kernel_d=" , INTEGER , "," , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , ")" ;
+47   conv3d_dgrad = "conv3d_dgrad(" , "kernel_d=" , INTEGER , "," , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , ")" ;
+48   conv3d_wgrad = "conv3d_wgrad(" , "kernel_d=" , INTEGER , "," , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , ")" ;
+49
+50   depthwise_conv2d = "depthwise_conv2d(" , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , ")" ;
+51   group_conv2d = "group_conv2d(" , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , "," , "groups=" , INTEGER , ")" ;
+52   group_conv3d = "group_conv3d(" , "kernel_d=" , INTEGER , "," , "kernel_h=" , INTEGER , "," , "kernel_w=" , INTEGER , "," , "
+          groups=" , INTEGER , ")" ;
+53
+54   (* CONFIGURATION - all use unquoted identifiers *)
+55   configuration = dtype_config | layout_config | arch_config | tile_config | stages_config
+56                 | alignment_config | cluster_config | swizzle_config | scheduler_config | scaling_config
+57                 | iterator_config | split_k_config | operand_swap_config ;
+58
+59   dtype_config = ".with_dtype(" , "input=" , DTYPE , "," , "acc=" , DTYPE , "," , "output=" , DTYPE , ")" ;
+60   layout_config = gemm_layout_config | conv_layout_config ;
+61   gemm_layout_config = ".with_layout(" , "A=" , GEMM_LAYOUT , "," , "B=" , GEMM_LAYOUT , "," , "C=" , GEMM_LAYOUT , ")" ;
+62   conv_layout_config = ".with_layout(" , "input=" , CONV_LAYOUT , "," , "filter=" , CONV_LAYOUT , "," , "output=" , CONV_LAYOUT
+          , ")" ;
+63
+64   arch_config = ".with_arch(" , ARCH , ")" ;
+65   tile_config = (".with_tile(" | ".with_threadblockshape(") , "m=" , INTEGER , "," , "n=" , INTEGER , "," , "k=" , INTEGER , ")"
+           ;
+66   stages_config = ".with_stages(" , INTEGER , ")" ;
+67   alignment_config = ".with_alignment(" , "A=" , INTEGER , "," , "B=" , INTEGER , "," , "C=" , INTEGER , ")" ;
+68   cluster_config = ".with_cluster(" , "m=" , INTEGER , "," , "n=" , INTEGER , "," , "k=" , INTEGER , ")" ;
+69   swizzle_config = ".with_swizzle(" , "pattern=" , SWIZZLE , ")" ;
+
+
+
+                                                                     28
+ 70   scheduler_config = ".with_scheduler(" , [ "tile=" , TILE_SCHEDULER ] ,
+ 71                      [ "," , "kernel=" , KERNEL_SCHEDULE ] ,
+ 72                      [ "," , "epilogue=" , EPILOGUE_SCHEDULE ] ,
+ 73                      [ "," , "splits=" , INTEGER ] , ")" ;
+ 74   scaling_config = ".with_scaling(" , "alpha=" , FLOAT , "," , "beta=" , FLOAT , ")" ;
+ 75
+ 76   iterator_config = ".with_iterator(" , ITERATOR , ")" ;
+ 77   split_k_config = ".with_split_k(" , "mode=" , SPLIT_K , "," , "slices=" , INTEGER , ")" ;
+ 78   operand_swap_config = ".with_operand_swap(" , BOOL , ")" ;
+ 79
+ 80   (* EPILOGUE *)
+ 81   epilogue = ">>" , epilogue_op ;
+ 82   epilogue_op = simple_activation | parametric_activation | broadcast_op | fusion_op | custom_op ;
+ 83
+ 84   simple_activation = "relu()" | "gelu()" | "silu()" | "mish()" | "sigmoid()" | "tanh()" | "hardswish()" ;
+ 85
+ 86   parametric_activation = "leaky_relu(" , "alpha=" , FLOAT , ")"
+ 87                         | "elu(" , [ "alpha=" , FLOAT ] , ")"
+ 88               | "clip(" , "min=" , FLOAT , "," , "max=" , FLOAT , ")"
+ 89                         | "clamp(" , "min=" , FLOAT , "," , "max=" , FLOAT , ")" ;
+ 90
+ 91   broadcast_op = "bias()" | "per_channel_scale()" | "per_row_scale()" | "per_col_scale()"
+ 92                | "row_broadcast(" , IDENTIFIER , ")" | "column_broadcast(" , IDENTIFIER , ")" ;
+ 93
+ 94   fusion_op = "scale(" , "alpha=" , FLOAT , ")"
+ 95             | "aux_store(" , IDENTIFIER , ")" | "aux_load(" , IDENTIFIER , ")" ;
+ 96
+ 97   (* Custom requires quotes for free-form expressions *)
+ 98   custom_op = "custom(" , STRING , [ "," , "inputs=" , input_dict ] , ")" ;
+ 99   input_dict = "{" , input_pair , { "," , input_pair } , "}" ;
+100   input_pair = STRING , ":" , STRING ;
+101
+102   (* TERMINALS - unquoted identifiers *)
+103   DTYPE = "fp64" | "float64" | "fp32" | "float32" | "fp16" | "float16"
+104         | "bf16" | "bfloat16" | "tf32"
+105         | "fp8_e4m3" | "e4m3" | "fp8_e5m2" | "e5m2"
+106         | "int8" | "s8" | "int16" | "s16" | "int32" | "s32"
+107         | "uint8" | "u8" | "uint16" | "u16" | "uint32" | "u32" ;
+108
+109   ARCH = "sm_100" | "sm100" | "sm_90a" | "sm90a" | "sm_90" | "sm90"
+110        | "sm_89" | "sm89" | "sm_86" | "sm86" | "sm_80" | "sm80" | "sm_70" | "sm70" ;
+111
+112   GEMM_LAYOUT = "RowMajor" | "ColumnMajor" ;
+113   CONV_LAYOUT = "TensorNHWC" | "TensorNDHWC" ;
+114   SWIZZLE = "Identity1" | "Identity2" | "Identity4" | "Identity8" | "StreamK" ;
+115   TILE_SCHEDULER = "default" | "persistent" | "stream_k" | "streamk" ;
+116   KERNEL_SCHEDULE = "auto" | "cp_async" | "cp_async_cooperative" | "tma" | "tma_cooperative" | "tma_pingpong" ;
+117   EPILOGUE_SCHEDULE = "auto" | "tma" | "tma_cooperative" | "no_smem" ;
+118   ITERATOR = "analytic" | "optimized" | "fixed_channels" | "few_channels" | "fixed_stride_dilation" ;
+119   SPLIT_K = "none" | "serial" | "parallel" ;
+120   BOOL = "true" | "false" ;
+121
+122   INTEGER = DIGIT , { DIGIT } ;
+123   FLOAT = [ "-" ] , INTEGER , [ "." , INTEGER ] ;
+124   STRING = "’" , { ANY_CHAR - "’" } , "’" ;
+125   IDENTIFIER = LETTER , { LETTER | DIGIT | "_" } ;
+126   DIGIT = "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" ;
+127   LETTER = "a" .. "z" | "A" .. "Z" ;
+128
+129   (* CONSTRAINTS (compiler-enforced):
+130    *
+131    * REQUIRED: .with_dtype(), .with_arch(), .with_layout() (GEMM only)
+132    *
+133    * ARCH-GATED:
+134    *   SM70-89: .with_tile(), .with_swizzle(), .with_iterator()
+135    *   SM90+:   .with_threadblockshape(), .with_cluster(), .with_scheduler(), .with_operand_swap()
+136    *   SM80+: bf16 | SM90+: fp8_e4m3, fp8_e5m2
+137    *
+138    * SM90+ CONSTRAINTS (compiler-enforced):
+139    *   1. ALWAYS use sm_90a (not sm_90) - the "a" enables wgmma/warp-specialized features
+140    *      - Applies to ALL schedules: tma, tma_cooperative, cp_async, etc.
+141    *   2. Use .with_threadblockshape() NOT .with_tile() - compiler rejects .with_tile() on SM90+
+142    *   3. TMA alignment: (alignment * element_size) % 16 == 0
+143    *      - fp16/bf16: A/B/C >= 8 (8 * 2 = 16 bytes)
+144    *      - fp32: A/B/C >= 4 (4 * 4 = 16 bytes)
+145    *   4. kernel=tma_cooperative requires epilogue=tma_cooperative (or auto)
+146    *      - Mismatch causes "MMA_TILE_M must divide EPI_TILE_M" error
+147    *   5. Cooperative kernels: tile_m / cluster_m >= 128
+148    *      - Example FAIL: m=128 + cluster_m=2 → per_cta_m=64 < 128
+149    *   6. TMA cooperative REQUIRES explicit .with_stages(2) - compiler rejects missing stages
+150    *      - stages = (228KB - epilogue_smem - 8KB) / per_stage_smem
+
+
+
+                                                                   29
+151    *      - Large fp32 tiles exhaust smem (e.g., 256×128×64 fp32 → only 1 stage)
+152    *      - Fix: add .with_stages(2), use smaller tile, fp16/bf16, or kernel=’tma’
+153    *   7. .with_operand_swap(true) REQUIRES square output (M == N) - runtime check enforced
+154    *      - Uses (A@B)^T = B^T @ A^T identity for zero-overhead layout reinterpretation
+155    *      - Enables RS GMMA variant (lower SMEM) and larger clusters for FP32 GEMM
+156    *      - Column-major [N,M] == Row-major [M,N] only when M == N
+157    *      - Note: FP16/BF16 already use RS GMMA with RowMajor B; operand_swap is FP32-specific benefit
+158    *
+159    * SM90+ GEMM template:
+160    *   gemm().with_dtype(input=fp16, acc=fp32, output=fp16)
+161    *     .with_layout(A=RowMajor, B=ColumnMajor, C=RowMajor).with_arch(sm_90a)
+162    *     .with_threadblockshape(m=256, n=128, k=64).with_alignment(A=8, B=8, C=8)
+163    *     .with_scheduler(kernel=tma_cooperative, epilogue=tma_cooperative)
+164    *
+165    * SM90+ FP32 GEMM with operand swap (square matrices only):
+166    *   gemm().with_dtype(input=fp32, acc=fp32, output=fp32)
+167    *     .with_layout(A=RowMajor, B=RowMajor, C=RowMajor).with_arch(sm_90a)
+168    *     .with_threadblockshape(m=128, n=128, k=32).with_cluster(m=4, n=2, k=1)
+169    *     .with_alignment(A=4, B=4, C=4).with_stages(3).with_operand_swap(true)
+170    *)
+
+
+
+      A.2    Example SOL Report
+
+      We include a sample SOL report for KernelBench Problem 001 (4096×4096 FP32 GEMM) here. The main body uses
+      FP32/TF32 assumptions matching the problem’s declared precision. The FP16 augmentation at the end shows how the
+      bounds tighten when reduced-precision Tensor Cores are assumed, and is used for scheduling and integrity checking.
+                                        Listing 2: SOL report for Problem 001 (4096×4096 FP32 GEMM).
+  1   # Speed-of-Light (SOL) Analysis
+  2
+  3   ## 1. Problem Characterization
+  4   We analyze the reference op: square GEMM
+  5   C = A x B, where A,B,C in R^{NxN}, with N = 4096 and FP32 inputs.
+  6
+  7   ### FLOP count (lower bound)
+  8   For dense GEMM, each output element is a dot product of length N:
+  9   - per C_{ij}: N multiplies + (N-1) adds ~ 2N FLOPs (2 FLOPs per MAC).
+ 10   - total elements: N^2
+ 11
+ 12   Total FLOPs = 2N^3
+ 13
+ 14   Plug in N=4096:
+ 15   - 4096^3 = 68,719,476,736
+ 16   - 2 x 4096^3 = 137,438,953,472
+ 17
+ 18   => Total FLOPs = 1.374e+11 FLOPs
+ 19
+ 20   ### Global memory bytes (best-case lower bound)
+ 21   Best-case DRAM traffic assumes:
+ 22   - A is read once (each element brought from DRAM at least once)
+ 23   - B is read once
+ 24   - C is written once
+ 25   - No extra reads/writes for intermediates (none exist beyond GEMM)
+ 26
+ 27   Each matrix has N^2 elements, FP32 = 4 bytes/element.
+ 28
+ 29   N^2 = 4096^2 = 16,777,216 elements
+ 30   Bytes per matrix: 16,777,216 x 4 = 67,108,864 bytes
+ 31   Total bytes (2 reads + 1 write): 3 x 67,108,864 = 201,326,592 bytes
+ 32
+ 33   => Total bytes = 2.013e+08 bytes (~192 MiB)
+ 34
+ 35   ### Arithmetic intensity
+ 36   AI = FLOPs / Bytes = 1.374e+11 / 2.013e+08 ~ 682.6 FLOPs/byte
+ 37
+ 38   ### TF32 note for FP32 GEMM
+ 39   Inputs are FP32 and this is GEMM. Given the runtime context:
+ 40   - torch.backends.cuda.matmul.allow_tf32: True
+ 41   - torch.get_float32_matmul_precision(): highest
+ 42
+ 43   We assume PyTorch uses TF32 Tensor Cores on H100 (SM90) for matmul.
+ 44   SOL therefore uses TF32 Tensor Core peak throughput.
+ 45
+ 46   ---
+ 47
+ 48   ## 2. Hardware Limits (Clock-aware)
+ 49   GPU: NVIDIA H100 80GB HBM3 (Hopper, SM90)
+ 50
+ 51   Locked application clock:
+ 52   - SM clock: 1500 MHz (locked application clock for benchmarking)
+ 53   - Max SM clock: 1980 MHz
+ 54   - Memory clock: 2619 MHz (max)
+ 55
+ 56   Peak specs (H100 SXM 80GB, at max clocks, dense, no sparsity):
+
+
+
+                                                                              30
+ 57   - TF32 Tensor Core peak: 494.7 TFLOP/s (dense; the 989 TFLOP/s figure
+ 58     is with structured sparsity)
+ 59   - FP16 Tensor Core peak: 989.4 TFLOP/s (dense; 1979 TFLOP/s is sparse)
+ 60   - HBM3 peak bandwidth: 3.35 TB/s = 3350 GB/s
+ 61
+ 62   Clock-scaling (linear with clock ratio):
+ 63
+ 64   SM clock ratio:      1500 / 1980 = 0.7576
+ 65   Effective TF32 peak: 494.7 TFLOP/s x 0.7576 = 374.77 TFLOP/s
+ 66   Effective FP16 peak: 989.4 TFLOP/s x 0.7576 = 749.55 TFLOP/s
+ 67
+ 68   Memory clock ratio: 2619 / 2619 = 1.0
+ 69   Effective bandwidth: 3.35 TB/s x 1.0 = 3.35 TB/s
+ 70
+ 71   => Effective peak TF32:     ~374.77 TFLOP/s
+ 72   => Effective peak FP16:     ~749.55 TFLOP/s
+ 73   => Effective peak bandwidth: ~3.35 TB/s
+ 74
+ 75   ---
+ 76
+ 77   ## 3. Theoretical Minimum Time (TF32)
+ 78
+ 79   Compute-bound time:
+ 80     T_compute = FLOPs / Peak FLOP/s
+ 81               = 1.374e+11 / 374.77e+12
+ 82               = 0.367 ms
+ 83
+ 84   Memory-bound time:
+ 85     T_mem = Bytes / Peak BW
+ 86           = 2.013e+08 / 3.35e+12
+ 87           = 0.060 ms
+ 88
+ 89   SOL = max(T_compute, T_mem) = max(0.367, 0.060) = 0.367 ms
+ 90   Primary bottleneck: Compute-bound.
+ 91
+ 92   ---
+ 93
+ 94   ## 4. Roofline Analysis
+ 95
+ 96   Ridge point = Peak FLOP/s / Peak BW
+ 97               = 374.77e+12 / 3.35e+12
+ 98               = 111.9 FLOPs/byte
+ 99
+100   Kernel AI ~ 682.6 FLOPs/byte >> Ridge ~ 111.9 FLOPs/byte
+101   => Compute-bound region on the roofline plot.
+102
+103   ---
+104
+105   ## 5. Summary
+106   - Operation: FP32 GEMM (assumed TF32 Tensor Cores)
+107   - Total work: 2N^3 = 1.374e+11 FLOPs for N=4096
+108   - Best-case DRAM traffic: 2.013e+08 bytes (~192 MiB)
+109   - Arithmetic intensity: ~682.6 FLOPs/byte
+110   - Clock-aware effective peaks (at 1500 MHz locked clock):
+111     - TF32 compute: ~374.77 TFLOP/s (dense, scaled by 1500/1980)
+112     - HBM bandwidth: ~3.35 TB/s
+113   - Lower-bound times:
+114     - Compute time: ~0.367 ms
+115     - Memory time: ~0.060 ms
+116
+117   => Theoretical minimum execution time (SOL): ~0.367 ms
+118   => Primary bottleneck: Compute throughput
+119
+120   ===================================================================
+121   # FP16 Augmentation
+122   ===================================================================
+123
+124   Precision Assumption:
+125     Kernel casts FP32 data to FP16 on-chip and uses FP16 Tensor Cores
+126     (2x throughput). Inputs, outputs, and weights remain FP32 in DRAM
+127     - memory traffic is unchanged.
+128
+129   - Compute peak: FP16 TC dense (749.55 TFLOP/s at 1500 MHz,
+130                   scaled from 989.4 TFLOP/s at 1980 MHz)
+131   - Memory traffic: FP32 data (4 bytes/element) - NOT halved,
+132                     because inputs/outputs enter and leave DRAM as FP32
+133   - HBM bandwidth: 3350.0 GB/s
+134
+135   Work Estimates:
+136   - Total FLOPs:        1.3744e+11 (unchanged)
+137   - Total bytes (FP32): 2.0133e+08 (unchanged from TF32 SOL)
+138
+139   Theoretical Minimum Times:
+140                 TF32 (dense)   FP16 (dense)
+141     Peak        374.77         749.55         TFLOP/s
+142     Compute     0.3667 ms      0.1834 ms
+143     Memory      0.0601 ms      0.0601 ms
+144     SOL         0.3670 ms      0.1834 ms
+145     Bottleneck compute         compute
+146
+147   FP16/TF32 ratio: 0.500x (pure 2x compute speedup; memory-bound
+148   unchanged because DRAM I/O remains FP32)
+
+
+
+
+                                                                               31
+149
+150   ===================================================================
+151   # Structured JSON Output
+152   ===================================================================
+153
+154   {
+155       "problem_id": "001",
+156       "timestamp": "2026-01-27 19:22:15",
+157       "total_flops": 137438953472,
+158       "total_bytes": 201326592,
+159       "theoretical_runtime_ms": 0.367,
+160       "sm_clock_mhz": 1500.0,
+161       "peak_type": "TF32 TC (dense)",
+162       "peak_tflops_effective": 374.77,
+163       "theoretical_runtime_ms_fp16": 0.1834,
+164       "fp16_peak_tflops_effective": 749.55,
+165       "fp16_note": "FP16 compute (2x TC throughput), FP32 memory (inputs/outputs/weights stay FP32 at DRAM boundary)",
+166       "details": {
+167         "full_analysis": "<see TF32 markdown report above>"
+168       }
+169   }
+
+
+
+
+      A.3      KernelBench LLM-Relevant Problem Subset
+
+      Included KernelBench IDs (Levels 1–3). L1: 1, 2, 3, 4, 6, 7, 8, 9, 16, 17, 18, 21, 22, 23, 25, 26, 36, 40, 47, 48, 67,
+      76, 86, 87, 88, 89, 90, 91, 92, 95, 97.
+      L2: 9, 28, 29, 37, 40, 41, 53, 56, 59, 62, 63, 66, 70, 76, 81, 86, 88, 94, 97, 99.
+      L3: 1, 2, 3, 43, 44, 48, 49, 50.
+
+
+
+
+                                                                                32
+                  Table 5: KernelBench problems in our LLM-relevant subset (Levels 1–3).
+Level ID Rationale for inclusion
+ L1     1   Basic GEMM baseline.
+ L1     2   LLM-like GEMM shapes (e.g., M=2048, K=8192, N=4096).
+ L1     3   Batched matmul (BMM) used in attention score/value products.
+ L1     4   Matrix–vector multiply representative of single-token decode.
+ L1     6   Matmul with large K (common in MLP projections).
+ L1     7   Matmul with small K (e.g., attention head dimension).
+ L1     8   Irregular shapes (non power-of-2) that occur in practice.
+ L1     9   Tall-skinny matmul (prefill with long sequences).
+ L1    16   Transposed-A layout variant common in GEMM calls.
+ L1    17   Transposed-B layout variant common for weight matrices.
+ L1    18   Both operands transposed (layout coverage).
+ L1    21   Sigmoid for gating patterns (e.g., GLU-style gates).
+ L1    22   Tanh used in some gating/activation variants.
+ L1    23   Softmax (core attention primitive).
+ L1    25   SiLU/Swish (dominant MLP activation in many modern LLMs).
+ L1    26   GELU (used in GPT-2/BERT and some contemporary models).
+ L1    36   RMSNorm (dominant normalization in modern decoder LLMs).
+ L1    40   LayerNorm (still used in many transformer variants).
+ L1    47   Sum reduction used inside normalization and statistics.
+ L1    48   Mean reduction used inside LayerNorm and statistics.
+ L1    67   1D convolution used in SSM/long-conv text models.
+ L1    76   Dilated/strided 1D conv variant for hierarchical SSM designs.
+ L1    86   Depthwise-separable conv (efficient channel-wise processing).
+ L1    87   Pointwise conv (channel mixing / fusion proxy).
+ L1    88   Fast GELU approximation (common fused activation variant).
+ L1    89   Cumsum (prefix-scan) used in SSM/linear-attention recurrences.
+ L1    90   Cumprod used in some state-space dynamics.
+ L1    91   Exclusive cumsum variant (scan coverage).
+ L1    92   Reverse cumsum variant (reverse-time scan coverage).
+ L1    95   Cross-entropy loss (standard LLM training objective).
+ L1    97   Scaled dot-product attention (maps to FlashAttention in practice).
+ L2     9   Fused matmul + elementwise (proxy for epilogue and MLP fusions).
+ L2    28   BMM fusion representative of multi-head attention dataflow.
+ L2    29   Fused linear + activation (MLP fusion pattern).
+ L2    37   Fused linear + normalization (proxy for norm-adjacent fusions).
+ L2    40   Fused linear + residual add (transformer block core pattern).
+ L2    41   GEMM + multi-activation fusion (MLP epilogue diversity).
+ L2    53   GEMM + activation fusion (covers activation/scaling variants).
+ L2    56   Matmul + gating + reduction (proxy for gated aggregation patterns).
+ L2    59   Matmul + SiLU/Swish + scaling (common MLP fusion).
+ L2    62   Matmul + normalization + activation (fused post-linear processing).
+ L2    63   GEMM + ReLU + divide (activation + scaling fusion).
+ L2    66   Attention-like fusion with dropout (training attention pattern).
+ L2    70   GEMM + sigmoid gate + residual add (SwiGLU-like gating proxy).
+ L2    76   GEMM + bias add + ReLU (classic epilogue fusion).
+ L2    81   Complex epilogue fusion with Swish (stress fused elementwise).
+ L2    86   Matmul + divide + GELU (MLP fusion with scaling).
+ L2    88   SwiGLU-like gated fusion (common LLM MLP pattern proxy).
+ L2    94   Expert MLP proxy: GEMM + bias/activation + normalization.
+ L2    97   Matmul + bias + norm + Swish (fused post-linear processing).
+ L2    99   Attention-like fusion (matmul + GELU + softmax).
+ L3     1   MLP (basic feedforward block).
+ L3     2   Shallow wide MLP (LLM FFN-like width).
+ L3     3   Deep narrow MLP (depth/width trade-off).
+ L3    43   Causal attention block (core decoder attention).
+ L3    44   Full GPT block (attention + FFN).
+ L3    48   Mamba SSM block (emerging text SSM architecture).
+ L3    49   Mamba SSM with state output (streaming/stateful variant).
+ L3    50   ReLU self-attention variant (alternative attention formulation).
+
+
+
+
+                                                                   33
+

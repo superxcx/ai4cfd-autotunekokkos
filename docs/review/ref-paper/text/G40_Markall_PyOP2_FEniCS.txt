@@ -1,0 +1,618 @@
+ Performance-Portable Finite Element Assembly
+          Using PyOP2 and FEniCS
+
+        Graham R. Markall1 , Florian Rathgeber1 , Lawrence Mitchell2 ,
+    Nicolas Loriant1 , Carlo Bertolli3 , David A. Ham1 , and Paul H.J. Kelly1
+                             1
+                            Imperial College London, UK
+                         2
+                         EPCC, University of Edinburgh, UK
+                    3
+                      IBM T.J. Watson Research Center, NY, USA
+
+
+
+       Abstract. We describe a toolchain that provides a fully automated com-
+       pilation pathway from a ﬁnite element domain-speciﬁc language to low-
+       level code for multicore and GPGPU platforms. We demonstrate that
+       the generated code exceeds the performance of the best available alterna-
+       tives, without requiring manual tuning or modiﬁcation of the generated
+       code. The toolchain can easily be integrated with existing ﬁnite element
+       solvers, providing a means to add performance portable methods without
+       having to rebuild an entire complex implementation from scratch.
+
+
+1    Introduction
+
+FEniCS [1] is a toolchain that is widely used by scientists and engineers for devel-
+oping ﬁnite element models. The models are speciﬁed in the Uniﬁed Form Lan-
+guage (UFL), a domain-speciﬁc language for writing ﬁnite element variational
+forms. UFL forms are translated into C++ code conforming to the Uniﬁed Form-
+Assembly Code (UFC) speciﬁcation by the FEniCS Form Compiler (FFC), then
+just-in-time (JIT) compiled and linked back into the DOLFIN ﬁnite element li-
+brary, where they are executed. This mechanism provides rapid prototyping and
+development of ﬁnite element solvers that execute with high performance on
+CPU architectures, but does not presently provide performance-portable code
+for accelerators and heterogeneous architectures. Given the current prevalence
+of multi- and many-core architectures, it is desirable to ﬁnd an alternative inter-
+mediate representation that provides good performance on these architectures.
+We propose PyOP2 as a suitable representation for this purpose.
+   PyOP2 [2] is a framework for performance-portable parallel computations on
+unstructured meshes. PyOP2 code consists of data declarations to identify the
+entities of a mesh, and kernels, which deﬁne a portion of code that is executed
+for every mesh entity. Finite element computations consist of executing the same
+assembly function for every element of a mesh and naturally ﬁt into the PyOP2
+model.
+   We have extended the FEniCS Form Compiler (FFC) to be able to generate
+PyOP2 kernels instead of UFC code. The software stack that performs the trans-
+lation from UFL forms to target-speciﬁc code is shown in Figure 1. The UFL
+
+J.M. Kunkel, T. Ludwig, and H.W. Meuer (Eds.): ISC 2013, LNCS 7905, pp. 279–289, 2013.
+c Springer-Verlag Berlin Heidelberg 2013
+280    G.R. Markall et al.
+
+library performs preprocessing of the variational forms which are then translated
+into PyOP2 kernels. These local assembly kernels are further translated into a
+target-speciﬁc implementation and are scheduled accordingly by the PyOP2 run-
+time when parallel loops are executed. PyOP2 organizes the data structures such
+that the required data is passed to each invocation of the assembly kernel.
+
+
+                       Unified Form Language (UFL)
+                                     Problem definition in finite ele-
+                                     ment weak form
+                       FEniCS Form Compiler (FFC)
+                                     Local assembly kernels and data
+                                     dependencies
+                      PyOP2 high-level interface (API)
+                                     Parallel loops over kernels with
+                                     access descriptors
+                    runtime code generation/scheduling
+                                                   Explicitly parallel hardware-
+                                                   specific implementation
+               CPU (+MPI)     GPU (+MPI)         Future arch.
+
+
+                  Fig. 1. Overview of the UFL/PyOP2 tool chain
+
+
+   To demonstrate the performance-portability achieved by the toolchain, a single-
+source implementation of a ﬁnite element solver for an advection-diﬀusion prob-
+lem has been benchmarked on CPU and GPU targets and compared against a
+DOLFIN implementation of the same problem. The generated implementation
+has been integrated into Fluidity [3], a computational ﬂuid dynamics package
+written in Fortran 90, which demonstrates how the toolchain can be integrated
+into existing complex ﬁnite element codes.
+   The work in this paper builds on our preliminary experimental work presented
+in [2], which showed the feasibility of generating code for multiple platforms from
+the UFL source, by demonstrating the C and CUDA backends with structured
+meshes. The speciﬁc contributions of this paper are:
+
+ – We present experimental results using the toolchain’s CUDA, OpenMP and
+   MPI backends using unstructured meshes, which provide a much more rep-
+   resentative benchmark than in our previous work.
+ – We demonstrate that the performance provided by the toolchain exceeds the
+   best available alternatives by benchmarking an advection-diﬀusion problem
+   using our toolchain, the FEniCS toolchain, and Fluidity’s built-in advection-
+   diﬀusion solver.
+
+We begin by brieﬂy introducing the computations performed in implementations
+of the ﬁnite element method in Section 2, then describe in detail the abstraction
+    Performance-Portable Finite Element Assembly Using PyOP2 and FEniCS        281
+
+layers in Section 3. We give an exposition of the experiments performed using
+this framework in Section 4. We discuss related work in Section 5 and conclude
+in Section 6.
+
+
+2     The Finite Element Method
+
+A partial diﬀerential equation has the general form:
+
+                                    L(u) = q                                   (1)
+In order to solve this equation with the ﬁnite element method, the weak form
+of the equation is derived by multiplying both sides by a test function v and
+replacing the exact solution u with the numerical solution uδ , then integrating
+over the entire domain [4]. This gives:
+                                          
+                              vL(uδ ) dX =    vq dX                          (2)
+                            Ω                  Ω
+
+The discretized solution u is represented as a combination of a ﬁnite num-
+                            δ
+
+ber of basis functions that span the computational domain. The choice of basis
+functions aﬀects the accuracy and stability of the computed solution, and the
+optimal choice varies depending on the equation being solved. It is common for
+ﬁnite element solvers to only implement a small set of diﬀerent types of basis
+functions.
+   The computational domain is divided up into the elements that form the
+mesh. For each element, integrals are evaluated to produce a local matrix and
+vector. Terms from the local matrix and vector are added to form a sparse global
+matrix and vector that are indexed by the global degrees of freedom (i, j and k
+in the diagram). After all elements have been assembled, the global matrix and
+vector form a linear system of equations to be solved. An overview of the ﬂow
+of data in this process is given in Figure 2.
+   In practice, the system of linear equations is usually solved using an iterative
+method, such as the Conjugate Gradient or GMRES method. Most ﬁnite element
+programs rely on an external library such as PETSc [5] for this purpose.
+
+
+3     Multilayered Abstractions for PDEs
+
+3.1    The Uniﬁed Form Language
+
+UFL is an embedded Domain-Speciﬁc Language (eDSL) implemented as a
+Python library, which allows the weak forms of PDEs to be expressed in near-
+mathematical notation. The library performs preprocessing and (if necessary)
+automatic diﬀerentiation of the forms in order to convert them into tensor con-
+tractions on the basis functions and coeﬃcients. A tensor contraction expression
+has a simple correspondence to a loop nest that iterates over the indices in the
+expression, and can be algorithmically generated. The automatic generation of
+282     G.R. Markall et al.
+
+
+                                                  i
+                                                      e
+                                                  j                   k
+                          i   j       k
+                                                             
+                                                  vL(u)dX =           vqdX
+                                              Ω                   Ω
+                     i                                                       i
+                     j                                                       j
+                                                      Me          be
+                     k                                                       k
+                                                      Mx = b
+
+
+Fig. 2. Computations in the ﬁnite element solution of a partial diﬀerential equation
+(PDE). A local matrix and vector are produced for every mesh element, and their
+terms are added into the global matrix and vector. The global matrix and vector form
+a system of linear equations.
+
+
+low-level code facilitates rapid development and allows generation of variants
+that provide hardware-aware performance. Examples of the diﬀerent represen-
+tations include the quadrature- and tensor-representations available in FFC [6]
+and the symbolic factorisation used in Excafé [7].
+   In order to exemplify UFL, we will consider the Helmholtz equation (3) and
+its weak form (4):
+
+
+                                          ∇2 u + λu = −f                         (3)
+                                                     
+                                  ∇v · ∇u − λvu dX =     vf dX                   (4)
+                              Ω                                       Ω
+
+The UFL code for expressing this weak form is given in Figure 3. In the example,
+the basis functions are chosen as order 1 Lagrange functions, but a wide range
+of basis functions are available in UFL. As can be seen from the example, the
+use of UFL code does not prescribe any data structures or algorithms used to
+evaluate the forms - it provides the user with the means to declare the forms to be
+evaluated. This enables code transformations to be made that optimize the code
+for a speciﬁc architecture - for example, data layouts that attempt to maximize
+coalescing of memory accesses on GPUs can be used, and the evaluation kernel
+can be generated with code that stages unstructured data into shared memory
+in order to maximize performance.
+   A translation of the left-hand side of the weak form of the Helmholtz equation
+(a in Figure 3) into a local assembly kernel is shown in Figure 4. This kernel is
+executed for every element in the mesh to produce the local matrices which are
+returned in A, which is a fully-parallel loop.
+  Performance-Portable Finite Element Assembly Using PyOP2 and FEniCS             283
+
+
+                P = FiniteElement("Lagrange", "triangle", 1)
+                v = TestFunction(P)
+                u = TrialFunction(P)
+                f = Coefficient(P)
+
+                a = ( dot(grad(v),grad(u)) - lambda*v*u )*dx
+                L = v*f*dx
+Fig. 3. The weak form of the Helmholtz equation written in UFL, discretized with
+order 1 Lagrange basis functions on a triangular mesh
+
+
+
+  void helmholtz ( double A [3][3] ,
+                      double x [3][2]) {
+    for ( uint j = 0; j < 3; j ++)
+      for ( uint k = 0; k < 3; k ++)
+        for ( uint ip = 0; ip < 3; ip ++)
+           for ( uint d = 0; d < 2; d ++)
+             A [ j ][ k ] +=
+               ( dCG1 [ d ][ ip ][ j ]* dCG1 [ d ][ ip ][ k ]
+               - lambda * CG1 [ ip ][ j ]* CG1 [ ip ][ k ])
+               * W [ ip ]* detJ ;
+  }
+
+Fig. 4. The local element kernel helmholtz for assembling a Helmholtz matrix, omit-
+ting the declaration of ﬁnite element linear basis functions CG1 and their derivatives
+dCG1, quadrature weights W and the computation of the Jacobian determinant detJ
+from the local coordinates x for brevity
+
+
+3.2   The PyOP2 Framework
+PyOP2 is an implementation of the OP2 paradigm for parallel unstructured
+mesh applications [8]. Unstructured meshes are a popular and eﬃcient choice
+for computational science and engineering applications on complex geometries.
+Unlike structured meshes, the mesh topology is deﬁned through explicit con-
+nectivity information between entities of the mesh. Finite element methods are
+commonly used with unstructured meshes to resolve complex geometries with a
+high level of accuracy.
+
+Data Model. PyOP2 allows the deﬁnition of mesh data structures using prim-
+itives provided as part of the API, where the user is freed - in fact prevented
+- from having to deﬁne the low-level representation of this data. Mesh entities
+are represented as sets and connectivity relationships between the sets, called
+mappings. For the unstructured two-dimensional triangular mesh in Figure 5,
+vertex and cell entities are declared in PyOP2 as:
+284     G.R. Markall et al.
+
+                                          1
+                                                  3
+                              0       0       1           6
+                                          2       3   5
+                                      2           5       8 8
+                                              4           7
+                                  4               6   7
+
+
+       Fig. 5. An unstructured mesh consisting of nine vertices and nine cells
+
+
+ncells = 9
+nvertices = 9
+cells = op2 . Set ( ncells )
+vertices = op2 . Set ( nvertices )
+
+The connectivity between cells and vertices is given by a mapping associating
+three incident vertices with any cell:
+map_data = [ [0 ,1 ,2] , [1 ,3 ,2] , ...]
+cell_vertex = op2 . Map ( cells , vertices , 3 , map_data )
+
+Mesh data in OP2 is associated with a set. The coordinate ﬁeld deﬁned on the
+set of vertices uses two ﬂoats to represent the coordinates of each vertex:
+coord_data = [ [0. ,0.] , [.5 ,.5] , [.5 , -.25] , ... ]
+coords = op2 . Dat ( vertices , 2 , coord_data , float )
+
+
+Execution Model. Computations are speciﬁed as kernels that are executed in
+parallel for all elements of a given set, which we refer to as the iteration set. The
+order in which set elements are visited is determined by the PyOP2 runtime and
+cannot be speciﬁed by the user. This allows the runtime system freedom in the
+scheduling of the execution.
+   A kernel deﬁnes computations for a single element of the iteration set. The
+following example kernel launched over the set of cells computes the coordinates
+of the midpoint m of each cell given the coordinates x of its incident vertices:
+midpoint = op2 . Kernel ( """
+void midpoint ( double m [2] , double * x [2]) {
+  m [0] = ( x [0][0] + x [1][0] + x [2][0]) / 3.0;
+  m [1] = ( x [0][1] + x [1][1] + x [2][1]) / 3.0;
+}
+""" , " midpoint " )
+
+Note that the kernel code is a multi-line string with the kernel deﬁnition in C.
+Support for kernel declarations in a subset of Python is ongoing work.
+  In a parallel loop the kernel is called for each element of the iteration set
+with the appropriate input data passed in. Data deﬁned on the iteration set is
+    Performance-Portable Finite Element Assembly Using PyOP2 and FEniCS        285
+
+accessed directly, whereas data deﬁned on another set is accessed indirectly via
+a mapping.
+   Our midpoint computation kernel requires two arguments: the midpoint of the
+cell, and the vector of vertex coordinates. The midpoint dataset can be deﬁned
+as two ﬂoats per cell:
+midpoints = op2 . Dat ( cells , 2 , [0.]*2* ncells , float )
+The following parallel loop executes the midpoint kernel over the iteration set
+cells with midpoints as a directly accessed argument via the identity map and
+coords indirectly accessed via the cell_vertex mapping. Access descriptors spec-
+ify the arguments as write-only and read-only respectively.
+op2 . par_loop ( midpoint , cells ,
+                   midpoints ( op2 . IdentityMap , op2 . WRITE ) ,
+                   coords ( cell_vertex , op2 . READ ) )
+
+Implementation. PyOP2 provides an API for the implementation of target-
+speciﬁc backends. At present, backends for sequential C code, C with OpenMP,
+and CUDA code are fully supported. An OpenCL backend is a work-in-progress
+at the time of writing. PyOP2 also supports MPI with the sequential backend,
+and overlaps communication and computation where possible. MPI with other
+backends is also in progress.
+   The runtime system is responsible for the eﬃcient scheduling of kernels and
+marshalling/staging data for each iteration of the set. Prior to kernel invocation,
+a plan for its execution is generated. A plan consists of a set of partitions and
+a renumbering of the maps used to access datasets so that they can be staged
+into shared memory. The partitions are appropriately sized so that they can ﬁt
+within a certain level of the cache hierarchy - for example, the shared memory
+in CUDA. During execution, the data is staged into shared memory before the
+user’s kernel is invoked for all the set elements in the partition. The partitions
+are colored so that adjacent partitions have diﬀerent colors in order to avoid
+race conditions. Coloring is also done within a partition, in order to prevent
+interference between the threads executing on a partition.
+   In common with most ﬁnite element toolchains, PyOP2 does not perform
+linear algebra operations natively but makes use of a linear algebra library. An
+API for interfaces to linear algebra libraries is provided. At present, PETSc [5]
+and CUSP [9] are supported.
+
+
+4     Experiments
+In order to demonstrate the performance portability of the UFL-FFC-PyOP2
+toolchain, we benchmark an implementation of an advection-diﬀusion solver. The
+entire code that is required to solve the advection-diﬀusion equation is given in
+Figure 6. This test problem models the movement of a tracer species through a
+simulation velocity ﬁeld over time, accounting for both how the tracer is carried
+by the ﬂow (advection) and how it becomes dispersed over time (diﬀusion).
+286     G.R. Markall et al.
+
+The speciﬁed variational forms implement a ﬁnite element spatial discretisation,
+with an Euler method for advancing the advection term in time and a Theta
+scheme for the diﬀusion term.
+   The toolchain-generated code is tested with the sequential, CUDA, MPI and
+OpenMP backends. We also benchmark DOLFIN, as it is known to generate
+performant CPU codes and can run in parallel using MPI, and Fluidity’s built-
+in advection-diﬀusion solver, which also supports MPI parallelism. In order
+to demonstrate integration of the toolchain into existing ﬁnite element codes
+with little overhead and interoperation with the existing data structures, our
+toolchain-generated code is run from within Fluidity. It runs in an embed-
+ded Python interpreter via a thin interface layer that wraps Fluidity’s native
+data structures in NumPy arrays which are suitable for initialising PyOP2 data
+structures.
+   Experiments were performed on a machine with 2 6-core Intel Xeon X5650
+(Westmere-EP, 2.66GHz with 12MB of L3 cache) with 16GB of RAM and a Tesla
+M2050 GPU. Software used included RHEL6.3, the CUDA toolkit version 5.0.35
+for the CUDA code and the Intel compiler version 11.1.073 for the CPU code.
+PETSc 3.3 was used for linear algebra with Fluidity, DOLFIN, and PyOP2 on
+CPU, and CUSP 0.3.1 was used with the CUDA backend. All meshes are fully
+unstructured and are numbered using a Hilbert space-ﬁlling curve numbering to
+improve locality.
+   Table 1 shows the execution times for each implementation and mesh. The
+speedup relative to the sequential Fluidity implementation is given in Figure
+7. It can be seen that the PyOP2 generated code compares favourably with
+the DOLFIN and Fluidity implementations running on 12 cores. The MPI and
+CUDA implementations exceed the performance of DOLFIN and Fluidity for the
+largest mesh sizes. Note that the simulation speed is constrained by the available
+bandwidth rather than computational throughput of the target machines.
+
+t = state . scalar_fields [ " Tracer " ]
+u = state . vector_fields [ " Velocity " ]
+
+p = TrialFunction ( t )
+q = TestFunction ( t )
+
+M = p * q * dx
+D =M -0.5* d
+
+adv_rhs = ( q * t + dt * dot ( grad ( q ) ,u ) * t ) * dx
+d = - dt * diffusivity * dot ( grad ( q ) , grad ( p ) ) * dx
+diff_rhs = action ( M +0.5* d , t )
+
+solve ( M == adv_rhs , t )
+solve ( D == diff_rhs , t )
+
+Fig. 6. Advection-diﬀusion UFL implementation. The advection and diﬀusion terms
+are split, with advection solved ﬁrst.
+    Performance-Portable Finite Element Assembly Using PyOP2 and FEniCS          287
+
+
+Table 1. Execution times of each version of the solver and each mesh size. Mesh sizes
+are speciﬁed as the number of elements. Times given in seconds.
+
+         Mesh Fluidity PyOP2 Dolﬁn Dolﬁn Fluidity PyOP2 PyOP2 PyOP2
+                        Seq   Seq MPI MPI CUDA MPI OpenMP
+        201712 121.0    46.0 50.2 7.6      16.1    8.2   11.8  15.1
+        252013 147.8    55.0 59.2 9.0      19.4    8.8   14.3  20.2
+        302618 181.0    63.3 73.9 12.0     23.0    16.   16.1  22.1
+        353054 202.3    75.5 79.6 13.8     26.4    18.2  16.4  26.9
+        402863 231.4    85.3 98.3 17.5     30.8    20.4  21.6  27.6
+        454182 263.4    95.3 144.9 26.7    36.2    27.6  22.7  36.6
+        503852 291.5 108.5 150.1 37.3      39.3    28.8  30.1  45.1
+        553962 321.2 118.5 128.6 30.2      45.0    32.1  32.2  46.4
+        604454 362.4 128.6 238.9 59.6      50.5    36.7  35.5  48.9
+        655224 394.2 148.3 276.0 70.2      55.6    38.8  44.2  63.4
+        705120 413.1 151.4 172.2 40.6      62.2    32.8  42.7  56.5
+        755413 440.6 163.9 199.5 52.1      67.3    36.9  45.6  68.1
+        806110 469.3 177.3 239.9 67.2      71.0    43.5  53.1  75.0
+
+
+5     Related Work
+
+The OP2 C/Fortran implementation [8] shares many design decisions with
+PyOP2. The main diﬀerence between these implementations is that OP2 uses
+static code translation to generate the kernels whereas PyOP2 uses just-in-time
+code generation. OP2 is being used to port the Rolls-Royce HYDRA CFD code,
+a Fortran 77 application, such that it can exploit clusters of GPUs and multicore
+CPUs.
+   The DOLFIN Problem Solving Environment (PSE) [10,1] provides an envi-
+ronment for the rapid development of ﬁnite element solvers from within Python.
+Portions of the toolchain used by DOLFIN are used in our work, in particular
+UFL and FFC. However, the branch of FFC used in this work supports the gen-
+eration of PyOP2 code, as well as code that conforms to the UFC speciﬁcation
+required by DOLFIN. Parallel execution using MPI and OpenMP is supported
+by DOLFIN, but GPU architectures are not presently supported for ﬁnite ele-
+ment assembly.
+   Nektar++ [11] is a C++ library for implementing ﬁnite element methods that
+allows one of several diﬀerent assembly algorithms to be chosen from. The key
+insight of experimental work done with Nektar++ is that the optimal choice of
+algorithm, even on the same machine, varies depending on the problem parame-
+ters [12]. Nektar++ currently targets only CPU architectures. However, it may
+be expected that the optimal implementation for a given set of parameters will
+vary with the target architecture.
+   Liszt [13] is a DSL for unstructured mesh applications that is embedded in
+Scala. From the programmer’s point of view, Liszt diﬀers from PyOP2 in making
+a distinction between diﬀerent classes of mesh entities. Cells, edges, vertices
+etc. have distinct types, whereas in PyOP2 all mesh entities are represented as
+288     G.R. Markall et al.
+
+
+          18
+          16
+          14
+          12
+          10
+           8
+           6
+           4
+           2
+           0
+               20
+
+               25
+
+               30
+
+               35
+
+               40
+
+               45
+
+               50
+
+               55
+
+               60
+
+               65
+
+               70
+
+               75
+
+               80
+
+               85
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+
+                 00
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+
+                   00
+                                    Number of Elements
+
+                         Fluidity MPI
+                        DOLFIN MPI                       PyOP2 OpenMP
+                    DOLFIN Sequential                        PyOP2 MPI
+                     PyOP2 Sequential                      PyOP2 CUDA
+
+
+Fig. 7. Speedup of each implementation relative to the Fluidity sequential implemen-
+tation, which is chosen as a baseline because it is the slowest. All executions (apart
+from DOLFIN and PyOP2 Sequential) running on 12 cores.
+
+
+sets. Liszt has been used to implement solvers for the Euler, Navier-Stokes and
+Shallow Water equations, and a ﬁnite element solver for the Laplace equation.
+
+6     Conclusions and Further Work
+The toolchain we have presented allows the generation of performance-portable
+ﬁnite element solvers from a single UFL source. Since the input language is the
+same as that used by the DOLFIN solver from the FEniCS toolchain, a wide
+range of ﬁnite element models can be run with high performance on the CPU
+and GPU architectures supported by PyOP2.
+   The power of the code generation approach is that it allows us to explore
+alternative code generation schemes. We plan to look at hybrid CPU/GPU ex-
+ecution, improved communication overlap, intra-kernel vectorization and warp-
+wide parallelization, and variants of local vs. global assembly. The key in each
+case is to adapt the implementation to the application context and the hardware
+capabilities.
+
+Acknowledgments. The authors acknowledge contributions to the OP2 project
+from Mike Giles, Gihan Mudalige and Istvan Reguly at the University of Oxford,
+Leigh Lapworth, Yoon Ho and David Radford at Rolls-Royce, Adam Betts at
+Imperial College London, Jamil Appa and Pierre Moinier at BAE Systems, Tom
+Bradley at NVIDIA and Nick Hills at the University of Surrey.
+  Performance-Portable Finite Element Assembly Using PyOP2 and FEniCS                 289
+
+   This research is partly funded by EPSRC (EP/I00677X/1, EP/I006079/1),
+APOS (EU FP7 Project ID 277481) and NERC (DTG NE/G523512/1, NE/
+I021098/1).
+
+
+References
+ 1. Logg, A., Mardal, K.-A., Wells, G.N.: Automated Solution of Diﬀerential Equations
+    by the Finite Element Method. Springer (2012)
+ 2. Rathgeber, F., Markall, G.R., Mitchell, L., Loriant, N., Ham, D.A., Bertolli, C.,
+    Kelly, P.H.J.: PyOP2: A High-Level Framework for Performance-Portable Simula-
+    tions on Unstructured Meshes. In: WOLFHPC 2012: Workshop on Languages for
+    High-Performance Computing at SC 2012 (November 2012)
+ 3. Applied Modelling and Computation Group Department of Earth Science and
+    Engineering, South Kensington Campus, Imperial College London, London, SW7
+    2AZ, UK: Fluidity Manual. Version 4.0-release edn. (November 2010)
+ 4. Karniadakis, G.E., Sherwin, S.J.: Spectral/hp Element Methods for Computational
+    Fluid Dynamics, 2nd edn. Oxford University Press (2005)
+ 5. Balay, S., Brown, J., Buschelman, K., Eijkhout, V., Gropp, W.D., Kaushik, D.,
+    Knepley, M.G., McInnes, L.C., Smith, B.F., Zhang, H.: PETSc users manual. Tech-
+    nical Report ANL-95/11 - Revision 3.3, Argonne National Laboratory (2012)
+ 6. Kirby, R.C., Logg, A.: A compiler for variational forms. ACM Transactions on
+    Mathematical Software 32(3), 417–444 (2006)
+ 7. Russell, F.: An Active-Library Based Investigation into the Performance Optimi-
+    sation of Linear Algebra and the Finite Element Method. PhD thesis, Imperial
+    College London (June 2011)
+ 8. Mudalige, G.R., Giles, M.B., Spencer, B., Bertolli, C., Reguly, I.Z.: Designing OP2
+    for GPU Architectures. Journal of Parallel and Distributed Computing (2012)
+    (in press)
+ 9. Bell, N., Garland, M.: Cusp: Generic parallel algorithms for sparse matrix and
+    graph computations, Version 0.3.0 (2012)
+10. Logg, A., Wells, G.N.: Dolﬁn: Automated ﬁnite element computing. ACM Trans.
+    Math. Softw. 37(2), 20:1–20:28 (2010)
+11. Vos, P.E.J., Eskilsson, C., Bolis, A., Chun, S., Kirby, R.M., Sherwin, S.J.: A generic
+    framework for time-stepping partial diﬀerential equations (pdes): general linear
+    methods, object-oriented implementation and application to ﬂuid problems. Int. J.
+    Comput. Fluid Dyn. 25(3), 107–125 (2011)
+12. Cantwell, C.D., Sherwin, S.J., Kirby, R.M., Kelly, P.H.J.: From h to p Eﬃciently:
+    Selecting the Optimal Spectral/hp Discretisation in Three Dimensions. Mathemat-
+    ical Modelling of Natural Phenomena 6(3), 84–96 (2011)
+13. DeVito, Z., Joubert, N., Palacios, F., Oakley, S., Medina, M., Barrientos, M., Elsen,
+    E., Ham, F., Aiken, A., Duraisamy, K., Darve, E., Alonso, J., Hanrahan, P.: Liszt:
+    a domain speciﬁc language for building portable mesh-based pde solvers. In: Pro-
+    ceedings of 2011 International Conference for High Performance Computing, Net-
+    working, Storage and Analysis, SC 2011, pp. 9:1–9:12. ACM, New York (2011)
+

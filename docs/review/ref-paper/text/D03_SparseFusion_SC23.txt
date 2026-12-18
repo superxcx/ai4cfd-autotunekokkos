@@ -1,0 +1,1224 @@
+            Runtime Composition of Iterations for Fusing
+                 Loop-carried Sparse Dependence
+             Kazem Cheshmi∗                                     Michelle Mills Strout                                                           Maryam Mehri Dehnavi
+             McMaster University                              University of Arizona and HPE                                                       University of Toronto
+              Hamilton, Canada                                         Tucson, USA                                                                  Toronto, Canada
+            cheshmi@mcmaster.ca                                  mstrout@cs.arizona.edu                                                          mmehride@cs.toronto.edu
+                                                                                                                              107
+ABSTRACT
+
+
+
+
+                                                                                         Number of Iterations Per Wavefront
+                                                                                                                                                                                      Unfused
+                                                                                                                              106
+                                                                                                                                                                                      Joint DAG
+Dependence between iterations in sparse computations causes                                                                   105
+
+inefficient use of memory and computation resources. This                                                                     104
+
+paper proposes sparse fusion, a technique that generates effi-                                                                103
+
+cient parallel code for the combination of two sparse matrix                                                                  102
+
+kernels, where at least one of the kernels has loop-carried                                                                   101
+
+                                                                                                                              100
+dependencies. Existing implementations optimize individual                                                                          200   400    600          800
+                                                                                                                                                       Wavefront Number
+                                                                                                                                                                        1000   1200   1400    1600
+
+sparse kernels separately. However, this approach leads to
+synchronization overheads and load imbalance due to the                              Figure 1: The nonuniform parallelism in the DAGs
+irregular dependence patterns of sparse kernels, as well as                          of sparse incomplete Cholesky and triangular solver
+inefficient cache usage due to their irregular memory access                         (annotated with unfused) and for the joint DAG of the
+patterns. Sparse fusion uses a novel inspection strategy and                         two kernels results in load imbalance. Higher value in
+code transformation to generate parallel fused code opti-                            the y-axis shows high parallelism in a given wavefront.
+mized for data locality and load balance. Sparse fusion out-                         Wavefront numbers in the x-axis are numbered based
+performs the best of unfused implementations using ParSy                             on their order of execution.
+and MKL by an average of 4.2× and is faster than the best of
+fused implementations using existing scheduling algorithms,
+such as LBC, DAGP, and wavefront by an average of 4× for
+various kernel combinations.                                                         1                                          INTRODUCTION
+                                                                                     Numerical algorithms [32] and optimization methods [5,
+CCS CONCEPTS                                                                         11, 36] often involve numerous consecutive sparse matrix
+• Software and its engineering → Runtime environments.                               computations. For example, in iterative solvers [32] such as
+ACM Reference Format:                                                                Krylov methods [13, 33], sparse kernels that apply a precondi-
+Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi.                      tioner are repeatedly executed inside and between iterations
+2023. Runtime Composition of Iterations for Fusing Loop-carried                      of the solver. Sparse kernels with loop-carried dependen-
+Sparse Dependence . In The International Conference for High Per-                    cies, i.e., kernels with partial parallelism, are frequently used
+formance Computing, Networking, Storage and Analysis (SC ’23),                       in numerical algorithms, and the performance of scientific
+November 12–17, 2023, Denver, CO, USA. ACM, New York, NY, USA,                       simulations relies heavily on efficient parallel implemen-
+13 pages. https://doi.org/10.1145/3581784.3607097                                    tations of these computations. Sparse kernels that exhibit
+∗ The work is mainly done while the author was at the University of Toronto.         partial parallelism often have multiple wavefronts of parallel
+                                                                                     computation where a synchronization is required for each
+Permission to make digital or hard copies of all or part of this work for            wavefront, i.e., wavefront parallelism [19, 44]. The amount of
+personal or classroom use is granted without fee provided that copies
+                                                                                     parallelism varies per wavefront and often tapers off toward
+are not made or distributed for profit or commercial advantage and that
+copies bear this notice and the full citation on the first page. Copyrights
+                                                                                     the end of the computation, which results in load imbalance.
+for components of this work owned by others than the author(s) must                  Figure 1 shows with dark lines the nonuniform parallelism
+be honored. Abstracting with credit is permitted. To copy otherwise, or              for the sparse incomplete Cholesky (SpIC0) and the sparse
+republish, to post on servers or to redistribute to lists, requires prior specific   triangular solve (SpTRSV) kernels when SpTRSV executes
+permission and/or a fee. Request permissions from permissions@acm.org.               after SpIC0 completes. Separately optimizing such kernels
+SC ’23, November 12–17, 2023, Denver, CO, USA
+                                                                                     exacerbates this problem by adding even more synchroniza-
+© 2023 Copyright held by the owner/author(s). Publication rights licensed
+to ACM.
+                                                                                     tion. Also, opportunities for data reuse between two sparse
+ACM ISBN 979-8-4007-0109-2/23/11. . . $15.00                                         computations might not be realized when sparse kernels are
+https://doi.org/10.1145/3581784.3607097                                              optimized separately.
+SC ’23, November 12–17, 2023, Denver, CO, USA                                                             Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+                                                         ...
+  1 // SpTRSV(Lx=b), L={n,Lp,Li,Lx}                1
+                                                1 ••
+                                                               11                        thread 1 thread 2 thread 3                   thread 1 thread 2 thread 3           thread 1 thread 2 thread 3
+                                                                                                 1            5            7           1        3   5    7                    1        5        7
+                                                     ••
+  2 Fuse:for(i1=0;i1<n;i1++){                   ..      ••
+                                                           ••
+  3 for(i2=Lp[i1];i2<Lp[i1+1]-1;i2++){                                                                        6            8                    3   5                                  6        8
+                                                              ••
+                                               11                •                               2                                     1                 7                    2
+                                                         F           8                                                                                                s1
+  4   x[i1] -= Lx[i2]*x[Li[i2]];             3                                          s1
+                                                                                                 3                         9           2        4   6    8        9           3        5        9
+  5 }                                                              7
+                                                  4                    9                         4                                     2        4   6    8        9           4        6        9
+
+
+
+
+                                                                                 time
+  6   x[i1] /= Lx[Lp[i1+1]-1];                       5
+  7 }                                   1                      6                                 10                                        10                                 10       1        4
+                                                         G1              10             s2
+  8 // SpMV(y=Ax), A={n,Ap,Ai,Ax}         2                                                      11                                        10                                 11       2        7
+  9 Fuse:for(j1=0;j1<n;j1++){
+                                                                                                                                                                      s2
+                                                                            11
+                                                                                             1        2   5        6   9        10         11                                 10       3        8
+ 10 for (j2=Ap[j1];j2<Ap[j1+1];j2++){                                                   s3
+ 11 Atomic:y[Ai[j2]] += Ax[j2]*x[j1]; 1   2 3 4 5 6 7 8 9 10 11                              3        4   7        8       11              11                                 11
+ 12 }}                                                       G2                                  w1           w2           w3              w1       w2       w3               w1       w2       w3
+                (a) Kernels            (b) Dependency DAGs and matrix                    (c) LBC unfused schedule                    (d) LBC joint DAG schedule            (e) Sparse fusion schedule
+                          1
+
+
+
+
+Figure 2: Solid purple (𝐺 1 ) and dash-dotted yellow (𝐺 2 ) vertices in Figure 2b represent the iterations of SpTRSV and
+SpMV kernels shown in Figure 2a, respectively, and edges show the dependencies between iterations. Figures 2c-2e
+show three different schedules for running SpTRSV followed by SpMV as shown in Figure 2b, where the number of
+processors (𝑟 ) is three. Dashed edges in Figure 2b show the dependencies between the two kernels and correspond
+to the nonzero elements of matrix 𝐹 . The unfused implementation schedules each DAG separately, as shown in
+Figure 2c. Two different fused implementations in Figures 2d and 2e use both DAGs and the dependencies between
+kernels to build a fused schedule.
+
+   Instead of iterations of sparse kernels being scheduled sep-                                      We present sparse fusion, a technique that creates an effi-
+arately, they can be scheduled jointly. Wavefront parallelism                                     cient schedule and fused code for combining a sparse kernel
+can be applied to the joint DAG of two sparse computations.                                       with loop-carried dependencies and another sparse kernel.
+A data flow directed acyclic graph (DAG) describes the de-                                        Sparse fusion uses an inspector to apply a novel iteration
+pendencies between iterations of a kernel [9, 22, 40]. A joint                                    composition and ordering (ICO) runtime scheduling algo-
+DAG includes all of the dependencies between iterations                                           rithm on the DAGs of the two input sparse kernels. ICO uses
+within and across kernels. The joint DAG of sparse kernels                                        a vertex dispersion strategy to balance the workloads in the
+with partial parallelism and the DAG of another sparse ker-                                       fused schedule, uses two novel iteration packing heuristics
+nel provides slightly more parallelism per wavefront without                                      to improve the data locality by exploiting the spatial and tem-
+increasing the number of wavefronts. The yellow line in Fig-                                      poral locality of the merged computations, and uses vertex
+ure 1 shows how scheduling the joint DAG of SpIC0 and                                             pairing strategies to aggregate iterations without explicitly
+SpTRSV increases the parallelism per wavefront and signifi-                                       joining the DAGs.
+cantly reduces the number of wavefronts (synchronizations).                                          Motivation Example. Figure 2 compares the schedule cre-
+However, the load balance issues remain, and there are still                                      ated by sparse fusion (sparse fusion schedule) with the sched-
+several synchronizations.                                                                         ules created by applying LBC to the individual DAGs of each
+   Wavefronts of the joint DAG can be aggregated to re-                                           sparse kernel (LBC unfused schedule) and LBC applied to
+duce the number of synchronizations. However, existing                                            the joint DAG (LBC joint DAG schedule). All approaches
+DAG partitioners such as Load-Balanced Level Coarsening                                           take the input DAGs in Figure 2b. Solid purple vertices rep-
+(LBC) [10] and DAGP [23] may not achieve good load bal-                                           resent the DAG of sparse triangular solve (SpTRSV), and
+ance when applied to the joint DAG, because they aggregate                                        the dash-dotted yellow vertices correspond to sparse matrix-
+iterations from consecutive wavefronts, which may have                                            vector multiplication (SpMV). LBC is a DAG partitioner that
+different amounts of parallelism. Moreover, by aggregating                                        partitions a DAG into a set of aggregated wavefronts called s-
+iterations from wavefronts in the joint DAG, DAG partition-                                       partitions that run sequentially, each s-partition is composed
+ing methods may improve the temporal locality between                                             of some independent w-partitions. In the LBC unfused sched-
+the two kernels, but this can compromise the spatial locality                                     ule in Figure 2c, LBC partitions the SpTRSV DAG and creates
+within each kernel. For example, for two sparse kernels that                                      two s-partitions, i.e., 𝑠 1 and 𝑠 2 . The vertices of SpMV are
+only share a small array and operate on different sparse ma-                                      scheduled to run in parallel in a separate wavefront 𝑠 3 . This
+trices, optimizing temporal locality between kernels will not                                     implementation is not load-balanced since the number of
+be beneficial. Finally, due to the dependence between ker-                                        partitions that can run in parallel differs for each s-partition.
+nels, the number of dependence edges per iteration increases,                                     In the LBC joint DAG schedule, the DAGs are first joined
+e.g., between 0.2–40% for matrices in this study, making it                                       using the dependency information between the two kernels
+challenging for existing DAG partitioners to create balanced                                      shown with blue dotted arrows, and then LBC is applied to
+workloads for all cores.                                                                          create the two s-partitions in Figure 2d. These s-partitions
+Runtime Composition of Iterations for Fusing Loop-carried Sparse Dependence                        SC ’23, November 12–17, 2023, Denver, CO, USA
+
+
+are also not load balanced, for example, 𝑠 2 only has one par-           1 #include "TrsvMv.h"
+tition. Throughout the paper, load balance for s-partitions              2 #include "ICO.h"
+means that each s-partition needs to have balanced work-                 3 void main(){
+
+loads among its own computations. Sparse fusion uses ICO                 4 L.load();A.load();b.load();
+
+to first partition the SpTRSV DAG and then disperses the                 5 /// -------- Inspector -------- ///
+                                                                         6 G1 = SpTRSV.intra_DAG(L);//Sec 2.2
+SpMV iterations to create load-balanced s-partitions, e.g.,
+                                                                         7 G2 = SpMV.intra_DAG(A);
+the two s-partitions in Figure 2e have three closely balanced
+                                                                         8 F = inter_DAG(A,L,b,x,y);//Sec 2.2
+partitions.
+                                                                         9 reuse_ratio = compute_reuse(A,L,b,x,y); //Sec 2.2
+   SpTRSV solves 𝐿𝑥 = 𝑏 to find 𝑥, and SpMV performs                    10 FusedSchedule = ICO(G1,G2,F,r,reuse_ratio); //Sec 3
+𝑦 = 𝐴 ∗ 𝑥 where 𝐿 is a sparse lower triangular matrix, 𝐴 is a           11 /// -------- Executor -------- ///
+sparse matrix, and 𝑥, 𝑏, and 𝑦 are vectors. The LBC joint DAG           12 fused_code(L,b,A,x,y,FusedSchedule,reuse_ratio); //Sec 2.3
+schedule interleaves iterations of the two kernels to reuse x.          13 }
+However, this can compromise spatial locality within each                              Listing 1: Sparse fusion’s driver code.
+kernel because the shared data between the two kernels, 𝑥, is
+smaller than the amount of data used within each kernel, 𝐴
+and 𝐿. With the help of a reuse metric, sparse fusion realizes                the functions intra_DAG, inter_DAG, and compute_reuse
+the larger data accesses inside each kernel and hence packs                   in lines 6–8 in Listing 1 and then calls ICO in line 10 to gen-
+iterations to improve spatial locality within each kernel.                    erate FusedSchedule for r threads. Then the executor code,
+   We implement sparse fusion as an embedded domain-                          fused_code in line 12 in Listing 1, runs in parallel using the
+specific library in C++ that takes the specifications of the                  fused schedule. The fused schedule can be reused as long as
+sparse kernels as input and generates an efficient and correct                the sparsity patterns of A and L do not change.
+parallel fused code. The primary focus of sparse fusion is to
+fuse two sparse kernels where at least one of the kernels has                 2.2    The Inspector in Sparse Fusion
+a loop-carried dependence. We test sparse fusion on six of
+                                                                              The inputs of the ICO algorithm are the dependency matrix
+the most commonly used sparse kernel combinations in sci-
+                                                                              between kernels, the DAG of each kernel, and a reuse ratio.
+entific codes, which include kernels such as SpTRSV, SpMV,
+                                                                              Sparse fusion analyzes the kernel code to generate inspector
+incomplete Cholesky, incomplete LU, and diagonal scaling.
+                                                                              components that create these inputs.
+We evaluate sparse fusion against unfused and fused imple-
+                                                                                Dependency DAGs: Lines 6–7 in Figure 1 use an internal
+mentations across all symmetric positive definite matrices
+                                                                              domain-specific library to generate the dependency DAG
+larger than 100K nonzero elements from SuiteSparse [15].
+                                                                              of each kernel. General approaches such as the work by
+Sparse fusion is faster than the best of unfused implemen-
+                                                                              Mohammadi et al. [31] can also be used to generate the
+tations using MKL or ParSy by an average factor of 4.2×
+                                                                              DAGs, however, that would lead to higher inspection times
+and is faster than the best-fused implementations using LBC,
+                                                                              compared to a domain-specific approach. For example, with
+DAGP, and wavefront techniques applied to the joint DAG
+                                                                              domain knowledge, sparse fusion will use the 𝐿 matrix as the
+by an average factor of 4×. We also use sparse fusion to fuse
+                                                                              SpTRSV DAG 𝐺 1 in Figure 2b. Each nonzero 𝐿𝑖 𝑗 represents a
+more than two loops in the Gauss-Seidel kernel, resulting in
+                                                                              dependency from iteration 𝑖 to 𝑗.
+an average speedup of 1.3× and 1.8× compared to ParSy and
+the best of Joint-DAG respectively.                                           Matrix inter_DAG(CSR A,CSC L,double *b,double *x,double *y){
+                                                                               for(i1=0; i1<A.n; i1++){
+                                                                                j1 = i1;
+2     SPARSE FUSION                                                             if(A.p[j1] < A.p[j1+1] )
+Sparse fusion is implemented as an inspector-executor tech-                      F[j1].append(i1); }
+nique that can be used as a library. The inspector includes                     return F;}
+the ICO algorithm and functions that generate its inputs, i.e.                Listing 2: inter_DAG function for the example in
+dependency DAGs, reuse ratio, and the dependency matrix.                      Figure 2a.
+The executor is the fused code that is created by the fused
+                                                                                 Dependency Matrix 𝐹 : ICO uses the dependency informa-
+transformation.
+                                                                              tion between kernels to create a correct fused schedule. By
+                                                                              running the inter_DAG function, sparse fusion creates this
+2.1    Overview                                                               information and stores it in matrix 𝐹 . To generate inter_DAG,
+For every kernel pair, sparse fusion generates an inspector                   sparse fusion finds dependencies between statements of the
+and an executor, such as Listing 1, for the kernels in Fig-                   two kernels by analyzing the body of the outermost loop
+ure 2a. The inspector first builds the inputs to ICO using                    of kernels. Each nonzero 𝐹𝑖,𝑗 represents a dependency from
+SC ’23, November 12–17, 2023, Denver, CO, USA                                     Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi
+                                                if(FusedSchedule.fusion && reuse_ratio < 1){
+                                                1                                                1 if(FusedSchedule.fusion && reuse_ratio >= 1){
+                                                2for (every s-partition s){                      2  for (every s-partition s){
+ 1 Fuse:for(I1){//loop 1                      3 #pragma omp parallel for                         3 #pragma omp parallel for
+
+ 2  ...                                       4   for (every w-partition w){                     4   for (every w-partition w){
+ 3   for(In)                                  5    for(v ∈ FusedSchedule[s][w].L1){//loop 1      5    for(v ∈ FusedSchedule[s][w]){
+ 4    x[h(I1,...,In)] = a*y[g(I1,...,In)];    6     ...                                          6     if(v.type == L1){//loop 1
+ 5  }                                         7     for(In)                                      7      for(In)
+ 6 Fuse:for(J1){//loop 2                      8       x[h(v,...,In)] = a*y[g(v,...,In)];         8       x[h(v.id,...,In)] = a*y[g(v,...,In)];
+ 7 ...                                        9    }                                             9
+
+ 8   for(Jm)                                 10    for(v ∈ FusedSchedule[s][w].L2){//loop 2     10    } else {//loop 2
+ 9    z[h’(J1,...,Jm)] = a*x[g’(J1,...,Jm)]; 11     ...                                         11     for(Jm)
+10  }                                        12     for(Jm)                                     12      z[h’(v.id,...,Jm)] = a*x[g’(v,...,Jm)];
+                                             13       z[h’(v,...,Jm)] = a*x[g’(v,...,Jm)];      13    }
+                   (a) Before                14    }}}}    (b) After - separated variant        14   }}}}    (c) After - interleaved variant
+                                             1
+
+Figure 3: The general form of the sparse fusion code transformation with its two variants, interleaved and separated.
+I1...In and J1...Jm represent two loop nests. h’ and g’ are data access functions. FusedSchedule contains the
+schedule for iterations of loops I1, shown with L1 and J1, shown with L2.
+
+iteration 𝑗 of the first loop, i.e., column 𝑗 of 𝐹 , to iteration 𝑖         checks the loop type for each iteration, as shown in lines 6
+of the second loop, i.e., row 𝑖 of 𝐹 . In Figure 2a, there exists           and 10 in Figure 3c.
+a read after write (flow) dependency between statements
+x[i1] in line 6 and x[j1] in line 11. As a result, sparse fu-               3     ITERATION COMPOSITION AND
+sion generates the function shown in Listing 2. The resulting                     ORDERING
+𝐹 matrix, generated at runtime, is shown in Figure 2b.
+                                                                            Sparse fusion uses the iteration composition and ordering
+   Reuse Ratio: ICO uses a reuse ratio based on the memory
+                                                                            (ICO) algorithm to create an efficient fused partitioning that
+access patterns of the kernels to decide whether to improve
+                                                                            will be used to schedule iterations of the fused code. ICO
+locality within kernels or between them. The inspector in
+                                                                            partitions vertices of the DAGs of the two input loops to
+line 9 in Listing 1 computes the reuse ratio metric. The metric
+                                                                            create parallel load-balanced workloads for all cores while
+represents the ratio of common to total memory accesses
+                                2∗common memory access                      improving locality within each thread. This section describes
+of the two kernels, i.e., max(kernel1 accesses, kernel2 accesses) . For a   the inputs, output, and three steps of the ICO algorithm
+reuse ratio larger than one, the number of common accesses                  (Algorithm 1) using the running example in Figures 2 and 4.
+between the two kernels is larger than the accesses inside a
+kernel. Sparse fusion estimates memory accesses using the                   3.1     Inputs and Output to ICO
+ratio of the size of common variables over the maximum of
+the total size of variables among the kernels. For the running              The inputs to ICO (shown in Algorithm 1) are two DAGs
+example, the code generated for compute_reuse is 2*x.n /                    𝐺 1 and 𝐺 2 from the lexicographically first and second input
+max(A.size+x.n+y.n,L.size+x.n+b.n). Since x is smaller                      loops, respectively, and the inter-DAG dependency matrix 𝐹
+than 𝐿.𝑠𝑖𝑧𝑒 or 𝐴.𝑠𝑖𝑧𝑒, the reuse ratio is less than one.                    that stores the dependencies between loops. A DAG shown
+                                                                            with 𝐺 𝑗 (𝑉𝑗 , 𝐸 𝑗 , 𝑐) has a vertex set 𝑉𝑗 and an edge set 𝐸 𝑗 and
+                                                                            a non-negative integer weight 𝑐 (𝑣𝑖 ) for each vertex 𝑣𝑖 ∈
+                                                                            𝑉𝑗 . The vertex 𝑣𝑖 of 𝐺 𝑗 represents iteration 𝑖 of a loop, and
+2.3     Fused Code                                                          each edge shows a dependency between two loop iterations.
+To generate the fused code, a fused transformation is ap-                   Therefore, we use vertex and iteration interchangeably and
+plied to the two loops at compile-time, and two variants of                 similarly DAG and loop. 𝑐 (𝑣𝑖 ) is the computational load of a
+the fused code are generated, shown in Figure 3. The trans-                 loop and is defined as the total number of nonzeros touched
+formation variants are separated and interleaved. The fused                 to complete its computation. Other inputs to the algorithm
+code uses the reuse ratio at runtime to select the appropri-                are the number of requested partitions 𝑟 , which is set to the
+ate variant for the specific input. Figure 3a shows the input               number of cores, and the reuse ratio discussed in section 2.2.
+sequential loops, which are annotated with Fuse, and are                       The output of ICO is a fused partitioning V that has 𝑏 ≥ 1 s-
+transformed to the separated and interleaved code variants                  partitions, each s-partition contains up to 𝑘 > 1 w-partitions,
+as shown in Figures 3b and 3c, respectively. The separated                  where 𝑘 ≤ 𝑟 . ICO creates 𝑏 disjoint s-partitions from vertices
+variant is selected when the reuse ratio is smaller than one. In            of both DAGs, shown with V𝑠𝑖 where ∪𝑖 = 0𝑏 V𝑠𝑖 = 𝑉1 ∪
+this variant, iterations of one of the loops run consecutively              𝑉2 . Each s-partition includes vertices from a lower bound
+without checking the loop type. The interleaved variant is                  and upper bound of wavefront numbers shown with 𝑠𝑖 =
+chosen when the reuse ratio is larger than one. In this vari-               [𝑙𝑏𝑖 ..𝑢𝑏𝑖 ) as well as some slack vertices. For each s-partition
+ant, iterations of both loops run interleaved, and the variant              V𝑠𝑖 , ICO creates 𝑚𝑖 ≤ 𝑘 independent w-partitions V𝑠𝑖 , 𝑤 𝑗
+Runtime Composition of Iterations for Fusing Loop-carried Sparse Dependence                                SC ’23, November 12–17, 2023, Denver, CO, USA
+
+
+where V𝑠𝑖 , 𝑤 1 ∪ ... ∪ V𝑠𝑖 , 𝑤𝑚𝑖 = V𝑠𝑖 . Since w-partitions are               Algorithm 1: The ICO algorithm.
+independent, they can run in parallel.                                             Input : 𝐺 1 (𝑉1, 𝐸 1, 𝑐 1 ), 𝐺 2 (𝑉2, 𝐸 2, 𝑐 2 ), 𝐹 , 𝑟 , 𝑟𝑒𝑢𝑠𝑒_𝑟𝑎𝑡𝑖𝑜
+   Example. In Figure 2b, the SpTRSV DAG 𝐺 1 , the SpMV                            Output : V
+DAG 𝐺 2 , and the inter-DAG dependency matrix 𝐹 are inputs                         /* (i) Vertex partitioning and partition pairing                        */
+to ICO. Other inputs to ICO are 𝑟 =3 and the 𝑟𝑒𝑢𝑠𝑒𝑟 𝑎𝑡𝑖𝑜. The                  1 if 𝐸 2 > 0 then 𝐺ℎ = 𝐺 2 else 𝐺ℎ = 𝐺 1 ;
+fused partitioning shown in Figure 2e has two s-partitions                     2 [𝐻, 𝑘] = LBC(𝐺ℎ , 𝑟 ).list(), 𝑇 = ∅, V = ∅
+(𝑏=2). The first s-partition has three w-partitions (𝑚 1 =3)                   3 for (every partition 𝐻𝑖,𝑗 ) do          // Partition pairing
+shown with V𝑠1 = [1, 2, 3, 4]; [5, 6, 5, 6]; [7, 8, 9, 9], where the           4      𝑇𝑖,𝑗 = BFS(𝐻𝑖,𝑗 , 𝐹, 𝐺ℎ )
+underscored vertices belong to 𝐺 1 .                                           5      𝑈𝑖,𝑗 = 𝑇𝑖,𝑗 .remove_uncontained(𝐹 )
+                                                                               6      𝐺𝑝 .𝑎𝑑𝑑 (𝐻𝑖,𝑗 ,𝑇𝑖,𝑗 , 𝑈𝑖,𝑗 )
+3.2    The ICO Algorithm                                                       7 end
+                                                                                   /* (ii) Merging and slacked vertex assignment                           */
+Algorithm 1 shows the ICO algorithm. It takes the inputs
+                                                                                 S = slack_info(𝐺𝑝 )
+and goes through three steps of (1) vertex partitioning and                    8
+
+                                                                               9 for (every w-partition pair (𝑤, 𝑤 ) ∈ 𝐺 𝑝 .𝑝𝑎𝑖𝑟𝑠) do
+                                                                                                                   ′
+partition pairing with the objective to compose iterations of
+                                                                              10     if (𝑆𝑁 (𝑤) = 0) ∧ (𝑆𝑁 (𝑤 ′ ) = 0) then 𝐺𝑝 .merge(𝑤,𝑤 ′ )
+two loops that can run independently; (2) merging and slack
+                                                                              11 end
+vertex assignment to reduce synchronization and to balance
+                                                                              12 V = 𝐺 𝑝 − S, 𝜖 = |V | × 0.001
+workloads; and (3) packing to improve thread locality.
+                                                                              13 for (every s-partition V𝑠𝑖 ∈ V) do
+
+3.2.1 Vertex Partitioning and Partition Pairing. The first step               14     S = V𝑠𝑖 .balance_with_slack(S, 𝜖)
+of ICO partitions one of the input DAGs 𝐺 1 or 𝐺 2 , and then                 15     if S ≠ ∅ then S = V𝑠𝑖 .assign_even(S)
+uses that partitioning to partition the other DAG. The created                16 end
+
+partitions are stored in V. Due to inter-DAG dependence,                           /* (iii) Packing                                                        */
+the number of dependent edges between iterations increases                    17 if 𝑟𝑒𝑢𝑠𝑒_𝑟𝑎𝑡𝑖𝑜 ≥ 1 then V.interleaved_pack(𝐹 )
+                                                                              18 else V.separated_pack()
+after fusion, posing challenges to load balancing. For ex-
+ample, across the studied kernels in this paper and for all
+symmetric positive definite (SPD) matrices with nonzeros
+                                                                              breadth-first search (BFS) on ∀𝑣 ∈ 𝐻𝑖 𝑗 ∪ 𝑇𝑖 𝑗 through vertices
+larger than 100K in SuiteSparse [15], the average number
+                                                                              of 𝐺 1 and 𝐺 2 are in 𝐻𝑖 𝑗 ∪ 𝑇𝑖 𝑗 . Self-contained pair partitions
+of edges per vertex increases between 0.2–40% after fusion.
+                                                                              (𝐻𝑖𝑝 ,𝑇𝑖𝑝 ) and (𝐻𝑖𝑞 ,𝑇𝑖𝑞 ) can execute in parallel without syn-
+To find independent workloads for threads, ICO ignores the
+                                                                              chronization if they are in the same wavefront 𝑖. Partitions
+dependencies across loops and first creates a partitioning
+                                                                              that do not satisfy this condition create synchronization in
+from one of the DAGs with the help of vertex partitioning.
+                                                                              the final schedule.
+Then the other DAG is partitioned using a partition pair-
+                                                                                 Lines 3–7 show the partitioning of the tail DAG by per-
+ing strategy. The DAG that is partitioned first is the head
+                                                                              forming a BFS on the dependence matrix, starting from the
+DAG and the other is the tail DAG. The joint-DAG does need
+                                                                              head DAG partitioning 𝐻 . Then in line 5, partition pairing
+to be explicitly created in this two-step process, enabling
+                                                                              removes vertices whose dependence is not satisfied by call-
+scalability.
+                                                                              ing the remove_uncontained function. This step ensures
+    Vertex partitioning. ICO first selects the DAG with edges as
+                                                                              the self-contained condition. Finally, in line 6, the created
+the head DAG in line 1 in Algorithm 1. Then it uses the LBC
+                                                                              partitions are added to the partitioned graph 𝑃𝐺 where each
+DAG partitioner [10] to construct a partitioning of the head
+                                                                              vertex of 𝑃𝐺 is a partition and edges represent dependence.
+DAG, 𝐺ℎ , in line 2 of Algorithm 1 by calling the function LBC.
+                                                                                 Example. Figure 4b shows the output of ICO after the
+The resulting partitioning has a set of disjoint s-partitions.
+                                                                              first step for the inputs in Figure 2b. ICO chooses 𝐺 1 as
+Each s-partition contains 𝑘 disjoint w-partitions which are
+                                                                              the head DAG because it has edges (|𝐸 1 | > 0), while 𝐺 2
+balanced using vertex weights. Disjoint w-partitions ensure
+                                                                              has no edges. In vertex partitioning, 𝐺 1 is partitioned with
+all w-partitions within s-partitions are independent. The
+                                                                              LBC to create up to three w-partitions (because 𝑟 = 3) per
+created partitions are stored in a two-dimensional list 𝐻
+                                                                              s-partition. The created partitions are shown in Figure 4a
+using list.
+                                                                              and are stored in 𝐻 . The first s-partition V𝑠 1 is stored in 𝐻 1 .
+    Partition pairing. The algorithm then partitions the tail
+                                                                              The three w-partitions of V𝑠 1 are indexed with 𝐻 1,1 , 𝐻 1,2 ,
+DAG using partition pairing. Pair-partitions are self-contained
+                                                                              and 𝐻 1,3 . Similarly, V𝑠2 is stored in 𝐻 2 . Figure 4b shows the
+so that they can execute in parallel if assigned to the same
+                                                                              partitioned graph 𝐺 𝑝 after partition pairing.
+s-partition. The created partitions are put in the fused par-
+titioning V to be used in step two. Pair partitions 𝐻𝑖 𝑗 and                  3.2.2 Merging and Slack Vertex Assignment. The second step
+𝑇𝑖 𝑗 are called self-contained if all reachable vertices from a               of ICO reduces the number of synchronizations by merging
+SC ’23, November 12–17, 2023, Denver, CO, USA                                                                                                               Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+  H1,1                     H1,2          H1,3                     H1,1                H1,2            H1,3
+            1        3               5          7   8                    1        3               5              7     8             1        3             5         7   8                   1    3     5             7   8
+                                                                                                                                                                                                                 5
+  H1                                                        Vs1                                                                                                                    Vs1
+            2        4               6          9                        2        4               6              9                   2        4             6         9                       2    4     6             9
+       w1                       w2         w3                       w1                       w2          w3                     w1                     w2        w3                      w1             w2       6   w3        9
+
+                10                                                           10                   3          5         7    8   10                          3     5       7   8               10   10        1   3     7   8
+                                                                                         1                                                         1
+  H2                     H2,1                               Vs2                                                                          10                                        Vs2
+                                                                                         2        4          6         9        11                 2        4     6       9
+                11                                                           11                                                                                                               11   11        2         4
+       w1
+                                H.size() = 2                                                                                             11                                              w1             w2           w3
+                                H1 .size() = 3                      H2,1          T1,1                T1,2           T1,3
+                                                                                                                                                   SN = 1       SN = 1    SN = 1
+                                H2 .size() = 1
+                                                            Vs3          10 11 T2,1                                                                           S
+   (a) Step 1-vertex partitioning                                                 (b) Step 1-partition pairing                                    (c) Step 2-merging                     (d) Step 2-slacked vertex assignment.
+                                                        1
+
+
+
+Figure 4: Stages of ICO for DAGs 𝐺 1 and 𝐺 2 and matrix 𝐹 in the running example shown in Figure 2b where the
+reuse ratio (𝑟𝑒𝑢𝑠𝑒_𝑟𝑎𝑡𝑖𝑜) is smaller than one and number of processors (𝑟 ) is three. The first step of the algorithm
+selects 𝐺 1 and creates 𝐻 partitioning for three processors as shown in Figure 4a. Then it pairs each 𝐻𝑖,𝑗 through
+dependencies in matrix 𝐹 to create partitioning 𝑇 of 𝐺 2 as shown in Figure 4b. The partitions with the same line
+pattern/color are pair partitions. In the second step, ICO merges pair partitions that cannot be dispersed such
+as first w-partitions of s-partitions 2 and 3 (V𝑠3,𝑤1 and V𝑠2,𝑤1 ) in Figure 4b. Slack vertices, S, are shown with blue
+dotted circles in Figure 4c. Slack vertices are assigned into imbalanced w-partitions as shown in Figure 4d. Since
+the reuse ratio is smaller than one, vertices inside each partition are packed separately as shown in Figure 2e.
+
+some of the pair partitions in a merging phase. It also im-
+                                                                                                                                                                                         Í
+                                                                                                                                                  𝑤 ∈ V𝑠𝑖 is defined as 𝑐𝑜𝑠𝑡 (𝑤) = 𝑣 ∈ 𝑤𝑐 (𝑣). A w-partition
+proves load balance by dispersing vertices across partitions                                                                                      is balanced if its maximal difference is smaller than a thresh-
+using slack vertex assignment.                                                                                                                    old 𝜖. The maximal difference for a w-partition inside an
+   Slack definitions. A vertex 𝑣 can always run in its wave-                                                                                      s-partition is computed by subtracting its cost from the cost
+front number 𝑙 (𝑣). However, the execution of vertex 𝑣 can                                                                                        of the w-partition (from the same s-partition) with the max-
+sometimes be postponed up to 𝑆𝑁 (𝑣) wavefronts without-                                                                                           imum cost. ICO first removes all slacked vertices S from
+the need to move its dependent vertices to later wavefronts.                                                                                      the 𝐺 𝑝 and stores it as fused partitioning V in line 12. It
+𝑆𝑁 (𝑣) is the slack number of 𝑣 and is defined as 𝑆𝑁 (𝑣) =                                                                                        then goes over every s-partition 𝑖 and balances V𝑠𝑖 by as-
+𝑃𝐺 − 𝑙 (𝑣) − ℎ𝑒𝑖𝑔ℎ𝑡 (𝑣) where ℎ𝑒𝑖𝑔ℎ𝑡 (𝑣) is the maximum path                                                                                      signing a slacked vertex to its imbalanced w-partition. The
+from a vertex 𝑣 to a sink vertex (a sink vertex is a vertex with                                                                                  function balance_with_slack in line 14 balances each par-
+no outgoing edge), 𝑃𝐺 is the critical path of 𝐺, and 𝑙 (𝑣) is                                                                                     tition using either a slack vertex of the pair partition or a
+the wavefront number of 𝑣. A vertex with a positive slack                                                                                         slack vertex 𝑣𝑙 ∈ S from any other partition that satisfies
+number is a slack vertex. To compute vertex slack numbers                                                                                         𝑙 (𝑣𝑙 ) < 𝑖 < (𝑙 (𝑣𝑙 ) + 𝑆𝑁 (𝑣𝑙 )). In line 15, slacked vertices in
+efficiently, instead of visiting all vertices, ICO iterates over                                                                                  S that are not postponed to later s-partitions are evenly di-
+partitions (𝐺 𝑝 ) and computes the slack number of each parti-                                                                                    vided between the w-partitions of the current s-partition
+tion in the partitioned DAG, i.e., partition slack number. The                                                                                    (V𝑠𝑖 ) using the assign_even function.
+computed slack number for a partition is assigned to all ver-                                                                                         Example. Figure 4d shows the output of the second step of
+tices of the partition. As shown in line 8 of Algorithm 1, all                                                                                    ICO from the partitioning in Figure 4b. First, pair partitions
+partition slack numbers of 𝐺 𝑝 are computed via slack_info                                                                                        (V𝑠 2, 𝑤 1, V𝑠 3, 𝑤 1 ), shown with red dash-dotted circles in
+and are stored in S. For example, since vertices in V𝑠 2, 𝑤 3                                                                                     Figure 4b, are merged because their slack numbers are zero.
+can be postponed one wavefront, from s-partition 2 to 3, their                                                                                    The resulting merged partition is shown in Figure 4c. Then
+slack number is 1. Vertices in w-partitions V𝑠 2, 𝑤 1 and V𝑠3,𝑤1                                                                                  slacked vertex assignment balances the w-partitions in Fig-
+cannot be moved because their slack numbers are zero.                                                                                             ure 4c. The balanced partitions are shown in Figure 4d. The
+   Merging. ICO finds pair partitions with partition slack                                                                                        slacked vertices, 𝑆, are shown with dotted blue circles in Fig-
+number of zero and then merges them as shown in lines 9-11.                                                                                       ure 4c. The w-partitions in V𝑠 1 are balanced using vertices
+Since pair partitions are self-contained, merging them does                                                                                       of their pair partitions, e.g., the yellow dash-dotted vertices
+not affect the correctness of the schedule. Algorithm 1 visits                                                                                    5 and 6 are moved to 𝑤 2 in V𝑠 1 as shown in Figure 4d. The
+all pair partitions (𝑤, 𝑤 ′ ) in 𝐺 𝑝 .𝑝𝑎𝑖𝑟𝑠 and merges them using                                                                                 second strategy in balance_with_slack is used to balance
+the merge function in line 10 if their slack numbers are zero,                                                                                    partitions in V𝑠 2 . This is because the slack vertices in 𝑆 can
+i.e., 𝑆𝑁 (𝑤) = 0 and 𝑆𝑁 (𝑤 ′ ) = 0.                                                                                                               execute in either s-partition two or three, since they are from
+   Slacked vertex assignment. The algorithm then reorders                                                                                         s-partition one and have a slack number of one, and they are
+slacked vertices to approximately load balance the w-partitions                                                                                   used to balance the w-partitions in V𝑠 2 .
+of an s-partition using a cost model. The cost of w-partition
+Runtime Composition of Iterations for Fusing Loop-carried Sparse Dependence                        SC ’23, November 12–17, 2023, Denver, CO, USA
+
+
+3.2.3 Packing. The third step of ICO reorders the vertices                    and a wavefront technique to the joint DAG of the two input
+inside a w-partition to improve data locality for a thread. The               sparse kernels and creating a schedule for execution using
+previous steps of the algorithm create w-partitions that are                  the created partitioning. The methods will be referred to as
+composed of vertices of one or both kernels, but the order                    fused LBC, fused DAGP, and fused wavefront, respectively.
+of execution is not defined. Using the reuse ratio, the order
+in which the nodes in a w-partition should be executed is
+determined with a packing strategy. ICO has two packing                       4.1    Setup.
+strategies: (i) in interleaved packing, the iterations of the two             All symmetric positive definite matrices larger than 100K
+loops are interleaved to improve temporal locality between                    nonzeros from [15] are used for experimental results. The
+loops and (ii) in separated packing, the vertices of each kernel              matrix values are real and stored in double precision. The
+are executed separately to benefit from spatial locality within               test-bed architecture is a multicore processor with 20 Intel
+iterations of a loop. When the reuse ratio is greater than one,               CascadeLake cores at 2.5 GHz with 33 MB L3 Cache. All
+in line 17 of Algorithm 1, the function interleaved_pack                      generated codes, implementations of different approaches,
+is called to interleave iterations of the two kernels based on                and library drivers are compiled with GCC v.11.3.0 compiler
+F. Otherwise, separated_pack is called in line 18.                            and with the -O3 flag. Each thread is pinned to a physical
+   Example. Figure 2e shows the output of ICO’s third step                    core and a close thread binding is selected. Matrices are first
+from the partitioning in Figure 4d. Since the reuse ratio is                  reordered with METIS [25] to improve thread parallelism.
+smaller than one, separated packing is chosen and V𝑠 2, 𝑤 1                      We compare sparse fusion with two unfused implemen-
+is stored as V𝑠 2, 𝑤 1 = [10, 11, 10, 11]. Vertices are ordered               tations where each kernel is optimized separately: I. ParSy
+to keep dependent iterations of SpTRSV and consecutive                        applies LBC to DAGs that have edges. For parallel loops,
+iterations of SpMV next to each other.                                        the method runs all iterations in parallel. LBC is developed
+                                                                              for L-factors [14] or chordal DAGs. Thus, we make DAGs
+3.3    Fusing More than Two Loops                                             chordal before using LBC. II. MKL uses Intel MKL [46] rou-
+                                                                              tines with MKL 2021.1.0 and calls them separately for each
+The ICO algorithm processes one loop at a time and thus ef-
+                                                                              kernel. We use the inspector executor version of MKL by call-
+ficiently supports the fusion of any number of loops without
+                                                                              ing mkl_sparse_set_sv_hint, mkl_sparse_set_mv_hint,
+the explicit creation of the joint DAG, which can be infea-
+                                                                              and mkl_sparse_optimize for inspection. For the executor
+sible. For more than two loops, ICO processes their DAGs
+                                                                              of SpTRSV, SpMV, and SpILU0 we use mkl_sparse_d_trsv,
+in the order they appear in the code. The first two loops are
+                                                                              mkl_sparse_d_mv, and dcsrilu0, respectively.
+fused as described in Section 3.2. Partition pairing uses the
+                                                                                 Sparse fusion is also compared to three fused approaches,
+final partitioned fused schedule of the previous loop as the
+                                                                              all of which take as input the joint DAG; the joint DAG is
+new head and the additional DAG as a tail. In the second
+                                                                              created by combining the DAGs of the input kernels using
+step, ICO finds slacked partitions and applies merging and
+                                                                              the inter-DAG dependency matrix 𝐹 . We then implement
+slack vertex assignment as described in Section 3.2.2. And
+                                                                              three approaches to build the fused schedule from the joint
+finally, vertices inside each w-partition are sorted based on
+                                                                              DAG: I. Fused wavefront traverses the joint DAG in topologi-
+ICO packing strategies. It is important to note that sparse
+                                                                              cal order and builds a list of wavefronts that show vertices
+fusion always applies fusion. When fusing loops is not prof-
+                                                                              of both DAGs that can run in parallel. II. Fused LBC applies
+itable, sparse fusion performance becomes almost identical
+                                                                              the LBC algorithm to the joint DAG and creates a set of
+to the unfused performance. We will discuss the efficiency
+                                                                              s-partitions, each composed of independent w-partitions.
+of ICO for more than one loop using a case study in the
+                                                                              LBC is taken from ParSy and its parameters are tuned for
+experimental results section.
+                                                                              best performance. We use 4 for initial_cut and 400 for
+                                                                              coarsening_factor. III. Fused DAGP applies the DAGP par-
+4     EXPERIMENTAL RESULTS                                                    titioning algorithm to the joint DAG and then executes all
+We compare the performance of sparse fusion to MKL [46]                       independent partitions that are in the same wavefront in
+and ParSy [10], two state-of-the-art tools that accelerate                    parallel. DAGP is used with METIS for its initial partitioning,
+individual sparse kernels, which we call unfused implemen-                    with one run (runs=1), and the remaining parameters are set
+tations. Sparse fusion is also compared to the three fused                    to default. All fused approaches use sparse fusion packing.
+implementations that we create. To our knowledge, sparse                         The list of sparse kernel combinations investigated is in Ta-
+fusion is the first work that provides a fused implementation                 ble 1. To demonstrate sparse fusion’s capabilities, the sparse
+of sparse kernels where at least one kernel has loop-carried                  kernels are selected with different combinations of storage
+dependencies. For comparison, we also create three fused                      formats, i.e., CSR and compressed sparse column (CSC) stor-
+implementations of sparse kernels by applying LBC, DAGP,                      age, different combinations of parallel loops and loops with
+SC ’23, November 12–17, 2023, Denver, CO, USA                                            Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+
+Table 1: The list of kernel combinations. CD: loops with carried dependencies, SpIC0: Sparse Incomplete Cholesky
+with zero fill-in, SpILU0: Sparse Incomplete LU with zero fill-in, DSCAL: scaling rows and columns of a sparse
+matrix.
+                     ID Kernel combination             Operations                          Dependency DAGs                    Reuse Ratio
+                                                                                                                              2𝑛+2𝑠𝑖𝑧𝑒𝐿
+                     1 SpTRSV CSR - SpTRSV CSR         𝑥 = 𝐿 −1𝑦, 𝑧 = 𝐿 −1𝑥                     CD - CD                𝑚𝑎𝑥 (2𝑛+𝑠𝑖𝑧𝑒𝐿 ,𝑠𝑖𝑧𝑒𝐿 +2𝑛) ≥ 1
+                                                                                                                                2𝑠𝑖𝑧𝑒𝐴
+                     2 DSCAL CSR - SpILU0 CSR          𝐿𝑈 ≈ 𝐷𝐴𝐷𝑇                              Parallel - CD             𝑚𝑎𝑥 (𝑠𝑖𝑧𝑒𝐴 ,𝑠𝑖𝑧𝑒𝐴 +2𝑛) ≥ 1
+                                                                                                                                  2𝑛
+                     3 SpTRSV CSR - SpMV CSC           𝑦 = 𝐿 −1𝑥, 𝑧 = 𝐴𝑦                      CD - Parallel            𝑚𝑎𝑥 (2𝑛+𝑠𝑖𝑧𝑒𝐿 ,𝑠𝑖𝑧𝑒𝐴 +2𝑛) < 1
+                                                                                                                                2𝑠𝑖𝑧𝑒𝐿
+                     4 SpIC0 CSC - SpTRSV CSC          𝐿𝐿𝑇 ≈ 𝐴, 𝑦 = 𝐿 −1𝑥                       CD - CD                 𝑚𝑎𝑥 (𝑠𝑖𝑧𝑒𝐿 ,𝑠𝑖𝑧𝑒𝐿 +2𝑛) ≥ 1
+                                                                                                                                2𝑠𝑖𝑧𝑒𝐴
+                     5 SpILU0 CSR - SpTRSV CSR         𝐿𝑈 ≈ 𝐴, 𝑦 = 𝐿 −1𝑥                        CD - CD                 𝑚𝑎𝑥 (𝑠𝑖𝑧𝑒𝐴 ,𝑠𝑖𝑧𝑒𝐿 +2𝑛) ≥ 1
+                                                                                                                                2𝑠𝑖𝑧𝑒𝐿
+                     6 DSCAL CSC - SpIC0 CSC           𝐿𝐿𝑇 ≈ 𝐷𝐴𝐷𝑇                             Parallel - CD             𝑚𝑎𝑥 (𝑠𝑖𝑧𝑒𝐿 ,𝑠𝑖𝑧𝑒𝐿 +2𝑛) ≥ 1
+
+
+                             Sparse Fusion   Best-Unfused (ParSy and MKL)          Best-Fused Joint-DAG (Wavefront, LBC, and DAGP)
+
+                15    TRSV-TRSV                           15    DAD-ILU0                                   15     TRSV-MV
+
+
+                10                                        10                                               10
+      GFLOP/s
+
+
+
+
+                5                                          5                                                 5
+
+
+
+                     105     106       107   108               105         106       107           108           105         106        107            108
+                10    IC0-TRSV                            10    ILU0-TRSV                                  10     DAD-IC0
+                8                                          8                                                 8
+      GFLOP/s
+
+
+
+
+                6                                          6                                                 6
+
+                4                                          4                                                 4
+
+                2                                          2                                                 2
+
+
+                     105     106       107   108               105     106         107       108                 105        106      107       108
+                                     NNZ                                         NNZ                                               NNZ
+
+
+                             Figure 5: Performance of different implementations shown in GFLOPs per second.
+
+carried dependencies, and a variety of memory access pattern                       report the minimum execution time of fused wavefront, fused
+behaviour. For example, combinations of SpTRSV, 𝐿𝑥 = 𝑏                             LBC, and fused DAGP per each matrix. The performance of
+and SpMV are main bottlenecks in conjugate gradient meth-                          implementations is shown in floating point operations per
+ods [4, 52], GMRES [11], Gauss-Seidel [32]. Preconditioned                         second (GFLOP/s). The theoretical floating point operations
+Krylov methods [20] and Newton solvers [35] frequently use                         are computed per kernel combination and matrix and used
+kernel combinations 3, 5, 6, 7. The s-step Krylov solvers [6]                      for all implementations. Sparse fusion is on average 4.2× and
+and s-step optimization methods used in machine learning                           4× faster than the best unfused and fused implementations,
+[35] provide even more opportunities to interleave iterations.                     respectively. For all kernel combinations and matrices shown
+Thus, they use these kernel combinations significantly more                        in Figure 5, sparse fusion provides the fastest execution time
+than their classic formulations.                                                   in 76% of instances compared to the best fused and unfused
+                                                                                   implementations. Even though sparse fusion is on average
+                                                                                   11.5× faster than MKL for ILU0-TRSV, since ILU0 only has
+4.2             Sparse Fusion Performance.                                         a sequential implementation in MKL, the speedup of this
+Figure 5 shows the performance of the fused code from sparse                       kernel combination is excluded from the average speedups.
+fusion, the best-unfused implementation from ParSy and
+MKL, and the best-fused wavefront, fused LBC, and fused                            Locality in Sparse Fusion. The efficiency of the reuse ratio
+DAGP implementations. We report the minimum execution                              differs per kernel properties. Kernel combinations 1, 2, 4, 5,
+time of ParSy and MKL per matrix for each unfused data                             and 6 share the sparse matrix 𝐿 and thus have a reuse ratio
+point in Figure 5. For each fused data point in Figure 5, we                       larger than one, while combination 3 only shares vector 𝑦,
+Runtime Composition of Iterations for Fusing Loop-carried Sparse Dependence                                                    SC ’23, November 12–17, 2023, Denver, CO, USA
+
+                                                                                                  2.5
+leading to a reuse ratio lower than one. The selected packing                                                              Sparse Fusion            Fused LBC            ParSy
+                                                                                                  2.0
+
+
+
+
+                                                                                 Memory Latency
+                                                                                   (Normalized)
+strategy in sparse fusion improves the performance in 88%                                         1.5
+of kernel combinations and matrices and provides a 1-3.9×                                         1.0
+improvement in both categories. The highest improvement                                           0.5
+belongs to kernel combination 1, where accessing 𝐿 values
+dominates the execution time, and reusing them after in-                                          2.5
+
+terleaved packing always leads to improvement. In kernel                                          2.0
+
+
+
+
+                                                                                 Potential Gain
+                                                                                  (Normalized)
+combinations including SpILU0 and SpIC0, the effect is lower                                      1.5
+
+since the accesses are more irregular than the rest.                                              1.0
+
+   Figure 6 top shows the average memory access latency [21]                                      0.5
+
+of sparse fusion, the fastest unfused implementation (ParSy),
+
+
+
+
+                                                                                                                               DT
+
+
+
+
+                                                                                                                                                                                          DT
+                                                                                                                  b
+
+
+
+
+                                                                                                                                               x)
+
+
+
+
+                                                                                                                                                          b
+
+
+
+
+                                                                                                                                                                         b
+                                                                                                                  *
+
+
+
+
+                                                                                                                                                          *
+
+
+
+
+                                                                                                                                                                         *
+                                                                                                              1
+
+
+
+
+                                                                                                                            A
+
+
+
+
+                                                                                                                                                                                          A
+                                                                                                                                                      ) −1
+
+
+
+
+                                                                                                                                                                     ) −1
+                                                                                                                                               *
+and the fastest fused partitioning-based implementation (Fused
+
+
+
+
+                                                                                                             L−
+
+
+
+
+                                                                                                                                           1
+                                                                                                                           D
+
+
+
+
+                                                                                                                                                                                      D
+                                                                                                                                           −
+
+
+
+
+                                                                                                                                                     LT
+                                                                                                         1
+
+
+
+
+                                                                                                                       ≈
+
+
+
+
+                                                                                                                                                                                      ≈
+                                                                                                                                        (L
+
+
+
+
+                                                                                                                                                                 U
+                                                                                                        L−
+
+
+
+
+                                                                                                                                                                                  T
+                                                                                                                                                                (L
+                                                                                                                      LU
+
+
+
+
+                                                                                                                                                    (L
+                                                                                                                                     *
+
+
+
+
+                                                                                                                                                                                 LL
+LBC) for all kernel combinations normalized over the ParSy
+
+
+
+
+                                                                                                                                    A
+average memory access latency (shown for matrix bone010
+                                                                              Figure 6: Average memory access latency (top) and the
+as an example, other matrices exhibit similar behavior). The
+                                                                              OpenMP potential gain (bottom) for matrix bone010.
+average memory access latency is used as a proxy for locality
+                                                                              The legends show the implementation, values are nor-
+and is computed using the number of accesses to L1, LLC,
+                                                                              malized over ParSy.
+and TLB measured with PAPI performance counters [42].
+   For kernels 1, 2, 4, 5, and 6 where the reuse ratio is larger
+than one, the memory access latency of ParSy is on average                    in the final wavefronts that makes the final s-partitions of
+1.3× larger than that of sparse fusion. Because of their high                 the LBC fused implementation imbalanced (a similar trend
+reuse ratio, these kernels benefit from optimizing locality be-               exists for kernel combination 5). For these kernel combina-
+tween kernels made possible via interleaved packing. ParSy                    tions, the code from sparse fusion has on average 33% fewer
+optimizes locality in each kernel individually. When applied                  synchronization barriers compared to ParSy due to merging.
+to the joint DAG, LBC can potentially improve the temporal                    For kernel combinations 1, 2, 3, and 6, the potential gain
+locality between kernels and thus there is only a small gap                   in sparse fusion is 1.3× less than that of ParSy. Merging in
+between the memory access latency of sparse fusion and                        sparse fusion reduces the number of synchronizations in the
+that of fused LBC. For kernel combination 3 where the reuse                   fused code on average by 50% compared to that of ParSy. The
+ratio is smaller than one, the gap between the memory access                  sparsity pattern of matrices has a direct influence on thread
+latency of sparse fusion and fused LBC is larger than the                     parallelism. To ensure sufficient parallel iterations, all matri-
+gap between the memory access latency of sparse fusion and                    ces are reordered with METIS, which also allows different
+ParSy. Sparse fusion and ParSy both improve data locality                     schedulers to enhance the load balance. The exploration of
+within each kernel for these kernel combinations.                             techniques that do not rely on METIS is a topic for future
+                                                                              work.
+Load Balance and Synchronization in Sparse Fusion. Figure 6
+bottom shows the OpenMP potential gain [34] of sparse                         Inspector Time. Figure 7 shows the number of times that the
+fusion, ParSy, and Fused LBC for all kernel combinations                      executor should run to amortize the cost of inspection for
+normalized over ParSy’s potential gain (shown for matrix                      implementations that have an inspector. For space reasons,
+bone010 as an example). The OpenMP potential gain is a met-                   only combinations 3 and 5 are shown, others follow the same
+ric in Vtune [53] that shows the total parallelism overhead,                  trend. The number of executor runs (NER) that amortize the
+e.g., wait-time due to load imbalance and synchronization                     cost of inspector for an implementation is calculated using
+                                                                              𝐵𝑎𝑠𝑒𝑙𝑖𝑛𝑒 𝑇 𝑖𝑚𝑒 − 𝐸𝑥𝑒𝑐𝑢𝑡𝑜𝑟 𝑇 𝑖𝑚𝑒 . The baseline time is obtained by
+                                                                                      𝐼𝑛𝑠𝑝𝑒𝑐𝑡𝑜𝑟 𝑇 𝑖𝑚𝑒
+overhead, divided by the number of threads. This metric is
+used to measure the load imbalance and synchronization                        running each kernel individually with a sequential imple-
+overhead in ParSy, fused LBC, and sparse fusion.                              mentation, and the inspector and executor times belong to
+   Kernel combination 3 has slack vertices that provide oppor-                the specific implementation. When NER is negative, it means
+tunities to balance workloads. For example, for the studied                   the inspector is not amortized in that tool. The fused LBC im-
+matrices, between 39-82% of vertices can be slacked, thus                     plementation has a NER of 3.1-745. The high inspection time
+the potential gain balance of ParSy is 1.6× larger than that of               is because of the high cost of converting the joint DAG into a
+sparse fusion and 2.4× lower than that of fused LBC. ParSy                    chordal DAG, typically consuming 64% of its inspection time.
+can only improve load balance using the workloads of an                       The NER of the fused DAGP implementation is either nega-
+individual kernel. As shown in Figure 1, for kernel combina-                  tive or higher than 80. The fused wavefront implementation
+tion 4, the joint DAG has a small number of parallel iterations               sometimes has a negative NER because the executor time
+SC ’23, November 12–17, 2023, Denver, CO, USA                                                                                                          Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+                           30     TRSV-MV
+                                                                                                                                                   102
+                           20
+Number of Executor Runs
+
+
+
+
+                           10
+                                                                                                                                                   101
+
+
+
+
+                                                                                                                                 Time (seconds)
+                            0
+
+                          −10                                                                                                                      100
+                           30     ILU0-TRSV
+
+                           20
+                                                                                                                                                  10−1                                                          LBC One DAG
+                           10                                                                                                                                                                                   LBC Joint DAG
+                            0                                                                                                                     10−2                                                          DAGP One DAG
+                                                                                                                                                                                                                DAGP Joint DAG
+                          −10
+                                            sion   ParS
+                                                        y   MKL                   ont          G LB
+                                                                                                   C               GP
+                                     e Fu                                    avefr         t-DA                G DA                                                 0   1            2   3          4       5          6
+                                Spars                                    AG W         Join                 t-DA
+                                                                    int-D                              Join
+                                                                  Jo                                                                                                                         NNZ                               1e7
+
+
+
+Figure 7: The number of executor runs to amortize                                                                       Figure 8: Performance of DAGP and LBC DAG parti-
+inspector cost. Values are clipped between -10 and 30.                                                                  tioners for DAGs with different number of edges in an
+(lower and positive values are better)                                                                                  individual and joint DAG from fusing SpTRSV with
+                                                                                                                        SpMV kernels (lower is better)
+is slower than the baseline time. As shown, sparse fusion,
+                                                                                                                                                       2
+MKL, and ParSy have the lowest NER among all implemen-                                                                                            10
+
+
+tations. Sparse fusion’s low inspection time is due to pairing                                                                                    10
+                                                                                                                                                       1
+
+
+
+
+                                                                                                                        Time (seconds)
+strategies that enable partitioning one DAG at a time. Ker-
+nel combinations such as SpIC0-TRSV and SpILU0-TRSV                                                                                               10
+                                                                                                                                                       0
+
+
+
+
+only need one iteration to amortize the inspection time and                                                                                        −1
+                                                                                                                                           10
+SpTRSV-SpMV, SpTRSV-SpTRSV, and SpMV-SpTRSV need                                                                                                                                                            GS ParSy
+between 11-50 iterations. Sparse kernel combinations are                                                                                   10
+                                                                                                                                                   −2
+                                                                                                                                                                                                            GS Sparse Fusion
+routinely used in iterative solvers in scientific applications.                                                                                    −3
+                                                                                                                                                                                                            GS Joint-DAG
+                                                                                                                                           10
+Even with preconditioning, these solvers typically converge                                                                                                10
+                                                                                                                                                                5
+                                                                                                                                                                            10
+                                                                                                                                                                                 6
+                                                                                                                                                                                                   10
+                                                                                                                                                                                                        7
+                                                                                                                                                                                                                      10
+                                                                                                                                                                                                                           8
+
+
+to an accurate solution after tens of thousands of iterations                                                                                                                                NNZ
+[4, 11, 27], hence amortizing the overhead of inspection.
+   Figure 8 compares the performance of two DAG partition-                                                              Figure 9: Performance of Guass-Seidel (GS) using un-
+ers, DAGP and LBC, for different sizes of sparse DAGs to                                                                fused (GS ParSy) and fused implementations, i.e. sparse
+demonstrate the expensive inspection time of fused joint-                                                               fusion (GS Sparse Fusion) and best of joint DAG meth-
+DAG implementations in Figure 7. In the one-DAG config-                                                                 ods (GS Joint-DAG) for matrices of different nonzeros.
+uration, the DAG partitioner partitions the DAG of sparse                                                               (lower is better)
+triangular solve (SpTRSV) CSR. In the joint DAG configu-
+ration, the DAG partitioner partitions the joint DAG of the
+sparse matrix-vector multiplication (SpMV) CSR and SpTRSV                                                               end-to-end case study. GS iteratively solves for the unknown
+CSR. To compare the joint DAG configuration with the one-                                                               vector 𝑥 in 𝐴𝑥 = 𝑏 where 𝐴 is a sparse symmetric matrix
+DAG configuration, the x-axis shows the number of edges                                                                 stored in a CSR format, and 𝑏 is a vector. We specifically use
+in one of the DAGs, i.e., SpTRSV DAG. The number of edges                                                               backward GS [32] that in its 𝑖 𝑡ℎ iteration updates the solution
+in the joint DAG is three times the number of edges in the                                                              by computing (𝐷 − 𝐹 )𝑥𝑖+1 = 𝐸𝑥𝑖 + 𝑏 where 𝐷, 𝐹 , and 𝐸 are
+SpTRSV DAG. As shown in Figure 8, DAGP in both one-DAG                                                                  diagonal, lower triangular, and upper triangular matrices
+and joint-DAG configurations is slower than LBC for both                                                                with a decomposition of 𝐴 = 𝐷 − 𝐹 − 𝐸, respectively. Each
+small and large-size DAGs. Also, DAGP on the joint DAG                                                                  iteration of GS computes an SpMV followed by SpTRSV. By
+runs out of memory for the last seven large DAGs (hence                                                                 unrolling the outermost loop of GS, Sparse Fusion has the
+not shown in the figure).                                                                                               opportunity to fuse more than two loops, e.g., unrolling one
+                                                                                                                        iteration exposes four kernels/loops for fusion; unrolling
+4.3                              Sparse Fusion Extension                                                                loops of iterative solvers for performance is a commonly
+                                                                                                                        used approach, e.g., 𝑠-step solvers [6].
+We discuss the potential for sparse fusion when fusing more
+                                                                                                                           The choice of SPD matrices guarantees convergence in GS.
+than two loops and parallel loops.
+                                                                                                                        The linear system corresponding to each matrix is solved for
+Gauss-Seidel, a case study for fusing more than two loops.                                                              either the accuracy threshold of 10−6 or the most accurate
+To demonstrate the efficiency of sparse fusion in merging                                                               solution after 1000 iterations. To detect profitable loops for
+more than two loops, we use Gauss-Seidel (GS) [32] as an                                                                sparse fusion and joint-DAG approaches, we exhaustively
+Runtime Composition of Iterations for Fusing Loop-carried Sparse Dependence                        SC ’23, November 12–17, 2023, Denver, CO, USA
+
+
+          25
+                                                                              sparse polyhedral framework [40] also provide techniques
+                                                     MKL
+                                                     Sparse Fusion            to optimize a sparse kernel with loop-carried dependence.
+          20                                                                  These libraries and frameworks provide an efficient imple-
+GFLOP/s
+
+
+
+
+                                                                              mentation for their supported sparse kernels.
+          15
+                                                                                  Inspector-executor frameworks commonly use wavefront
+          10                                                                  parallelism [19, 44] to parallelize sparse matrix computations
+                                                                              with loop-carried dependencies. Recently, task coarsening
+           5
+                                                                              approaches such as LBC [10], HDagg [50] and DAGP [23]
+               10
+                    5
+                        10
+                             6
+                                        10
+                                             7
+                                                       10
+                                                            8                 coarsen wavefronts and thus generate code that is optimized
+                                  NNZ                                         for parallelism, load balance, and locality. While available
+                                                                              approaches can provide efficient optimizations for sparse
+Figure 10: Performance of fused SpMV-SpMV in sparse                           kernels with or without loop-carried dependencies, they can
+fusion compared with the unfused MKL performance                              only optimize sparse kernels individually.
+                                                                                  A number of libraries and compiler frameworks provide
+search for a fusion of 2–6 loops and select the fastest code.                 parallel implementations of fused sparse kernels with no
+Figure 9 compares the performance of GS using sparse fusion                   loop-carried dependencies, such as tensor multiplication ker-
+(GS Sparse Fusion), ParSy (GS ParSy), and the best of joint-                  nels in ReACT [51] and SparseLNR [17], two or more SpMV
+DAG implementations (GS Joint-DAG) for all the selected                       kernels [24, 30] or SpMV and dot products [1, 16, 18]. The for-
+matrices. In more than 96% of the matrices, GS-Sparse-Fusion                  mulation of 𝑠-step Krylov solvers [6] has enabled iterations of
+is faster than GS ParSy and GS joint-DAG. GS Sparse Fusion                    iterative solvers to be interleaved and hence multiple SpMV
+also provides an average speedup of 1.3× and 1.8× over GS                     kernels are optimized simultaneously by replicating com-
+ParSy and GS Joint-DAG, respectively, demonstrating the                       putations to minimize communication costs [24, 30]. Sparse
+efficiency of sparse fusion when fusing more than two loops                   tiling [37–39, 41] is an inspector executor approach that uses
+to accelerate iterative solvers. We also found that fusing more               manually written inspectors [37, 39] to group iterations of
+than 6 loops does not lead to improvement. In the reported                    different loops of a specific kernel such as Gauss-Seidel [39]
+execution times for sparse fusion in Figure 9, 37%, 8%, and                   and Moldyn [37] and is generalized for parallel loops with-
+55% of data points are obtained from fusing two, four, and six                out loop-carried dependencies [41]. Sparse fusion optimizes
+loops respectively. This indicates the value of fusing more                   combinations of sparse kernels where at least one of the
+than two loops in iterative solvers.                                          kernels has loop-carried dependencies.
+
+Fusing parallel loops. While sparse fusion and ICO are de-
+                                                                              6   CONCLUSION
+signed for loops with carried dependence, they can also
+be used to fuse parallel loops, such as the sparse matrix-                    We present sparse fusion and demonstrate how it improves
+vector product (SpMV) with SpMV. Figure 10 compares the                       parallelism, load balance, and data locality in sparse matrix
+performance of fused SpMV-SpMV with the unfused MKL                           combinations compared to when sparse kernels are opti-
+implementation. As shown, sparse fusion provides an aver-                     mized separately. Sparse fusion inspects the DAGs of the
+age speedup of 1.18× over MKL. The sparse fusion imple-                       input sparse kernels and uses the ICO algorithm to balance
+mentation does not benefit from vector instructions, while                    the workload between wavefronts and determine whether to
+MKL is a highly-optimized code. Sparse fusion focuses on                      optimize data locality within or between the kernels. Sparse
+thread parallelism and improves zero-stride (temporal local-                  fusion’s generated code outperforms state-of-the-art imple-
+ity) and unit-stride (spatial locality), potentially improving                mentations for sparse matrix optimizations. In future work,
+vectorization when combined with existing vectorization                       we plan to investigate strategies that enable sparse fusion
+techniques [8, 47] for sparse matrix kernels.                                 for arbitrary sparse operations.
+
+5              RELATED WORK                                                   ACKNOWLEDGMENTS
+Parallel implementations of individual sparse matrix ker-                     We thank the reviewers for their constructive feedback. This
+nels exist in both highly-optimized libraries [22, 29] and                    work is supported by NSERC Discovery Grants (RGPIN-
+compiler frameworks [2, 9, 31, 40, 48]. High-performance                      06516, DGECR00303, RGPIN-2023-04897, DGECR-2023-00133),
+sparse libraries optimize a sparse kernel such as [43, 45, 49]                National Science Foundation (NSF CCF-2106621), the Canada
+optimizes SpTRSV, [3, 28] optimizes SpMV, and MKL [46]                        Research Chairs program, the Ontario Early Researcher Award,
+contains optimized versions of several sparse kernels individ-                Chameleon Project [26] and the Digital Research Alliance of
+ually. Compiler frameworks such as Sympiler [7, 9, 12] and                    Canada (www.alliancecan.ca).
+SC ’23, November 12–17, 2023, Denver, CO, USA                                       Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+
+REFERENCES                                                                     [18] Pieter Ghysels and Wim Vanroose. 2014. Hiding global synchronization
+ [1] Emmanuel Agullo, Jim Demmel, Jack Dongarra, Bilel Hadri, Jakub                 latency in the preconditioned conjugate gradient algorithm. Parallel
+     Kurzak, Julien Langou, Hatem Ltaief, Piotr Luszczek, and Stanimire             Comput. 40, 7 (2014), 224–238.
+     Tomov. 2009. Numerical linear algebra on emerging architectures:          [19] R Govindarajan and Jayvant Anantpur. 2013. Runtime dependence
+     The PLASMA and MAGMA projects. In Journal of Physics: Conference               computation and execution of loops on heterogeneous systems. In
+     Series, Vol. 180. IOP Publishing, 012037.                                      Proceedings of the 2013 IEEE/ACM International Symposium on Code
+ [2] Willow Ahrens, Daniel Donenfeld, Fredrik Kjolstad, and Saman Ama-              Generation and Optimization (CGO). IEEE Computer Society, 1–10.
+     rasinghe. 2023. Looplets: A Language for Structured Coiteration. In       [20] Laura Grigori and Sophie Moufawad. 2015. Communication avoiding
+     Proceedings of the 21st ACM/IEEE International Symposium on Code               ILU0 preconditioner. SIAM Journal on Scientific Computing 37, 2 (2015),
+     Generation and Optimization. 41–54.                                            C217–C246.
+ [3] Arash Ashari, Naser Sedaghati, John Eisenlohr, Srinivasan                 [21] John L Hennessy and David A Patterson. 2017. Computer architecture:
+     Parthasarath, and P Sadayappan. 2014. Fast sparse matrix-vector                a quantitative approach. Elsevier.
+     multiplication on GPUs for graph applications. In SC’14: Proceedings      [22] Pascal Hénon, Pierre Ramet, and Jean Roman. 2002. PASTIX: a high-
+     of the International Conference for High Performance Computing,                performance parallel direct solver for sparse symmetric positive defi-
+     Networking, Storage and Analysis. IEEE, 781–792.                               nite systems. Parallel Comput. 28, 2 (2002), 301–321.
+ [4] Michele Benzi, Jane K Cullum, and Miroslav Tuma. 2000. Robust ap-         [23] Julien Herrmann, M Yusuf Ozkaya, Bora Uçar, Kamer Kaya, and
+     proximate inverse preconditioning for the conjugate gradient method.           Ümit VV Çatalyürek. 2019. Multilevel algorithms for acyclic partition-
+     SIAM Journal on Scientific Computing 22, 4 (2000), 1318–1332.                  ing of directed acyclic graphs. SIAM Journal on Scientific Computing
+ [5] Stephen Boyd, Stephen P Boyd, and Lieven Vandenberghe. 2004. Con-              41, 4 (2019), A2117–A2145.
+     vex optimization. Cambridge university press.                             [24] Mark Hoemmen. 2010. Communication-avoiding Krylov subspace meth-
+ [6] Erin Claire Carson. 2015. Communication-avoiding Krylov subspace               ods. University of California, Berkeley.
+     methods in theory and practice. Ph. D. Dissertation. UC Berkeley.         [25] George Karypis and Vipin Kumar. 1998. A software package for par-
+ [7] Kazem Cheshmi. 2022. Transforming Sparse Matrix Computations.                  titioning unstructured graphs, partitioning meshes, and computing
+     Ph. D. Dissertation. University of Toronto (Canada).                           fill-reducing orderings of sparse matrices. University of Minnesota,
+ [8] Kazem Cheshmi, Zachary Cetinic, and Maryam Mehri Dehnavi. 2022.                Department of Computer Science and Engineering, Army HPC Research
+     Vectorizing sparse matrix computations with partially-strided codelets.        Center, Minneapolis, MN (1998).
+     In SC22: International Conference for High Performance Computing,         [26] Kate Keahey, Jason Anderson, Zhuo Zhen, Pierre Riteau, Paul Ruth,
+     Networking, Storage and Analysis. IEEE, 1–15.                                  Dan Stanzione, Mert Cevik, Jacob Colleran, Haryadi S. Gunawi, Cody
+ [9] Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and                        Hammock, Joe Mambretti, Alexander Barnes, François Halbach, Alex
+     Maryam Mehri Dehnavi. 2017. Sympiler: transforming sparse                      Rocha, and Joe Stubbs. 2020. Lessons Learned from the Chameleon
+     matrix codes by decoupling symbolic analysis. In Proceedings of the            Testbed. In Proceedings of the 2020 USENIX Annual Technical Conference
+     International Conference for High Performance Computing, Networking,           (USENIX ATC ’20). USENIX Association.
+     Storage and Analysis. 1–13.                                               [27] David S Kershaw. 1978. The incomplete Cholesky-conjugate gradient
+[10] Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and                        method for the iterative solution of systems of linear equations. Journal
+     Maryam Mehri Dehnavi. 2018. ParSy: inspection and transfor-                    of computational physics 26, 1 (1978), 43–65.
+     mation of sparse matrix computations for parallelism. In SC18:            [28] Jiajia Li, Guangming Tan, Mingyu Chen, and Ninghui Sun. 2013. SMAT:
+     International Conference for High Performance Computing, Networking,           an input adaptive auto-tuner for sparse matrix-vector multiplication.
+     Storage and Analysis. IEEE, 779–793.                                           In Proceedings of the 34th ACM SIGPLAN conference on Programming
+[11] Kazem Cheshmi, Danny M Kaufman, Shoaib Kamil, and Maryam Mehri                 language design and implementation. 117–126.
+     Dehnavi. 2020. NASOQ: numerically accurate sparsity-oriented QP           [29] Xiaoye S Li. 2005. An overview of SuperLU: Algorithms, implementa-
+     solver. ACM Transactions on Graphics (TOG) 39, 4 (2020), 96–1.                 tion, and user interface. ACM Transactions on Mathematical Software
+[12] Kazem Cheshmi, Michelle Mills Strout, and Maryam Mehri Dehnavi.                (TOMS) 31, 3 (2005), 302–325.
+     2022. Optimizing sparse computations jointly. In Proceedings of the       [30] M. MehriDehnavi, Y. El-Kurdi, J. Demmel, and D. Giannacopoulos. 2013.
+     27th ACM SIGPLAN Symposium on Principles and Practice of Parallel              Communication-Avoiding Krylov Techniques on Graphic Processing
+     Programming. 459–460.                                                          Units. IEEE Transactions on Magnetics 49, 5 (2013), 1749–1752. https:
+[13] Edmond Chow and Aftab Patel. 2015. Fine-grained parallel incomplete            //doi.org/10.1109/TMAG.2013.2244861
+     LU factorization. SIAM journal on Scientific Computing 37, 2 (2015),      [31] Mahdi Soltan Mohammadi, Tomofumi Yuki, Kazem Cheshmi, Eddie C
+     C169–C193.                                                                     Davis, Mary Hall, Maryam Mehri Dehnavi, Payal Nandy, Catherine
+[14] Timothy A Davis. 2006. Direct methods for sparse linear systems. SIAM.         Olschanowsky, Anand Venkat, and Michelle Mills Strout. 2019. Sparse
+[15] Timothy A Davis and Yifan Hu. 2011. The University of Florida sparse           computation data dependence simplification for efficient compiler-
+     matrix collection. ACM Transactions on Mathematical Software (TOMS)            generated inspectors. In Proceedings of the 40th ACM SIGPLAN Confer-
+     38, 1 (2011), 1.                                                               ence on Programming Language Design and Implementation. 594–609.
+[16] Maryam Mehri Dehnavi, David M Fernández, and Dennis Gianna-               [32] Yousef Saad. 2003. Iterative methods for sparse linear systems. SIAM.
+     copoulos. 2011. Enhancing the performance of conjugate gradient           [33] Yousef Saad and Andrei V Malevsky. 1995. P-Sparslib: a portable library
+     solvers on graphic processing units. IEEE Transactions on Magnetics            of distributed memory sparse iterative solvers. In Proceedings of Parallel
+     47, 5 (2011), 1162–1165.                                                       Computing Technologies (PaCT-95), 3-rd international conference, St.
+[17] Adhitha Dias, Kirshanthan Sundararajah, Charitha Saumya, and Milind            Petersburg. Citeseer.
+     Kulkarni. 2022. SparseLNR: accelerating sparse tensor computations        [34] Intel Software. 2018.       OpenMP potential gain definition in in-
+     using loop nest restructuring. In Proceedings of the 36th ACM Interna-         tel VTune.            https://software.intel.com/content/www/us/en/
+     tional Conference on Supercomputing. 1–14.                                     develop/documentation/vtune-help/top/reference/cpu-metrics-
+                                                                                    reference/openmp-potential-gain.html
+Runtime Composition of Iterations for Fusing Loop-carried Sparse Dependence                                SC ’23, November 12–17, 2023, Denver, CO, USA
+
+
+[35] Saeed Soori, Aditya Devarakonda, Zachary Blanco, James Demmel,                   In 2022 IEEE International Parallel and Distributed Processing Sympo-
+     Mert Gurbuzbalaban, and Maryam Mehri Dehnavi. 2018. Reducing                     sium (IPDPS). IEEE, 1217–1227.
+     communication in proximal Newton methods for sparse least squares           [51] Tong Zhou, Ruiqin Tian, Rizwan A Ashraf, Roberto Gioiosa, Gokcen
+     problems. In Proceedings of the 47th International Conference on Parallel        Kestor, and Vivek Sarkar. 2022. ReACT: Redundancy-Aware Code
+     Processing. 1–10.                                                                Generation for Tensor Expressions. (2022).
+[36] Bartolomeo Stellato, Goran Banjac, Paul Goulart, Alberto Bemporad,          [52] Sicong Zhuang and Marc Casas. 2017. Iteration-fusing conjugate gra-
+     and Stephen Boyd. 2020. OSQP: An operator splitting solver for qua-              dient. In Proceedings of the International Conference on Supercomputing.
+     dratic programs. Mathematical Programming Computation (2020),                    1–10.
+     1–36.                                                                       [53] Intel Developer Zone. [n. d.]. Intel VTune Amplifier, 2017. Documen-
+[37] Michelle Mills Strout, Larry Carter, and Jeanne Ferrante. 2003. Compile-         tation at the URL: https://software.intel.com/en-us/intel-vtune-amplifier-
+     time composition of run-time data and iteration reorderings. In Proceed-         xe-support/documentation ([n. d.]).
+     ings of the ACM SIGPLAN 2003 conference on Programming language
+     design and implementation. 91–102.
+[38] Michelle Mills Strout, Larry Carter, Jeanne Ferrante, Jonathan Free-
+     man, and Barbara Kreaseck. 2002. Combining performance aspects of
+     irregular gauss-seidel via sparse tiling. In International Workshop on
+     Languages and Compilers for Parallel Computing. Springer, 90–110.
+[39] Michelle Mills Strout, Larry Carter, Jeanne Ferrante, and Barbara
+     Kreaseck. 2004. Sparse tiling for stationary iterative methods. The
+     International Journal of High Performance Computing Applications 18,
+     1 (2004), 95–113.
+[40] Michelle Mills Strout, Mary Hall, and Catherine Olschanowsky. 2018.
+     The sparse polyhedral framework: Composing compiler-generated
+     inspector-executor code. Proc. IEEE 106, 11 (2018), 1921–1934.
+[41] Michelle Mills Strout, Fabio Luporini, Christopher D Krieger, Carlo
+     Bertolli, Gheorghe-Teodor Bercea, Catherine Olschanowsky, J Ramanu-
+     jam, and Paul HJ Kelly. 2014. Generalizing run-time tiling with the
+     loop chain abstraction. In 2014 IEEE 28th International Parallel and
+     Distributed Processing Symposium. IEEE, 1136–1145.
+[42] Dan Terpstra, Heike Jagode, Haihang You, and Jack Dongarra. 2010.
+     Collecting performance data with PAPI-C. In Tools for High Perfor-
+     mance Computing 2009. Springer, 157–173.
+[43] Ehsan Totoni, Michael T Heath, and Laxmikant V Kale. 2014. Structure-
+     adaptive parallel solution of sparse triangular linear systems. Parallel
+     Comput. 40, 9 (2014), 454–470.
+[44] Anand Venkat, Mahdi Soltan Mohammadi, Jongsoo Park, Hongbo
+     Rong, Rajkishore Barik, Michelle Mills Strout, and Mary Hall. 2016.
+     Automating wavefront parallelization for sparse matrix computations.
+     In Proceedings of the International Conference for High Performance
+     Computing, Networking, Storage and Analysis. IEEE Press, 41.
+[45] Richard Vuduc, Shoaib Kamil, Jen Hsu, Rajesh Nishtala, James W
+     Demmel, and Katherine A Yelick. 2002. Automatic performance tuning
+     and analysis of sparse triangular solve. ICS.
+[46] Endong Wang, Qing Zhang, Bo Shen, Guangyong Zhang, Xiaowei Lu,
+     Qing Wu, and Yajuan Wang. 2014. Intel math kernel library. In High-
+     Performance Computing on the Intel® Xeon Phi™. Springer, 167–188.
+[47] Lucas Wilkinson, Kazem Cheshmi, and Maryam Mehri Dehnavi. 2023.
+     Register Tiling for Unstructured Sparsity in Neural Network Inference.
+     Proceedings of the ACM on Programming Languages 7, PLDI (2023),
+     1995–2020.
+[48] Zihao Ye, Ruihang Lai, Junru Shao, Tianqi Chen, and Luis Ceze. 2023.
+     SparseTIR: Composable abstractions for sparse compilation in deep
+     learning. In Proceedings of the 28th ACM International Conference on Ar-
+     chitectural Support for Programming Languages and Operating Systems,
+     Volume 3. 660–678.
+[49] Buse Yılmaz, Buğrra Sipahioğrlu, Najeeb Ahmad, and Didem Unat.
+     2020. Adaptive Level Binning: A New Algorithm for Solving Sparse
+     Triangular Systems. In Proceedings of the International Conference on
+     High Performance Computing in Asia-Pacific Region. 188–198.
+[50] Behrooz Zarebavani, Kazem Cheshmi, Bangtian Liu, Michelle Mills
+     Strout, and Maryam Mehri Dehnavi. 2022. HDagg: hybrid aggregation
+     of loop-carried dependence iterations in sparse matrix computations.
+               Appendix: Artifact Description/Artifact Evaluation
+
+ARTIFACT DOI                                                            should be used to run the experiments. We show all steps to run
+https://doi.org/10.5281/zenodo.8088414                                  experiments in this section:
+
+ARTIFACT IDENTIFICATION
+1 ARTIFACT IDENTIFICATION
+We provide details of how to run the experiments in the sparse            (1) The sympiler-bench repository should be cloned:
+fusion paper. Sparse fusion is a method that fuses two sparse kernels         git          clone         https://github.com/cheshmi/
+where one of them carries dependence by building a fused schedule             sc23-ad-sparse-fusion.git
+using an inspector and then running the executor. We provide                  cd sc23-ad-sparse-fusion
+a Singularity image that contains all the binaries needed to run              You can follow the updated experiment flow provided in the
+the experiments. We also provide the instructions for building the            repository or the steps provided here.
+binaries from the C++ source code. The artifact includes the details      (2) The singularity image (artifact.sif) should be copied from
+of the system, the experiments, and how to execute them on a                  the Zenodo repository inside cd sc23-ad-sparse-fusion:
+multicore processor. The artifact also shows how to reproduce                 https://zenodo.org/record/8088414
+the figures of the paper that compare the performance of sparse               You can test the image by running the following command
+fusion with state-of-the-art libraries such as Intel MKL and existing         from the current directory:
+scheduling methods such as wavefront parallelism.                             singularity exec artifact.sif /source/fusion/
+                                                                              build/demo/sptrsv_sptrsv_demo
+REPRODUCIBILITY OF EXPERIMENTS                                                The output is a set of comma-separated values such as spec-
+                                                                              ifications for a random matrix and the execution time of
+2 REPRODUCIBILITY OF EXPERIMENTS                                              different tools for the matrix.
+This section describes the list of experiments, expected results,         (3) You can use the following script to download matrices, run
+estimated runtime, and how results can be reproduced using the                all experiments and plot them (takes half an hour):
+provided singularity container image.                                         bash run_sparse_fusion_ad.sh
+                                                                              Otherwise, you can follow below steps.
+2.1    Expected Results                                                   (4) The datasets should be downloaded by calling:
+We provide instructions on reproducing Figures 5, 7, 8, and 9 of              bash dl_matrix_dataset.sh
+the submitted manuscript. Figures 5, 8, and 9 compare the per-                Matrices are downloaded into the mm directory in the current
+formance of sparse fusion with MKL, ParSy, and three joint-DAG                directory (This requires an internet connection). Only 10 out
+approaches for 6 different kernel combinations. Figure 7 compares             of 132 matrices are selected and takes 10 min.
+the inspection overhead of sparse fusion with ParSy and joint-DAG         (5) The sparse fusion (Experiment 1) experiment can be executed
+approaches. To lower the evaluation time, we use a small subset,              by emitting (10 min):
+i.e., 10 of 132 matrices used in the paper.                                   bash run_sfusion.sh
+                                                                              You might need to update scripts with absolute paths to
+   (1) Fused kernel combinations for the selected matrices: This              the dataset and the image file. You can schedule scripts on
+       experiment compares the performance of all 6 kernel combi-             compute nodes using SLURM after the header information
+       nations using sparse fusion with joint DAG LBC, joint DAG              is updated.
+       wavefront, and ParSy. These experiments generate part of           (6) The MKL evaluation (Experiment 2) can be done by running
+       the data for Figures 5 and 7.                                          ( 10 min):
+   (2) Fused kernel combinations for the selected matrices for the            bash run_mkl.sh
+       MKL library: This experiment is necessary for reproducing          (7) The DAGP evaluation (Experiment 3) can be reproduced by
+       Figures 5 and 7.                                                       calling ( 10 min):
+   (3) Fused kernel combinations for the selected matrices for the            bash run_dagp.sh
+       joint DAG using DAGP.                                              (8) The Gauss-Seidel case study (Experiment 4) can be repro-
+   (4) Fused Gauss-Seidel for the selected matrices from SuiteS-              duced by calling ( 10 min):
+       parse: This experiment compares sparse fusion with ParSy,              bash run_gs.sh
+       joint DAG LBC, and joint DAG wavefront. Figure 8 will be           (9) Upon successful completion of experiments, all results
+       reproduced as a result of this experiment.                             should be stored as comma-separated values (CSV) files un-
+                                                                              der the ./logs/ directory and are ready to be plotted.
+2.2    Experiment Workflow                                               (10) To plot, call:
+To run the list of experiments, the singularity images and matrix             bash plot.sh
+datasets should be downloaded first, and then provided scripts                Plots are stored in the current directory as PDF files.
+                                                                                                                            Cheshmi, et al.
+
+
+ARTIFACT DEPENDENCIES REQUIREMENTS                                           cmake -DCMAKE_BUILD_TYPE=Release -S . -B build
+                                                                             cmake –build build –config Release -j 6
+3 ARTIFACT DEPENDENCIES &
+                                                                         (3) To use the built code as a library, you will need to link it with
+  REQUIREMENTS                                                               sympiler and include sympiler/include/ in your build
+This section describes hardware and software dependencies to build           system. For updated information please see Sympiler docu-
+and run the artifact.                                                        mentation.
+
+3.1    Hardware Resources
+The selected architecture in the paper is an Intel Cascadelake pro-
+cessor with 20 cores. We use the Niagara supercomputer provided
+by the digital alliance Canada. Experiments are reproducible in
+other shared-memory multi-core processors.
+
+3.2    Operating Systems
+The code is tested on Linux operating systems, namely Ubuntu22
+and CentOS8. The code does not benefit from any Linux-specific
+feature and is expected to work on Mac and Windows machines.
+
+3.3    Software Libraries
+This section provides details of the required packages for this arti-
+fact. All required packages are installed inside the singularity im-
+age(version v.3.7 or higher). However, for building from the source,
+the following packages are required.
+   (1) a C++ compiler (gcc-11), CMake 3.2, OpenMP, and Git for
+       pulling and building the artifact from source code.
+   (2) MKL Library(v.2021) for comparing its performance.
+   (3) python3 for plotting figures.
+   (4) Sympiler code generator and LBC for comparison and
+       its code is provided as a part of the artifact. The latest
+       version is obtained from https://github.com/sympiler/
+       sympiler.git
+   (5) DAGP for comparison with other methods.
+   (6) Singularity container for using provided binaries. When bi-
+       naries are built from source code, the container is not needed.
+
+3.4    Input Dataset
+We use matrices from the SuiteSparse matrix repository. All sym-
+metric positive definite matrices larger than 1 million nonzero ele-
+ments are selected. A script, dl_matrix_dataset.sh is provided
+to download matrices.
+
+ARTIFACT INSTALLATION DEPLOYMENT
+PROCESS
+4 ARTIFACT INSTALLATION & DEPLOYMENT
+  PROCESS
+Sparse fusion can be built from the source and deployed into other
+algorithms/code bases as a library. Here we provide instructions
+to build sparse fusion from the source. Sparse fusion is integrated
+into Sympiler, an open-source library and code generator.
+   (1) obtaining the source code: The sympiler-bench repository
+       should be cloned:
+       git clone –recursive https://github.com/sympiler/
+       sympiler.git
+   (2) Building from source:
+       cd sympiler
+

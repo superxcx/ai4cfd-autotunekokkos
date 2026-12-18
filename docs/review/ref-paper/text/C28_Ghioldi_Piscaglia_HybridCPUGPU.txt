@@ -1,0 +1,1677 @@
+Received: 18 April 2023    Revised: 19 February 2024      Accepted: 21 April 2024
+
+DOI: 10.1002/fld.5297
+
+
+RESEARCH ARTICLE
+
+
+
+
+A hybrid CPU-GPU paradigm to accelerate reactive
+CFD simulations
+
+Federico Ghioldi                      Federico Piscaglia
+
+Department of Aerospace Science and
+Technology (DAER), Politecnico di                      Abstract
+Milano, Milan, Italy                                   The solution of reactive computational fluid dynamics (CFD) simula-
+                                                       tions is accelerated by the implementation of a hybrid central processing
+Correspondence
+Federico Ghioldi, Department of                        unit/graphics processing units (CPU/GPU) Finite Volume solver based on the
+Aerospace Science and Technology                       operator-splitting strategy, where the chemistry integration is treated indepen-
+(DAER), Politecnico di Milano, via La
+Masa 34, I-20156 Milan, Italy.
+                                                       dently of the flow solution. The integration of ordinary differential equations
+Email: federico.ghioldi@polimi.it                      (ODEs) describing the finite-rate chemical kinetics is solved by an adaptive
+                                                       multi-block explicit solver on GPUs, while the load of the fluid solution is dis-
+                                                       tributed on a multicore CPU algorithm. The resulting speed-up for reactive
+                                                       CFD simulations is up to 10×; the performance gain increases with the size of
+                                                       the mechanism. The proposed implementation is general and can be applied
+                                                       to any CFD problem where the governing equations for the fluid transport are
+                                                       coupled with an ODE system. Code validation is performed against reference
+                                                       solutions on a selection of test cases involving reacting flows.
+
+                                                   KEYWORDS
+                                                       combustion modeling, computational engineering, GPGPU chemistry, HPC, hybrid CPU/GPU
+                                                       solver, OpenFOAM
+
+
+
+
+1         I N T RO DU CT ION
+
+The solution of systems of stiff ordinary differential equations (ODEs) is of key importance in advanced multiphysics
+computational fluid dynamics (CFD) simulations, for example, where the fluid transport is coupled to Lagrangian Parti-
+cle Tracking, to the deformation of solids in aeroelastic calculations or to the solution of finite-rate chemistry problems
+in reactive flow simulations. The large and ever-increasing size of detailed reaction mechanisms makes reactive flow
+simulations with finite-rate chemistry computationally very expensive. Reaction mechanisms for fuels relevant to aero-
+nautical and aerospace propulsion systems, such as hydrogen, liquid methane, or ethylene, may involve a large number
+of species1–3 ; a surrogate mechanism for liquid fuels may include hundreds of chemical species and thousands of ele-
+mentary reactions.4 The different characteristics and properties of the subproblems to be solved in reactive flows with
+finite-rate chemistry pose great challenges to the efficient treatment of the highly nonlinear partial differential equations
+(PDEs) used to describe the evolution of reacting flows.5–10 In solvers using the operator-splitting technique, the solution
+process is divided into separate problems, namely the fluid transport and the chemical mass action. For each Control
+Volume (CV), the chemical kinetics is integrated over the specified time step Δt as a system of Ns + 1 stiff ODEs to com-
+pute the reaction rates and the heat released by the reactions. The results from the fluid transport and the chemical
+mass action are finally combined to provide the overall solution. The technique of the operator splitting, also selected
+in this work, is widely applied in reactive flow simulations with finite-rate chemistry because it is very stable and
+
+Int J Numer Meth Fluids. 2024;96:1461–1488.                       wileyonlinelibrary.com/journal/fld            © 2024 John Wiley & Sons Ltd.   1461
+                                                                                                                                  10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1462                                                                                                      GHIOLDI and PISCAGLIA
+
+
+
+second-order accurate.11 An alternative is the Method of Lines (MOL), where the underlying system of PDEs is dis-
+cretized in space to give a system of ODEs in time.12,13 A discussion about the accuracy of the two methods is reported in
+Reference 14.
+    In reactive flow simulations with finite-rate chemistry, massive parallel computing can significantly reduce the com-
+putational cost and is becoming a very attractive solution, but: (a) high-fidelity simulations use very fine grids and a
+large number of cells, that pose more stringent constraints on the time-step advancement through the CFL criterion;
+(b) the finite-rate chemical kinetics forces additional limitations to the time steps for stable solution: when the chemi-
+cal time scales (that are proportional to the inverse of the eigenvalues of the chemical Jacobian) become too large, it is
+very difficult to maintain a well-conditioned matrix and the local time step of integration must be limited; (c) chemistry
+integration causes strong load unbalancing in the regions where integration of the chemistry problem is performed. The
+computational time required by such kind of simulations is therefore the primary bottleneck in industrial and academic
+studies today and in the foreseeable future even on large computers unless CFD algorithm developments are made which
+allow significant time step acceleration. ODE systems connected to finite-rate chemistry can be stiff for different reasons,
+namely: rapid decay of some species, strong coupling among different concentration rates, or for large time steps. Small
+mechanisms can present large stiffness as well. Algorithms to remove stiffness via reduced chemistry have been devel-
+oped in References 15 and 16. Solvers that are designed for stiff ODEs, known as stiff solvers, often exploit high-order
+implicit functions based on backward differentiation formulas (BDFs) and they involve expensive linear algebra opera-
+tions. The pay-off is that their integration time step and their numerical stability are larger compared to the nonstiff (often
+explicit) solvers. For a given mechanism, nonstiff solvers imply the use of extremely small time steps. New algorithmic
+and computer science techniques have been implemented through the years in the form of chemistry acceleration tools:
+In situ Adaptive Tabulation,17 Chemistry Agglomeration,18 Dimension Reduction and Dynamic Cell Clustering (DCC),19
+Dynamic Adaptive Chemistry (DAC) for on-the-fly mechanism reduction during reactive flow calculations,20 chemistry
+tabulation21,22 ; recently, the training and the application of Artificial Neural Networks to estimate the solution of the
+chemistry problem is under investigation.23–25 An overview of the available methods for realistic chemistry in large-scale
+computations is provided in Reference 15. In modern days, the research for methodologies to reduce the cost of integra-
+tion of the finite-rate chemical kinetic ODEs, as well as to speed up the overall reactive-flow computation, has increased
+the awareness in the combustion and software developer community to exploit the available fine-grain parallelism pro-
+vided by Graphics Processing Units (GPUs). In GPUs, a large number of cores is available at low cost and with sufficiently
+large bandwidth; that allows large user-base access to high-power parallel applications. Calculations of the reaction rates
+in direct numerical simulation (DNS) of reactive flows on GPU have been presented in Reference 26. A speedup of 22×
+in single precision calculations and of 9× in double precision was obtained for a 22 species mechanism by a Runge–Kutta
+(RK) solver running on GPU. An explicit fourth-order RK solver to calculate detailed hydrogen/air mechanisms in hyper-
+sonic conditions was applied in References 27 and 28 with a speedup of 75×. Similarly, two methods based on explicit RK
+algorithms for the treatment of chemical kinetic ODEs to be used with moderately stiff problems have been discussed in
+Reference 29: the RK Cash-Karp (RKCK)30 and the RK Chebyshev (RKC).31,32 Both solvers showed a substantial speedup
+(up to 126×) for a large number of reactions against CPU calculations. For a stiff problem and with small time steps, the
+RKC was able to fasten the simulation up to 17×. Moreover, a fourth-order Runge–Kutta–Fehlberg (RKF) with adaptive
+time step was presented in Reference 33, where a 25× acceleration on a 19 species/15 nonstiff reaction mechanism was
+obtained, under the application of a quasi-steady approximation of some radicals and reduction for fast elementary reac-
+tions in the chain. In Reference 34, domain regions are a priori decomposed according to the chemical kinetic time scales
+of their reactions; then, a hybrid ODE solver simultaneously runs on the GPU (explicitly) and the CPU (implicitly). All
+the mentioned works make use of explicit high-order RK solvers35 that allow for good accuracy even for moderately stiff
+initial value chemical problems.
+
+
+1.1       Motivation of this research
+
+There is renewed interest in aerospace toward green propulsion systems, with engineers working to bring new designs
+to market in the upcoming years. In order to meet regulatory requirements and market expectations, aircraft engines
+will need to operate within noise and climate constraints and to be able to operate on synthetic fuels generated from
+renewable energy. The research described in this paper is motivated by the need to speed up combustion simulations with
+finite-rate chemistry, where chemical non-equilibrium effects are imperative, in order to predict the pollutant emissions
+with different fuels and combustion modes. Heterogeneous supercomputing29,36 potentially represents a very effective
+                                                                                                                              10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                  1463
+
+
+
+solution to achieve this task: the chemistry problem can be computed on the GPU, while fluid transport and turbulence
+are computed on conventional CPU-based hardware technologies.
+
+
+1.2        Goals and highlights
+We describe the development of a GPGPU solver for reactive flow simulations with finite-rate chemistry to run on het-
+erogeneous supercomputers. Direct Integration (DI) of finite-rate chemistry problems on GPUs is linked to an implicit
+reactive flow solver for all flow speeds37 based on the operator splitting technique. Main features are:
+
+- Optimal co-design of novel algorithms for DI of the finite-rate chemistry problem on GPUs by algebraically stabilized
+  explicit approach based on RK method with adaptive time-stepping,38 to handle sensible levels of chemical stiffness, is
+  selected. While implicit schemes are characterized by unconditional stability, they are not the best solution for optimal
+  GPU performance, unless large and dense matrix systems are solved.39 This is due to the required divergence and
+  higher memory traffic typical of implicit ODE integrators.40
+- Parallelization is utilized for both chemical kinetics and fluid mechanics. The parallelization of the chemistry problem
+  occurs across both the mesh size and mechanism dimensions.
+- The approach does not necessitate any preprocessing nor tuning, maintaining its generality across various geometries,
+  chemical mechanisms, and thermodynamic conditions.
+
+    Algorithmic developments have been implemented in the form of a dynamic compilation unit written in the form of
+C++ and CUDA libraries that can be linked to any reactive flow solver available within the open-source C++ software
+OpenFOAM .41 The NVIDIA Tesla V100 GPU card has been the selected hardware for the tests because of its capability
+to perform fast double-precision calculations. The employed CPU cores are Intel® Xeon® Gold 6242R. Each node is com-
+posed of 40 cores. Input data for chemical kinetics and species thermodynamic properties of the mechanism are converted
+into the OpenFOAM format from Cantera42 by the in-house developed canteraToFoam converter tool. Effectiveness
+of the method is evaluated against implicit and explicit DI of the finite-rate chemistry problem on conventional hard-
+ware architectures. The proposed methodology can be applied to any flow solver (either implicit or explicit) based on the
+operator-splitting technique and can be combined to any combustion model.
+
+
+1.3        Paper structure
+The paper is organized as follows: the governing equation of the reactive flow problem are described in Section 2; the
+methodology for the implicit solution of the flow transport at all speed, its implementation and the description of the
+discretization techniques are discussed in Sections 3 and 4 with details in Appendix A. The solution method of the chem-
+istry problem in a hybrid CPU-GPU system and its implementation are described in Section 5. The strategy followed for
+domain decomposition in CPU/GPU heterogeneous systems is the topic of Section 6. Code validation against reference
+solutions is discussed in Section 7 for auto-ignition in single-cell batch reactors and multicell domains. The advantages
+of the implemented methodology are demonstrated, in particular as the size of the chemical mechanism becomes larger.
+Conclusions are drawn in Section 8.
+
+
+2       GOVERNING EQ UATIONS FOR REACTIVE FLOW PRO BLEMS
+The sequential solution of the governing equations for the flow transport is carried out by the Finite Volume (FV) dis-
+cretization using semi-discrete, nonstaggered central schemes for colocated variables prescribed on a mesh of polyhedral
+cells. The standard governing fluid equations in an Eulerian frame of reference read:
+                            𝜕𝜌
+                                + ∇ ⋅ (𝜌U) = 0,                                                                         (1)
+                             𝜕t
+                            𝜕(𝜌U)
+                                  + ∇ ⋅ (𝜌UU) = −∇p + ∇ ⋅ R + SU ,                                                      (2)
+                              𝜕t
+                            𝜕(𝜌E)
+                                  + ∇ ⋅ (𝜌UE) + ∇ ⋅ (U p) = −∇ ⋅ q + ∇ ⋅ (R ⋅ U) + Q̇ + Se ,                            (3)
+                              𝜕t
+                                                                                                                                                  10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1464                                                                                                                      GHIOLDI and PISCAGLIA
+
+
+
+being 𝜌, U, p, and T the fluid density, velocity, pressure, and temperature, respectively. R is the viscous part of the stress
+tensor. The total energy density is E = e + |U|2 ∕2, being e the specific internal energy. The diffusive heat flux q ∶= 𝜆∇T
+(where 𝜆 is the thermal conductivity of the flow) is defined as positive for cooling. The terms SU and Se are sources and
+sinks for momentum and energy, respectively; Q̇ is the heat released by the combustion. In addition to the governing
+equations for the fluid flow, a set of Ns − 1 convection-diffusion PDEs is solved to determine the local mass fraction Yi of
+each of the Ns chemical species transported by the reactive fluid mixture in each CV:
+
+                                𝜕(𝜌Yi )
+                                                                         ̇̄i
+                                        + ∇ ⋅ (𝜌U)Yi = ∇ ⋅ (𝜌 Di ∇Yi ) + 𝜔                         for i ∈ [1, Ns − 1].                    (4)
+                                  𝜕t
+
+       The mass fraction of the inert species Ns is determined as:
+
+                                                                                  ∑
+                                                                                  Ns −1
+                                                                  YNs = 1 −                 Yi .                                           (5)
+                                                                                      i=1
+
+
+                                                                                       ̇̄i is defined as:
+       In Equation (4), Di is the mass diffusion coefficient; in reactive simulations, 𝜔
+
+                                                                     ̇̄i = Ki 𝜔̇ i ,
+                                                                     𝜔                                                                     (6)
+
+where the reaction rate of the ith species 𝜔̇ i
+
+                                                                                ∑
+                                                                                NR
+                                                                  𝜔̇ i = Wi           𝜈i,j Qj ,                                            (7)
+                                                                                j=1
+
+
+is scaled by a specific set of coefficients Ki depending on the selected combustion model, to account eventually for the
+interaction between turbulent mixing and chemistry in the CV. With laminar combustion, the laminar finite-rate model
+is used and Ki = 1 in Equation (6). In Equation (7), Wi is the molecular weight of the ith species; 𝜈i,j is the ith species
+stoichiometric coefficient, Qj is the nonequilibrium reaction rate of the jth reaction:
+
+                                                          (   )′                                    (   ) ′′
+                                                         ∏ 𝜌Yi 𝜈i,j                                ∏ 𝜌Yi 𝜈i,j
+                                        Qj = 𝜅f ,j (T, p)                        − 𝜅r,j (T, p)                  .                          (8)
+                                                            i∈P
+                                                                    Wi                             i∈R
+                                                                                                         Wi
+
+    In Equation (8), 𝜅f ,j (T, p) and 𝜅r,j (T, p) are the forward and reverse rate constants at the local fluid dynamic con-
+                               𝜌Y
+ditions,43 while the ratio W i is the molar concentration of the ith species, that will be named ci in the following:
+                                 i
+
+
+
+
+                                                                                𝜌Yi
+                                                                         ci =       .                                                      (9)
+                                                                                Wi
+
+       The heat released by the combustion Q̇ is finally obtained as:
+
+                                                                         ∑
+                                                                         Ns
+                                                                            (             )
+                                                                  Q̇ =           ̇̄i Hf ,i ,
+                                                                                 𝜔                                                        (10)
+                                                                         i=1
+
+
+where Hf is the enthalpy of formation. To achieve the closure of the system, constitutive relations are needed; their
+formulation depends on the properties of the continuous medium. The following set of constitutive relations is used:
+
+- the generalized form of the Newton’s law of viscosity:
+
+                                                       [          ] (2       )
+                                                  R = 𝜇 ∇U + (∇U)T +   𝜇∇ ⋅ U I,                                                          (11)
+                                                                     3
+
+   in which 𝜇 is the dynamic viscosity and I is the identity matrix.
+                                                                                                                                                10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                    1465
+
+
+
+- a nine-coefficient polynomial computes the thermodynamic properties in standard-state for the ith gaseous species,
+  as done in the NASA chemical equilibrium code,44 to define the internal energy as function of the pressure and
+  temperature.
+- the Equation of State (EoS) for the gas, that is assumed as a mixture of Ns species:
+
+                                                        ∑
+                                                        Ns
+                                                           Yi           R0            1   ∑Ns
+                                                                                              Yi
+                                            p = 𝜌R0 T              =𝜌      T   with     =         ,                                     (12)
+                                                        i=1
+                                                              Wi        W             W   i=1
+                                                                                              W i
+
+
+  where W is the mean molecular weight of the mixture. All the species of the mixture are treated as perfect gases
+                                                                                                    R
+  with common temperature T; each species is described by Mendeleev–Clapeyron EoS pk = 𝜌k W0 T, being R0 = 8.314 J/
+                                                                                                      k
+                                                                                                        ∑Ns
+  (mol K) the perfect gas constant, pi and 𝜌i partial pressure and density of the ith species, with p = i=1 pi (Dalton law).
+  Despite the assumption of mixture of perfect gases is applied in this work, the solver natively supports also the real-gas
+  formulation.
+- Eddy-viscosity-based models for turbulence closure.
+
+   Transport properties (mass diffusion coefficients, thermal conductivity and viscosity of the species) and thermo-
+chemical data for the gas phase are imported from the Cantera transport database through the in-house developed
+canteraToFoam utility.
+
+
+3  I M P L I C IT SOLU T ION MET HOD OF THE FLOW TRANSPORT FO R AL L
+FLOW SPEEDS
+
+The flow transport problem (Equations 1–4) is solved by a SIMPLE-type pressure-based compressible unsteady segre-
+gated flow solver45 for unstructured polyhedral grids for all flow speeds.37 The solution method is shown in Figure 1: the
+linearized equations for velocity components, specie transport, energy and pressure correction are solved in turn, until
+the coupling of the primary variables is reached. Being all terms discretized by a fully implicit scheme, nonlinear terms
+(fluxes and source terms) are linearized and computed at the new time level, while equations are solved iteratively. The
+governing equations implemented in the solution method are reported in detail in Appendix A.
+    The solution of the chemical mass action (finite-rate chemistry problem) is solved separately for each CV before the
+flow transport. Reaction rates from calculations of the finite-rate chemistry are passed to the fluid transport problem
+
+
+
+
+F I G U R E 1 Solution method employed in the SIMPLE-type GPGPU pressure-based compressible unsteady segregated flow solver. In
+this work, the calculation of the chemical mass action 𝜔̇ i at each time step is performed on the graphics processing units (GPUs). [Colour
+figure can be viewed at wileyonlinelibrary.com]
+                                                                                                                                              10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1466                                                                                                                GHIOLDI and PISCAGLIA
+
+
+
+(Figure 1) as a source term in the species transport equations (Equation 4). The reaction rate is also used by the combustion
+model to compute the source term Q̇ (Equation 10), which in turn is added to the energy equation (Equation 3). In this
+work, finite-rate chemistry computations are performed on GPUs, as it will be discussed in Section 5.
+
+
+
+4   VA RIABLES POSITIONING AND D ISCRETIZATION OF THE
+OPERATO RS
+
+The FV Method on a collocated grid arrangement is used for spatial discretization (Figure 2A). Primary flow variables are
+defined at the cell centers and their derivatives are computed as follows:
+
+  - Temporal derivatives of a quantity Ψ, for example, 𝜕Ψ
+                                                       𝜕t
+                                                          ,
+
+                                                   (      )      (                  )
+                                                       𝜕Ψ          3 n+1      1       V
+                                                            dV =     Ψ − 2Ψn + Ψn−1      ,                                            (13)
+                                              ∫V       𝜕t          2          2       Δt
+
+    are discretized by the Second-Order Backward Euler, a two-step Adams–Moulton method46 where a linear combi-
+    nation of the current-time and the old-time derivatives is used. In Equation (13), n + 1, n and n − 1 are the times
+    of the updated, of the current and of the old solution, respectively. First-order implicit schemes are also eventually
+    supported.
+  - Diffusive term (Laplacian) of a quantity Ψ, for example, ∇ ⋅ (Γ∇Ψ):
+
+                                                                              ∑                ∑
+                                   ∇ ⋅ (Γ∇Ψ)dV =             (Γ∇Ψ)f ⋅ ndS ≃    Γf Sf ⋅ (∇Ψ)f =   Γf |Sf |∇n Ψf ,                      (14)
+                              ∫V                        ∫S
+                                                                               f                  f
+
+
+       where ∇n Ψf is the surface normal gradient of Ψ. The subscript f in Equation (14) indicates the cell-to-face interpolated
+       quantities. In the present work, linear cell-to-face interpolation has been applied; for irregular polyhedral meshes,
+       interpolation is generalized by defining a weight w for each face:
+
+                                                              𝚿f = w𝚿P + (1 − w)𝚿N ,                                                  (15)
+
+       where Ψf is the face-interpolated quantity. Subscripts P and N indicate values at the centers of two neighboring cells.
+       For the nonorthogonal grid of Figure 2A in a collocated variable arrangement, the surface gradient of a quantity Ψ is
+       decomposed onto an orthogonal part and a nonorthogonal correction (see Figure 2B):
+
+                                            ∇n Ψfn+1 = 𝛼(ΨPn+1 − ΨNn+1 ) + (nf − 𝛼d) ⋅ (∇n Ψ)nf ,                                     (16)
+                                                       ⏟⏞⏞⏞⏞⏞⏞⏞⏟⏞⏞⏞⏞⏞⏞⏞⏟ ⏟⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏟⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏟
+                                                                  implicit             explicit
+
+
+
+
+                                              (A)                                         (B)
+
+F I G U R E 2 (A) Collocated grid arrangement of primary variables: velocity fluxes are interpolated at the face center; (B) computation of
+the surface gradient: non-orthogonal correction.47
+                                                                                                                                       10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                           1467
+
+
+
+    where 𝛼 = n 1⋅d and ∇n Ψf is the uncorrected normal gradient from the two values of the two cells sharing the face. The
+                  f
+    explicit part is computed from Equation (15) as:
+
+                                                      ∇Ψnf = w∇ΨnP + (1 − w)ΨnN ,                                              (17)
+
+    being the interpolation weight w = 0.5 in this work; the normal gradient is computed as:
+
+                                                         (∇n Ψ)nf = ∇Ψnf ⋅ nnf .                                               (18)
+
+  - Gradient terms: the Green–Gauss theorem yields:
+
+                                                                  1 ∑
+                                                          ∇ΨP =        Ψf S f ,                                                (19)
+                                                                  VP f
+
+    being VP the volume of the polyhedral cell P, and Sf the surface vector of the f th face of the cell.
+  - Nonlinear terms (convective terms): the convective term in the momentum balance equation is linearized using
+    the Picard approach: the mass flux is treated explicitly and the nonlinear term is approximated by:
+
+                                                         (𝜌U) Ψ ≃ (𝜌U)n Ψn+1                                                   (20)
+
+    The index n in Equation (20) denotes that the values are taken from the result of the old time-step. A technique for
+    momentum-based interpolation of mass fluxes on cell faces48,49 is used to mimic the staggered-grid discretization to
+    prevent checkerboard effects. By using the divergence theorem, the convective terms are rewritten as:
+
+                                                                    ∑
+                                                      ∇ ⋅ (𝜌UΨ) ≃    (𝜌m−1 Unf )Ψfn+1 .                                        (21)
+                                                 ∫V                    f
+                                                                     f
+
+
+    In Equation (21), the density 𝜌m−1 comes from the previous outer iteration m − 1 (Figure 1); the velocity Uf is
+    interpolated via the same approach of Equation (15); a second-order central differencing scheme is used for the fluxes.
+
+
+5     MULTICELL APPROACH TO ACCELERATE THE CHEMICAL
+S O LUT I O N O N HY B R ID CPU- G PU SYSTEMS
+
+Combustion simulations with finite-rate chemistry involve the solution of a chemical kinetics system of ODEs. The cost of
+the computation is proportional to the number of species, the number of reactions, and that of grid points in the domain.
+Nonlinearity in the formulation of reaction rate variables and the contemporary presence of species with very different
+characteristic time scales lead to very stiff ODE systems: the smallest scales control the size of the integration time step to
+ensure convergence of the solution, which can impact the computational cost significantly. The time step of integration
+Δtfluid of the PDEs describing the fluid transport problem must comply with the CFL condition, while the integration of
+the ODE system of the kinetic problem is performed over a time interval Δtchem that must ensure computational stability.31
+If Δtchem < Δtfluid , a time step subcycling strategy is used and the reaction rate 𝜔̇ i is computed over Δtfluid = tn+1 − tn , as:
+                                                                        ( n+1      )
+                                                 ( n+1    ) Wi           Yi − Yin
+                                           𝜔̇ i = ci − ci
+                                                        n
+                                                                   =𝜌 n
+                                                                                     ,                                         (22)
+                                                           Δtfluid         Δtfluid
+
+being cni the molar concentration of the ith species at tn , and cin+1 that at tn+1 . The update of the species concentration in the
+CV from time n to n + 1 is computed by the selected ODE integrator. It is important to note that chemistry integration for
+each CV is assumed to occur for a fixed mass of fluid at a constant pressure; therefore, both the density and volume change
+during integration. When species source terms are computed, they must relate exactly to the mass of fluid considered
+during integration in order for mass to be conserved; this is achieved by multiplying the mass fractions that results from
+integration by the old-time density, as that relates to the mass in the cell volume. As a consequence, chemistry integration
+over a time step has no dependence on new-time properties of the fluid.
+                                                                                                                                 10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1468                                                                                                     GHIOLDI and PISCAGLIA
+
+
+T A B L E 1 Runge–Kutta Cash–Karp extended Butcher tableau (right) with its reference notation (left).
+
+
+
+
+    Implicit ODE solvers relying on variable-coefficient methods usually have good performance for the integration of
+the finite-rate chemistry problem, as they are capable of extending the time step if the fast modes of the ODE system
+have already reached their asymptotic values. Conversely, explicit solvers are characterized by smaller integration time
+steps but avoid the iterative solution and associated matrix inversions required for implicit integration, so they have an
+intrinsically parallel nature. They are therefore well-suited to the GPU massive parallel architecture that is optimized to
+perform a large number of independent operations repeated multiple times.26,36,40,50 Additionally, their locality reflects
+on memory usage,51 which is very low if compared to implicit solvers. In this work, explicit RK methods with adaptive
+time-stepping38 have been selected to solve the ODE system. Embedded RK formulas52,53 have several advantages: (a)
+they can be used to construct high-order accurate numerical methods by few evaluation functions; (b) their truncation
+error can be easily estimated and used to compute the next step size. The explicit RK Cash–Karp method (Equation 24)
+linked to the butcher tableau30 of Table 1 has been implemented in CUDA. Inputs of the integration algorithm are flow
+conditions and the global time step of integration. By considering
+
+                                                             y = [Y, T],                                                 (23)
+
+                                                                                                                  n
+a vector of Ns + 1 variables, under the assumption of isobaric integration (dp∕dt = 0) within the time interval Δtfluid ∈
+  n n+1
+[t ; t ], one has:
+                                                (         )
+                                       n             dyn
+                                y1 = y + Δtchem a2,1
+                                                      dt
+                                                (                j (              ))
+                                      n                dyn ∑                dyi−1
+                                yj = y + Δtchem aj+1,1      +        aj+1,i                 j ∈ [2, 5]                   (24)
+                                                        dt     i=2
+                                                                             dt
+                                                  (                (          ))
+                                                      dy n    ∑ 6
+                                                                       dy
+                                yn+1 = yn + Δtchem b1      +        bi i−1        .
+                                                       dt     i=2
+                                                                        dt
+
+   For each step in Equation (24), the ai and bi constants are specific for the chosen RK method; in this context, the
+values come from Table 1 (left-to-right comparison). Also, for each step, an update
+                                               (                                    )
+                                        dyi                               ∑
+                                                                          i−1
+                                                                                dyj
+                                            = f t + ci Δtchem , y + Δtchem ai,j
+                                                 n               n
+                                                                                      ,
+                                        dt                                 j
+                                                                                dt
+
+is needed; for the RK Cash–Karp, the ci constants are reported in Table 1.
+    An error erry for each variable in y (chemical mass fractions and temperature) is computed at the end of the procedure
+shown in Equation (24):
+                                                            (             6 (         ))
+                                                                   dyn ∑        dyi−1
+                                            erry = Δtchem       e1     +     ei         .                                (25)
+                                                                    dt   i=2
+                                                                                 dt
+                                                                                                                                     10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                         1469
+
+
+
+   With reference to Table 1, ei = bi − bi ; in particular, bi and bi are the weights associated with the fifth- and fourth-order,
+respectively. Finally, the maximum error
+
+                                                      errmax = max(erry ),                                                   (26)
+
+is determined. Equation (25) is calculated locally in the computational cell, thus convergence is local to each GPU block
+and the GPU calculation is asynchronous. This limits the synchronization overhead and promotes the maximization of
+hardware performance.
+    The procedure develops as follows. Data required by the GPU to perform GPU-ODE integration are copied from
+host to device. The device performs ODE integration and computes: (a) the reaction rates; (b) a guess of the next time
+step integration for the chemical ODEs. As soon as the kernel calculation is over, the reaction rates and the time step
+advancement for each cell are first stored into the global GPU memory and then copied back to the CPU host (see Figure 1).
+In reactive flow simulations, the GPU solutions are eventually updated (on CPU) by the flow solver. Since the solution
+of chemistry is decoupled from the fluid transport, the novel GPU-ODE chemistry integrator can be combined any flow
+solver (compressible, incompressible, multiphase) where the operator splitting technique is applied.
+    As shown in Figure 3, there are three levels of tasks in the CUDA framework, namely the grid, the block and the
+thread. The grid is made of several blocks that are launched by a GPU kernel. Blocks can be handled asynchronously
+by the same Streaming Multiprocessor (SM); being all the resources between blocks shared, the communication among
+blocks is expensive. Each block can execute a certain number of threads. There is only a lightweight synchronization
+overhead between the threads in a block. All threads in a block run in parallel, in the Single Instruction Multiple Threads
+(SIMT) mode.54 More precisely, each block contains multiples of 32 threads called warps. Threads in a warp are exe-
+cuted concurrently on a multiprocessor. Modern general-purpose GPUs have a large amount of (slow) global memory
+and a small amount of (fast) shared memory. Best practice guidelines to improve the performance of a GPU solver sug-
+gest: (a) to saturate the GPU with computational work and to balance the load among all the threads; (b) to reduce data
+transfer/communication as much as possible between CPU and GPU; (c) to limit the access of threads to the global mem-
+ory, if possible. The chemistry solver presented in this work addresses some of these issues based on profiling outputs.
+Load balancing, communication overhead, latency, synchronization overhead, and data locality are important factors
+that may affect performance. To hide latency, asynchronous GPU/CPU data transfer is adopted. To reduce the synchro-
+nization overhead, the number of tasks running asynchronously should be maximized. To accelerate data access, the use
+of shared memory is quite critical55 : it limits the threads’ access to the global memory and favors an increase in the effi-
+ciency of the algorithm, but it might lead to possible threads’ divergence.56 To avoid threads’ divergence, the code has
+been written in branchless form. Also, because of its limited size, the chunk of GPU shared memory is dynamically allo-
+cated at the beginning of the simulation and it is used by the GPU for: (a) the progressive explicit update of chemical
+concentrations and temperature; (b) the calculation of production/consumption rate; and (c) the determination of the
+maximum error. For the methodology proposed in this work, the fat thread approach57 has been applied with some effects
+on data structure and organization: data access time is minimized by relying on shared memory and registers, where
+data required by the threads are stored. To reduce the communication overhead of data transfers between the CPU and
+the GPU, time-dependent quantities are stored in the dynamic global memory, they are accessed in a coalesced manner
+and progressively stored in chunks of shared memory for the amount of time needed for their use: these are defined as
+dynamic data. Conversely, constant data are stored when the constant memory is allocated, that is, at the beginning of the
+simulation only. Molecular weight of the species, stoichiometric coefficients and exponents of the reaction mechanism,
+the ODE solver settings, and the parameters of the Butcher tableau are initialized on the host and copied and stored in
+the GPU’s constant memory. Settings of the ODE solver include solution controls (tolerances and maximum number of
+iterations), scaling factors and time scaling controls. Thanks to the optimization of the memory access time and latency
+from the threads, the fat thread approach results to be very fast because it allows to achieve a double parallelization of
+the chemistry problem: (a) the ODE system is solved in parallel for the computational cells (on CPUs, this operation is
+done in serial); (b) for each computational cell (i.e. block), each species in the reaction mechanism is handled in parallel
+on multiple active threads (Figure 3). If the amount of data to be transferred overcomes the maximum memory availabil-
+ity of the GPU(s), the chemical problem gets automatically split into mesh chunks, each containing a cluster of cells. If
+the mesh dimension overcomes the maximum number of cells that can be concurrently treated by the GPU streaming
+multiprocessors, a queue is automatically generated and the overall computational lag and latency is limited thanks to
+asynchrony. Besides, a GPU block-level control over the cells is done to avoid unnecessary operations. Chemically reac-
+tive cells are identified through their local temperature, that must be higher than a given threshold. No ODE integration
+                                                                                                                                        10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1470                                                                                                            GHIOLDI and PISCAGLIA
+
+
+
+is performed on the other cells, that are cast-off. Finally, the chunk of memory allocated for each GPU block is freed as
+soon as the relative ODE system is solved to allow the handling of another cell.
+
+
+6     F URT H ER NOT E S AB OU T D OMAIN D ECOMPOSITION IN C PU/GPU
+H ET E RO G E NEOU S SY ST E M S
+
+The GPU ODE solver is dynamically linked to the reactive flow solvers available in the open-source framework (Figure 3).
+Two independent partitionings have been applied to the chemistry problem and the flow domain, respectively. The com-
+putational mesh is decomposed into a series of ordered subgroups by a parallel domain decomposition algorithm over the
+available CPU processor cores. This procedure involves the use of MPI libraries and it is independent of the subsequent
+treatment of the chemistry ODE system. Memory allocation for the transfer of data to the device is produced automati-
+cally: this ensures correct memory allocation for each processor, based on the available dynamic memory at the beginning
+of the simulation. Each CPU processor solves fluid transport, energy, and species transport equations over the assigned
+subdomain mesh. In the hybrid GPGPU solver, computation is distributed across many MPI ranks on CPUs. In each com-
+puting node, each MPI rank nominates a single master thread which will handle all communication with the GPU. In
+order to specify how the global system is distributed across the MPI ranks, communication maps are set. This procedure
+to combine the data into single large datasets in an efficient mode and to transfer data onto GPUs is handled automatically
+in the presented algorithmic developments. On GPUs, the decomposition of the chemical problem is done independently
+and relies on a double subdivision over blocks and threads. In particular, each cluster of cells is represented by a series
+of blocks where the chemistry problem is solved in parallel; for each block, the solution of the reaction mechanism is
+parallelized over multiple threads. On GPU, synchronization is only required within the block. In this approach, each
+
+
+
+
+F I G U R E 3 Decomposition method for hybrid central processing unit/graphics processing units (CPU/GPU) computations. The
+heterogeneous solver employs a three-level parallelization on the fluid dynamic problem, the chemistry problem and the reaction
+mechanism. [Colour figure can be viewed at wileyonlinelibrary.com]
+                                                                                                                                     10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                         1471
+
+
+
+CUDA block is handled asynchronously, while operations are fully synchronous within the CUDA block. As a result, a
+double parallelization of the calculation of the chemistry problem on cells/blocks and on species/threads is achieved. A
+three-level parallelization is therefore globally employed, as shown in Figure 3: (a) parallelization of the fluid dynamic
+problem over CPU processor cores/mesh subdomains; (b) simultaneous solution of the chemistry problem over clusters
+of cells; (c) simultaneous/parallel solution of the reaction mechanism in the block threads. The limit on the maximum
+number of threads per block can be a potential bottleneck for parallelism. This is usually not the case in reactive unsteady
+CFD simulations, where a 1024-species mechanism is considered a very large mechanism to be solved at run-time. For
+problems involving larger numbers of species (over a thousand), the thin thread approach58 is preferred.
+
+
+7        VA LIDAT ION
+
+Three mechanisms differing in the number of species, reactions, and stiffness level have been used for validation, namely:
+
+- Hydrogen combustion (H2 /air): the use of Hydrogen fuel is widespread in space industry for rocket propulsion appli-
+  cations because of its high specific impulse. Its oxidation kinetics involves very fast mass diffusivity and low molecular
+  weight, and it represents a valid option to decarbonize high-emission industries, aviation, and other hard-to-abate
+  sectors.59 Hydrogen combustion is an example of a nonstiff mechanism1,60,61 ;
+- Methane combustion (CH4 /air): the GRI-Mech 3.0 by the Gas Research Institute (GRI)62 is a very-stiff mechanism, with
+  its 53 species and 325 reactions. It is used to predict NOx emissions in aeronautical combustors operating in diffusion
+  mode;
+- Ethylene combustion (C2 H4 /air): a series of mildly stiff mechanisms63–65 used for scramjet engines; ethylene glycol
+  is also used as antifreeze in de-icing processes in aeronautics; different reaction mechanisms of different sizes are
+  available in the literature for Ethylene combustion.
+
+     Reaction mechanisms were tested on multiple test geometries that were selected for the computations, namely:
+
+- auto-ignition in a single-cell batch reactor, to check the solution of DI of kinetic mechanisms without the computation
+  of the fluid transport. The results and performance of the GPGPU algorithm are compared against: (a) an equivalent
+  CPU version of the ODE solver41 ; (b) an implicit ODEs integrator contained in OpenFOAM ; (c) the solution from the
+  Cantera software.42 This set of simulations is used to evaluate the impact of latency from data transfer on the overall
+  time of the computation and to also show that all the used ODE solvers provide similar results, for a fair comparison.
+- Reactive flow simulations on multi-cell domains, to test the overall performance of the GPGPU solver with fluid
+  transport in presence of multidomain parallelization. A one-dimensional laminar flame speed propagation and a
+  two-dimensional low-Mach-Number unsteady laminar counterflow diffusion flame are selected as validation test cases.
+  Calculations from the GPGPU solver are compared against results from the CPU-ODE solver.
+
+   All calculations on the GPUs were performed in double precision. The following quantities have been monitored
+through the simulations:
+
+    - the spatial distribution of temperature and species mass fraction;
+    - the computational time required by the calculation;
+    - the cumulative mass fraction of the chemical species:
+
+                                                                       t
+                                                                 1
+                                                          Yi =         Yi dt.                                                (27)
+                                                                 Δt ∫0
+
+      Time integral values of Y i are used to calculate the error of the solution against Cantera,42 that is assumed as reference:
+
+
+                                                           |                  |
+                                                           |Y i,CAN − Y i,CPU |
+                                                erri,CPU = |                  | ⋅ 100 ,                                      (28)
+                                                                  Y i,CAN
+                                                                                                                                                   10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1472                                                                                                                   GHIOLDI and PISCAGLIA
+
+
+                                                               |                  |
+                                                               |Y i,CAN − Y i,GPU |
+                                                    erri,GPU = |                  | ⋅ 100 .                                                 (29)
+                                                                      Y i,CAN
+
+       Finally, the difference of the results between GPU and CPU is calculated as:
+
+                                                               |                  |
+                                                               |Y i,CPU − Y i,GPU |
+                                                       diffi = |                  | ⋅ 100 .                                                 (30)
+                                                                      Y i,CPU
+
+
+7.1         Auto-ignition in single-cell batch reactors
+
+DI of kinetic mechanisms in single-cell batch reactors is used to verify the accuracy of the CPU/GPU method in solving the
+chemical ODE systems. For each studied mechanism, the solutions produced by the hybrid CPU/GPU code are compared
+against Cantera.42 Starting from a set of initial conditions, data are synchronized between the CPU and the GPU at each
+time step of integration (see Figure 4). Synchronization between CPU and GPU is the main performance bottleneck and
+it is in principle unnecessary for single-cell batch reactor cases, where fluid transport equations are absent. This set of
+simulations is meant to be used to estimate the time required by data transfer and to compare it to the overall time required
+for the integration.
+
+
+7.1.1         Hydrogen combustion
+
+The first set of calculations involves a stoichiometric Hydrogen–air mixture reacting at a constant pressure of 2.0 bar and
+an initial temperature of 1000 K. The mechanism is made of 10 species and 27 reactions.60 The lack of stiffness is due
+to both the particular chemistry considered and the small global time step used. Figure 5 shows the evolution over time
+of the temperature and the mass fraction of selected chemical species. A good agreement is noted between the results
+produced by CPU solvers and the hybrid CPU/GPU integrator. Limited differences with respect to the reference solution
+from Cantera (Equations (28) and (29)) are reported for each of the tracked species in Figure 6A.
+    Figure 6A shows that the maximum discrepancy for this test is contained below 1.5%. The result includes the new
+hybrid solver. Also, the largest reported discrepancies between explicit CPU and GPU computing are linked to interme-
+diate species whose mass fraction is very small throughout the development of the reaction. In this regard, Figure 6B
+shows discrepancies always below 0.2%. They are present because: (a) the developed GPGPU approach does not consist in
+a one-to-one porting of the CPU algorithm onto GPU; (b) the order of the operations is rearranged to better suit GPGPU
+computing; (c) GPU computing implies a different parallelization strategy compared to the serial CPU treatment; (d)
+algebraic libraries on the two architectures (CPU and GPU) are not the same27 ; (e) rounding and truncation errors may
+produce small yet nonnegligible effects on the prediction of the subsequent time advancement returned back from the
+GPU to the CPU.
+    For completeness, Figure 7 illustrates the evolution of the three largest differences between explicit CPU and
+CPU/GPU integrations over time. The peak around t ≈ 2 × 10−4 s stems from a marginal, albeit nonzero, discrepancy in
+
+
+
+
+F I G U R E 4 Solution of the autoignition in single cell batch reactors: structure of the hybrid solver. [Colour figure can be viewed at
+wileyonlinelibrary.com]
+                                                                                                                                              10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                  1473
+
+
+
+
+                                                 (-)
+
+
+
+
+                                                                                               (-)
+ (K)
+
+
+
+
+                                                 f
+
+
+
+
+                                                                                               f
+                           (s)                                                (s)                                       (s)
+
+                        (A)                                            (B)                                           (C)
+
+F I G U R E 5 Hydrogen/air auto-ignition predicted over time by the direct integration of the chemistry problem via the hybrid CPU/GPU
+code, explicit and implicit central processing unit integrators and by Cantera.42 (A) temperature; (B) H; (C) H2 O2 . [Colour figure can be
+viewed at wileyonlinelibrary.com]
+         (%)
+
+
+
+
+                                                                        (%)
+
+
+
+
+                                    (A)                                                               (B)
+
+F I G U R E 6 Hydrogen/air batch reactor: (A) cumulative mass fraction discrepancy based on Equations (28) and (29); (B) difference
+between CPU and central processing unit/graphics processing units (CPU/GPU) based on Equation (30). [Colour figure can be viewed at
+wileyonlinelibrary.com]
+                                           (%)
+
+
+
+
+                                                                        (s)
+
+
+
+FIGURE 7         Hydrogen/air batch reactor: evolution over time of the three largest discrepancies reported in Figure 6B.
+
+
+
+time marching between CPU and GPGPU ODE integration. This difference diminishes rapidly due to the integral nature
+of Y , swift consumption of intermediate species, and the overall similarity in areas under the explicit CPU and CPU/GPU
+curve (Figure 5B).
+
+
+7.1.2          Methane combustion
+
+The 53-species, 325-reaction mechanism GRI-Mech 3.0 which models natural gas combustion is selected as stiff mecha-
+nism. In the proposed test, a stoichiometric methane–air mixture reacts in a batch reactor at a constant pressure of 13.5
+                                                                                                                                         10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1474                                                                                                             GHIOLDI and PISCAGLIA
+
+
+
+bar and with an initial temperature of 1000 K. To guarantee good levels of accuracy, the tolerance criteria for explicit inte-
+gration are now stricter compared to those used for the hydrogen test case. Explicit CPU and CPU/GPU integrations are
+performed using the same settings.
+    From Figure 8, the evolution of temperature in time predicted by the different methods is similar. Cumulative relative
+discrepancies against the computation from Cantera for GRI-Mech are reported in Figure 9A,B for main species.
+    Cumulative relative discrepancies on mass by the CPU code (Equation 28) and the hybrid CPU/GPU code
+(Equation 29) are limited below 1%. The explicit CPU/GPU solutions (green bars in Figure 9A) exhibit strong agreement
+with explicit CPU results for most species. Notably, even in this context, differences between hybrid CPU/GPU integration
+and explicit CPU integration remain modest. Figure 9B reports a peak of approximately 1% for an intermediate species
+characterized by rapid creation and depletion, with limited mass fraction throughout the simulation. For all other species,
+the cumulative difference remains below 0.3%.
+    Figure 10 shows the evolution of the three main differences over time for the GRI-Mech 3.0 mechanism. Peaks of dif-
+ferences are located in correspondence of the sudden rise of the mass fractions of the intermediate species; the differences
+quickly reduce even for the GRI-Mech 3.0 test case.
+
+
+7.1.3          Ethylene combustion
+
+The third auto-ignition test is performed on an Ethylene chemical chain composed by 57 species and 268 reactions.63 This
+mechanism is categorized as mildly-to-very stiff because of its large number of species and reactions. In this specific test,
+                                                (-)
+
+
+
+
+                                                                                            (-)
+ (s)
+
+
+
+
+                                               f
+
+
+
+
+                                                                                            f
+
+
+
+
+                           (s)                                         (s)                                          (s)
+
+                        (A)                                          (B)                                         (C)
+
+F I G U R E 8 Methane/air (GRI-Mech 3.0) auto-ignition predicted over time by the direct integration of the chemistry problem via the
+hybrid central processing unit/graphics processing units (CPU/GPU) code, explicit and implicit CPU integrators and by Cantera.42 (A)
+temperature, (B) CH4 , (C) OH. [Colour figure can be viewed at wileyonlinelibrary.com]
+                                                                     (%)
+         (%)
+
+
+
+
+                                   (A)                                                            (B)
+
+F I G U R E 9 Methane/air (GRI-Mech 3.0) batch reactor: (A) cumulative mass fraction discrepancy based on Equations (28) and (29); (B)
+difference between CPU and central processing unit/graphics processing units (CPU/GPU) based on Equation (30). [Colour figure can be
+viewed at wileyonlinelibrary.com]
+                                                                                                                                                   10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                       1475
+
+
+
+
+                                            (%)
+                                                                           (s)
+
+
+
+F I G U R E 10     Methane/air (GRI-Mech 3.0) batch reactor: evolution over time of the three largest discrepancies reported in Figure 9B.
+
+
+
+
+                                                  (-)
+
+
+
+
+                                                                                                 (-)
+ (K)
+
+
+
+
+                                                  f
+
+
+
+
+                                                                                                  f
+                           (s)                                                (s)                                          (s)
+
+                         (A)                                            (B)                                             (C)
+
+F I G U R E 11       Ethylene/air auto-ignition predicted over time by the direct integration of the chemistry problem via the hybrid central
+processing unit/graphics processing units (CPU/GPU) code, explicit and implicit CPU integrators and by Cantera.42 (A) temperature; (B)
+C2 H4 ; (C) CH4 . [Colour figure can be viewed at wileyonlinelibrary.com]
+                                                                          (%)
+          (%)
+
+
+
+
+                                        (A)                                                               (B)
+
+F I G U R E 12 Ethylene/air batch reactor: (A) cumulative mass fraction discrepancy based on Equations (28) and (29); (B) difference
+between CPU and central processing unit/graphics processing units (CPU/GPU) based on Equation (30). [Colour figure can be viewed at
+wileyonlinelibrary.com]
+
+
+
+a mixture of Ethylene and air reacts in a batch reactor at a constant atmospheric pressure and an initial temperature of
+1000 K.
+   In Figure 11, the temperature profile from direct integration by the CPU/GPU code closely follows the calculation per-
+formed on the CPU. Mass fractions confirm that the hybrid CPU/GPU code performs similarly to CPU explicit and implicit
+DI. As for the other mechanisms tested, cumulative and comparative discrepancies (see Figure 12A,B) are reported.
+Cumulative discrepancies of the solution performed by the different methods are limited and comparable.
+   Once again, the largest reported errors remain below 1%. They are primarily associated with intermediate species
+(CH3 , CH4 , C3 H8 , HCO) exhibiting small mass fractions, active only briefly around t ≈0.02 s, whose generation and
+depletion is rapid. The reported errors in Figure 12A correspond to differences smaller than 0.5% in Figure 12B. For
+other reported species, the discrepancies between CPU and hybrid CPU/GPU computing are marginal (Figure 13).
+                                                                                                                                               10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1476                                                                                                                   GHIOLDI and PISCAGLIA
+
+
+
+
+                                           (%)
+                                                                          (s)
+
+
+
+F I G U R E 13     Ethylene/air batch reactor: evolution over time of the four largest discrepancies reported in Figure 12B.
+       (-)
+
+
+
+
+                                                                                                      (B)
+
+
+                                    (A)
+
+F I G U R E 14     Average time to perform ordinary differential equation integration compared to implicit (A); speed-up factor related to
+sole ODE integration (B). [Colour figure can be viewed at wileyonlinelibrary.com]
+
+
+
+Despite employing identical tolerances and integration settings for both explicit CPU and CPU/GPU ODE integrators,
+discrepancies persist due to previously mentioned factors.
+
+
+7.1.4         Performance metrics
+
+Tests on single-cell batch reactors have proved that DI on the GPU provides a reliable and accurate solution for both
+nonstiff and stiff reaction mechanisms. Code profiling shows a very low device occupancy for auto-ignition calculations.
+With mechanisms of less than 32 species, only one warp and a single GPU block are used, because of the fat-thread
+approach. Therefore, the potential of the GPU card is not fully exploited. Nevertheless, a significant speed-up is achieved
+(Figure 14): explicit DI on GPU is 10× faster for the Hydrogen mechanism, 83× faster for the Methane (GRI-Mech 3.0)
+chemical chain, and 148× faster for Ethylene, compared to the same process done via CPU. The speed-up increases with
+the computational load on the GPU, and latency in data access on GPU becomes proportionally less important. Code
+profiling shows that a very small percentage of the available bandwidth is used for these three simulations: the small size
+of the vectors transferred and the use of the fat thread approach reduces the bandwidth usage. As expected, repeated data
+transfer between CPU and GPU represents a serious bottleneck (see Figure 15). For this reason, the optimal configuration
+for the hybrid CPU/GPU code for single-cell batch reactor simulation would employ the following procedure: (a) load the
+GPU kernel APIs as the simulation starts; (b) transfer data between CPU and GPU for DI at the beginning and at the end
+of the computation; (c) unused GPU memory must store intermediate solution for subsequent postprocessing. Clearly,
+this is out of scope for the present investigation.
+
+
+7.2          Multicell reactive flow simulations
+
+Reactive flow computations on one- and two-dimensional domains are presented. A 1D laminar flame propagation and a
+two-dimensional low-Mach-Number unsteady laminar counterflow diffusion flame are simulated. The laminar finite-rate
+                                                                                                                                                   10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                       1477
+
+
+
+
+                                (-)
+                                t
+
+
+
+F I G U R E 15     Normalized clock time of the tasks of the hybrid ordinary differential equation integration, single cell batch reactor cases.
+Time for data transfer from central processing unit (CPU) to graphics processing unit (GPU) is larger as the number of inputs passed from the
+CPU is larger than the number of the outputs from the GPU. [Colour figure can be viewed at wileyonlinelibrary.com]
+
+
+
+                                                                      Outlet
+
+
+
+
+                                                                                Empty
+                                                            Empty
+
+
+
+
+                                                                    Flame
+
+
+
+
+                                                            Fuel
+
+
+F I G U R E 16 Flame propagation one-dimensional test. Domain length L = 0.06 m. Mesh resolutions: 800, 3200, 9600, 15,000,
+20,000 cells over the axial x-direction.
+
+
+
+model is applied in the simulations to compute the chemical source terms. The presented algorithmic developments are
+natively compatible with the turbulence-chemistry interaction models already available in OpenFOAM for the simulation
+of turbulent combustion.41 The choice of laminar combustion test-cases does not have any impact on the generality of
+the presented results, being the aim of this section the testing of the performance of the GPU solver in reactive flow
+computations and the comparison of the results against a reference solution from CPU calculations.
+
+
+7.2.1         1D laminar flame speed propagation
+
+1D laminar flame propagation is selected as a validation test case to account for the fluid dynamic and the chemical
+kinetic problem simultaneously. The scheme of the 1D shock tube used for this investigation is proposed in Figure 16.
+The computational domain is uniformly discretized along the elongation axis, and specific cell refinements are chosen to
+emulate problems of increasing computational demand. Simulations are performed at different grid sizes, ranging from
+800 to 20,000 cells. Multiple chemical mechanisms for hydrogen and ethylene are used. In the simulations, the fuel inlet is
+placed at one end of the domain; the fuel has a prescribed velocity and an inlet temperature Tin = 1350 K (Tables 2 and 3).
+                                                                                                                                  10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1478                                                                                                     GHIOLDI and PISCAGLIA
+
+
+T A B L E 2 Inlet BC for the one-dimensional flame propagation test.
+                                         Hydrogen case                                  Ethylene case
+  Parameter                              value                                          value                          Unit
+
+  |Uin |                                 0.4                                            0.4                            m/s
+  Tin                                    1350                                           1350                           K
+ Yfuel                                   0.026                                          0.058                          -
+  YO2                                    0.204                                          0.198                          -
+ YN2                                     0.77                                           0.744                          -
+
+
+
+T A B L E 3 Internal field conditions for the one-dimensional flame propagation test.
+                                         Hydrogen case                                  Ethylene case
+  Parameter                              value                                          value                          Unit
+
+  Tif                                    300                                            600                            K
+  pif                                    101,325                                        101,325                        Pa
+
+
+
+
+    Results from the hybrid CPU/GPU code are validated against the direct integration achieved on the CPU by an explicit
+and an implicit method, the latter of which is used as reference. The analysis proposed in Figure 17 highlights the evo-
+lution of relevant quantities in space and time for the hydrogen mechanism proposed in Reference 1. Time evolution of
+temperature and mass fraction of the chemical species are shown in Figure 17. Flame front and temperature evolution in
+the domain are computed on the axis centerline.
+    The hybrid and the reference solutions show a good agreement for all the simulations. Minor discrepancies are visible
+in Figure 17A,B. The propagation of the laminar flame is presented in Figure 17C.
+    There is no sensible difference between the flame front position provided by the hybrid methodology and that of the
+reference. To conclude the analysis, the speed-up factors for the studied 1D shock tube configurations are proposed in
+Table 4.
+    For all configurations, the use of the newly presented hybrid CPU/GPU methodology is convenient compared to its
+CPU counterpart. The computational time is more than halved. As the chemical reaction chain becomes more complex,
+the computational advantage increases. As the number of cells grows, the computational advantage enhances, up to a
+maximum which is case/configuration dependent.
+
+
+7.2.2         Two-dimensional counter flow flame
+
+To further extend the analysis carried out on multicell cases, reactive flow simulations are now developed on the
+two-dimensional counter flow flame configuration of Figure 18. Boundary conditions are in Table 5. Simulations are
+initially performed on grids of different resolutions, namely of 800, 3200, 9600, 15,000, and 20,000 cells.
+    Initially, a nonstiff single reaction composed of five species is investigated. The mechanism corresponds to the global
+methane reaction:
+
+                                                    CH4 + 2O2 → CO2 + 2H2 O.                                               (31)
+
+    Quantities in Figure 19A–D are defined at different positions over the axis centerline of the domain as function of time.
+                                                                                                                     ̇ at the
+The flame front is defined from the evolution of the mass fraction of the chemical species and of the heat released Q:
+flame front, the concentration of reactants decreases, while new products are formed (Figure 19C) and the heat released
+increases (Figure 19D). For further clarification, a two-dimensional view of the temperature distribution at two different
+time steps is reported in Figure 20. In there, the results obtained via the GPU-ODE integrator are in good agreement with
+those produced by the legacy CPU code. Also, Figure 19E,F shows a speed-up greater than 1.5×: that already accounts for
+memory allocation, data copy and two-way data transfer for each fluid dynamic iteration. The apparently limited gain in
+                                                                                                                                                 10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                     1479
+
+
+
+
+                                                                              (-)
+    (K)
+
+
+
+
+                                                                            f
+                                                   (s)
+
+                                             (A)                                                           (B)
+          (-)
+
+
+
+
+                                                                          (-)
+          f
+
+
+
+
+                                                                          f
+
+
+
+
+                                                    (m)                                                           (m)
+
+                                             (C)                                                           (D)
+
+F I G U R E 17      Hydrogen/air reaction1 in the one-dimensional shock tube of Figure 16; the probe to collect time-varying quantities is
+located at 15% of the domain elongation. (A) Temperature over time; (B) mass fraction of OH; (C) flame front; (D) temperature over space at
+end time. [Colour figure can be viewed at wileyonlinelibrary.com]
+
+
+
+
+T A B L E 4 Speed-up factor for the one-dimensional shock tube test; mixture of Hydrogen/air or Ethylene/air at atmospheric pressure
+and inflow temperature Tin = 1350 K.
+
+                                                                                    Speed-up at number of cells
+                                                    Species   Reactions
+  Mechanism             Authors                     number    number                800       3200       9600           15,000     20,000
+                                        60
+  Hydrogen              Hong et al.                 10        31                    1.84      2.02       2.06           2.01       2.01
+                                   61
+                        Sánchez                     11        23                    2.06      2.30       2.31           2.27       2.27
+                                        1
+                        Burke et al.                13        27                    2.10      2.27       2.30           2.29       2.28
+                              63
+  Ethylene              UCSD                        57        268                   2.42      2.50       2.50           2.48       2.56
+                        Laskin64                    75        529                   2.56      2.59       2.65           2.59       2.60
+                                                                                                                                            10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1480                                                                                                               GHIOLDI and PISCAGLIA
+
+
+                                                             A
+
+
+
+
+                                                                                       O
+                                                                    Flame
+
+
+
+
+                                               O
+                                                             Fuel
+
+
+F I G U R E 18    Two-dimensional domain for laminar flame test: length L = 0.06 m; mesh resolutions are 800, 3200, 9600, 15,000, 20,000.
+
+
+
+T A B L E 5 Initial and boundary conditions for the two-dimensional counter flow flame test.
+ Parameter                                  Patch                                            Value                                 Unit
+
+ |Uin |                                     Fuel and air inlet                               1.0                                   m/s
+ Tin                                        Fuel and air inlet                               293                                   K
+ YCH4                                       Fuel inlet                                       1                                     -
+ YO2                                        Air inlet                                        0.23                                  -
+ YN2                                        Air inlet                                        0.77                                  -
+ Tif                                        Internal field                                   2000                                  K
+ pif                                        Internal field                                   1e5                                   Pa
+
+
+
+
+performance is clearly linked to the small mechanism and the reduced grid sizes of this test. The adopted GPU (NVIDIA
+Tesla V100) can concurrently handle up to 16 cells/blocks per streaming multiprocessor; only 5 threads per block are used
+in this situation, corresponding to a load of about 50%.
+    Performance is expected to improve for larger problems in which the two-level parallelization and the fat-thread
+approach play an important role. The same setup is tested with the GRI-Mech 3.0 mechanism. Since the correct handling
+of the GRI chain is validated for single-cell batch reactor tests, a simulation of 10−3 s is considered here to ease the profiling
+of the data. Initial conditions ensure that chemical reaction occurs in this time interval (see Figure 21B). Figure 21 shows
+the evolution of temperature over time by an internal probe located at the center of the domain, the distribution of the
+mass fraction of an intermediate product (CH3 ) along an axial line, and the obtained speed-up.
+    Results from hybrid CPU/GPU computations are reported in Figure 21A,B. As expected, the speed-up factor with
+large mechanisms is significant (Figure 21C). The hybrid CPU/GPU solver is more than five times faster than its CPU
+counterpart for the very coarse mesh. For the domain composed of 3200 cells, the speed-up factor is 8.27×, and for finer
+meshes it reaches a value greater than 9.5×, with a peak of 10× for the domain with 15,000 cells. The speed-up factor is
+therefore dependent on the number of reacting cells, the number of involved chemical species and the complexity of the
+chemical chain. This also indicates that the speed-up grows as the number of cells increases, thanks particularly to those
+contained in the thin flame front region which spaces along the spanwise direction.
+
+
+7.2.3        Further details about performance
+
+Reactive flow simulations are now conducted on refined versions of the counter flow flame mesh. Cases are denoted
+XS, S, M, L, XL. The coarsest and finest meshes comprise 1 and 3 million cells, respectively, with intermediate meshes
+progressively refined by adding 500,000 more cells. Meshes XS to M are studied using 1 node (CPU only) or 1 node + 1 GPU
+(CPU/GPU configuration); meshes M to XL are investigated using 2 nodes (CPU only) or 2 nodes + 2 GPUs (CPU/GPU
+                                                                                                                                                 10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                     1481
+
+
+
+
+                                                                           (-)
+      (K)
+
+
+
+
+                                            (s)                                                                  (s)
+                                       (A)                                                                 (B)
+          (-)
+
+
+
+
+                                           (m)                                                                  (m)
+
+                                     (C)                                                                  (D)
+    (%)
+
+
+
+
+                                    (E)                                                                    (F)
+
+F I G U R E 19 Methane/air single global reaction in the two-dimensional counter flow flame domain of Figure 18: (A,B) time-varying
+quantities collected by a probe located at the center of the domain; (C,D) data at end time t = 0.5 s over a center line spacing through the
+domain from inlet to outlet; (E) cumulative mass fraction discrepancy based on Equations (28) and (29). (A) Temperature; (B) Mass fraction
+of H2 O; (C) Flame front; (D) Heat released Q;̇ (E) Cumulative mass fraction discrepancy; (F) speed-up factor. [Colour figure can be viewed at
+wileyonlinelibrary.com]
+                                                                                                                                              10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1482                                                                                                                GHIOLDI and PISCAGLIA
+
+
+
+
+                     (m)
+
+
+
+
+                                                                        (m)
+                                                                  (K)
+
+
+
+
+                                                                                                                   (K)
+                                              (m)                                               (m)
+
+
+                                        (A)                                               (B)
+
+F I G U R E 20 Methane/air single global reaction in the two-dimensional counter flow flame domain of Figure 18: contour plot of
+temperature distribution. (A) t = 0.05 s; (B) t = 0.5 s. [Colour figure can be viewed at wileyonlinelibrary.com]
+ (K)
+
+
+
+
+                                                (-)
+
+
+
+
+                             (s)                                              (m)
+
+                           (A)                                          (B)                                         (C)
+
+F I G U R E 21 Methane/air (GRI-Mech 3.0 chain) reaction in the two-dimensional counter flow flame domain of Figure 18; time varying
+quantities (A) collected by a probe located at the center of the domain. (A) Temperature over time; (B) mass fraction of CH3 ; (C) speed-up
+factor. [Colour figure can be viewed at wileyonlinelibrary.com]
+
+
+
+configuration). CPU-only results employ explicit or implicit ODE integration. For an adequate comparison, the explicit
+ODEs integrator is the RK Cash-Karp; the implicit integrator is an extrapolation-algorithm based on the linearly implicit
+Euler method with step size control and order selection. The selected chemical mechanisms are the hydrogen chain of
+Burke et al. 1 and the methane mechanism GRI-Mech 3.0.62 The maximum Courant number is set to 0.3. Results of the
+performance tests are reported in Figure 22.
+    All data required for solving the chemical ODE system can reside concurrently on the GPUs and be managed by the
+devices. Figure 22A demonstrates that, across all tested conditions, the hybrid CPU/GPU approach outperforms CPU-only
+methods. For both single-node and multinode hybrid configurations, the speedup consistently ranges around 3× com-
+pared to explicit CPU methods and 4× to 4.5× against implicit ODE integration. On average, the time advancement for
+the Hydrogen chain is approximately 5×10−6 s (for mesh XS) and 10−6 s (for mesh XL); for the methane chain, these
+values are about 4×10−7 s (for mesh XS) and 2×10−7 s (for mesh XL). More lenient tolerances are used for the hydrogen
+chain integration compared to the stiffer GRI-Mech 3.0 chain. With less restrictive tolerances, one reduces the number of
+rejected and repeated integrations (err > tol) in the considered timestep. That positively affects the speedup, but poten-
+tially impacts the stability of explicit integration (both on CPU and GPU). Lenient tolerances pose almost no threat to
+non-stiff chains; more stringent tolerances are required for stiff ODEs integration. At the same time, GPGPU computing
+benefits from increased GPU load (more species, reactions) because of the double parallelization. The number of cells
+that can be concurrently handled by the GPU is hardware dependent. For increasing number of cells in the computational
+domain, the queue on the GPU lengthens; that contributes to reduce the achievable performance gain. For the considered
+GRI-Mech 3.0 cases, GPGPU computing produces a performance gain of about 5× and 9× against explicit and implicit
+ODEs integration, respectively (Figure 22B).
+                                                                                                                                                10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                    1483
+
+
+
+
+       (-)
+
+
+
+
+                                                                          (-)
+                                             (-)                                                                (-)
+
+                                     (A)                                                                 (B)
+
+F I G U R E 22      Performance of the hybrid approach on refined meshes of the counter flow flame test case; normalization with respect to
+slowest run; for each mesh configuration, lower is better. (A) Hydrogen reaction1 ; (B) GRI-Mech 3.0 reaction.62 [Colour figure can be viewed
+at wileyonlinelibrary.com]
+
+
+
+8        CO N C LUSION S
+
+The algorithmic co-design of a GPGPU solver for heterogeneous system architectures for the rapid solution of reactive
+flow problems is presented. In the computations, a three-level parallelization is employed: the fluid dynamic problem is
+split over multiple CPU processor cores, while the chemistry problem is solved on the hardware accelerators in clusters
+of cells, where blocks and threads execute the simultaneous/parallel solution of the reaction mechanism. As a result,
+the explicit fifth-order RK method employs the parallel integration of the chemistry ODEs on GPUs with significant
+speedups if compared to the corresponding CPU-based version. Main features of the proposed methodology are: (a) it is
+fully automatic, it does not require any manual specific operation for pre-processing; (b) its efficiency increases as the
+size and the stiffness of the kinetic mechanism becomes large; (c) it can work on multiple CPUs/GPUs for high-fidelity
+simulations, but it also results advantageous when applied to small/medium size problems, since it makes use of the full
+potential of the hardware of modern workstations. For the mechanisms tested, the solution of the chemistry problem
+on the GPU would be about two orders of magnitude faster than on the CPU. On the other hand, the performance gain
+is limited to about 10×, because of some bottlenecks: (a) the slow transfer of data between CPU and GPUs occurring
+at each time step of integration of the fluid solver in reactive flow computation; (b) the stiffness of the ODE system: to
+take advantage of the parallel architecture of the GPU, the use of explicit integrators is favored. Future improvements
+include the coupling of the proposed approach with a stiffness reduction method operating on the GPU and the design
+of implicit GPU-ODE integrators, to take advantage of the upcoming unified memory capabilities of next generation
+GPUs.
+
+ACKNOWLEDGEMENTS
+This project has received funding from the European High-Performance Computing Joint Undertaking (JU) under grant
+agreement number 956416. The JU receives support from the European Union’s Horizon 2020 research and innova-
+tion programme and France, United Kingdom, Germany, Italy, Croatia, Spain, Greece, Portugal. Authors also gratefully
+acknowledge the Laboratory Computing Resource Center (LCRC) at Argonne National Laboratory (Lemont, US) for the
+computing resources provided. The method proposed in this manuscript has been developed by the authors at the Dept.
+of Aerospace Science and Technology (DAER) at Politecnico di Milano (PoliMi). The resulting C++ dynamic libraries
+were linked to the most recent official versions of the software OpenFOAM released by the OpenFOAM Foundation41
+and ESI-OpenCFD.66
+
+CONFLICT OF INTEREST STATEMENT
+The authors declare no potential conflict of interests.
+
+DATA AVAILABILITY STATEMENT
+The data that support the findings of this study are available from the corresponding author upon reasonable request.
+                                                                                                                                                 10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1484                                                                                                                   GHIOLDI and PISCAGLIA
+
+
+
+ORCID
+Federico Ghioldi       https://orcid.org/0000-0002-3711-7208
+
+REFERENCES
+ 1. Burke MP, Chaos M, Ju Y, Dryer FL, Klippenstein SJ. Comprehensive H2/O2 kinetic model for high-pressure combustion. Int J Chem
+    Kinet. 2012;44(7):444-474. doi:10.1002/kin.20603
+ 2. Qin Z, Lissianski VV, Yang H, Gardiner WC, Davis SG, Wang H. Combustion chemistry of propane: a case study of detailed reaction
+    mechanism optimization. Proc Combust Inst. 2000;28(2):1663-1669. doi:10.1016/S0082-0784(00)80565-2
+ 3. Sheffer S, Jameson A, Martinelli L. Parallel Computation of Supersonic Reactive Flows with Detailed Chemistry. Aerospace Research Central;
+    1997.
+ 4. Herbinet O, Pitz W, Westbrook C. Detailed chemical kinetic mechanism for the oxidation of biodiesel fuels blend surrogate. Combust
+    Flame. 2010;157(Iss. 5):893-908. doi:10.1016/j.combustflame.2009.10.013
+ 5. Wichman IS. On the use of operator-splitting methods for the equations of combustion. Combust Flame. 1991;83(3):240-252.
+    doi:10.1016/0010-2180(91)90072-J
+ 6. Descombes S, Duarte M, Massot M. Operator Splitting Methods with Error Estimator and Adaptive Time-Stepping. Application to the
+    Simulation of Combustion Phenomena. Springer International Publishing; 2016:627-641.
+ 7. Yang B, Pope S. An investigation of the accuracy of manifold methods and splitting schemes in the computational implementation of
+    combustion chemistry. Combust Flame. 1998;112(1):16-32. doi:10.1016/S0010-2180(97)81754-3
+ 8. Singer M, Pope S, Najm H. Modeling unsteady reacting flow with operator splitting and ISAT. Combust Flame. 2006;147:150-162.
+    doi:10.1016/j.combustflame.2006.06.007
+ 9. Ren Z, Xu C, Lu T, Singer MA. Dynamic adaptive chemistry with operator splitting schemes for reactive flow simulations. J Comput Phys.
+    2014;263:19-36. doi:10.1016/j.jcp.2014.01.016
+10. Lu Z, Zhou H, Li S, Ren Z, Lu T, Law CK. Analysis of operator splitting errors for near-limit flame simulations. J Comput Phys.
+    2017;335:578-591. doi:10.1016/j.jcp.2017.01.044
+11. Wu H, Ma PC, Ihme M. Efficient time-stepping techniques for simulating turbulent reactive flows with stiff chemistry. Comput Phys
+    Commun. 2019;243:81-96. doi:10.1016/j.cpc.2019.04.016
+12. Fahs M, Younes A, Ackerer P. An efficient implementation of the method of lines for multicomponent reactive transport equations. Water
+    Air Soil Pollut. 2011;215:273-283. doi:10.1007/s11270-010-0477-y
+13. Lukassen AA, Kiehl M. Operator splitting for chemical reaction systems with fast chemistry. J Comput Appl Math. 2018;344:495-511.
+    doi:10.1016/j.cam.2018.06.001
+14. Sportisse B, Bencteux G, Plion P. Method of lines versus operator splitting for reaction–diffusion systems with fast chemistry. Environ
+    Model Software. 2000;15(6):673-679Air pollution modelling and simulation. doi:10.1016/S1364-8152(00)00036-0
+15. Lu T, Law C. Toward accommodating realistic fuel chemistry in large-scale computations. Progr Energy Combust Sci. 2009;135(Iss.
+    2):192-215. doi:10.1016/j.pecs.2008.10.002
+16. Bhattacharjee B, Schwer D, Barton P, Green W. Optimally-reduced kinetic models: reaction elimination in large-scale kinetic mechanisms.
+    Combust Flame. 2003;135:191-208. doi:10.1016/S0010-2180(03)00159-7
+17. Singer MA, Pope SB. Exploiting ISAT to solve the reaction–diffusion equation. Combust Theory Model. 2004;8(2):361-383.
+    doi:10.1088/1364-7830/8/2/009
+18. Goldin GM, Ren Z, Zahirovic S. A cell agglomeration algorithm for accelerating detailed chemistry in CFD. Combust Theory Model.
+    2009;13(4):721-739. doi:10.1080/13647830903154542
+19. Kee RJ, Coltrin ME, Glarborg P. Chemically Reacting Flow. Theory and Practice. John Wiley; 2003.
+20. Liang L, Stevens JG, Raman S, Farrell JT. The use of dynamic adaptive chemistry in combustion simulation of gasoline surrogate fuels.
+    Combust Flame. 2009;156(7):1493-1502. doi:10.1016/j.combustflame.2009.02.008
+21. Tap F, Schapotschnikow P. Efficient combustion modeling based on Tabkin® CFD look-up tables: a case study of a lifted diesel spray flame.
+    SAE Technical Paper. SAE International. 2012.
+22. Li Z, Lewandowski MT, Contino F, Parente A. Assessment of on-the-Fly chemistry reduction and tabulation approaches for the simulation
+    of moderate or intense low-oxygen dilution combustion. Energy Fuel. 2018;32(10):10121-10131. doi:10.1021/acs.energyfuels.8b01001
+23. Blasco J, Fueyo N, Dopazo C, Ballester J. Modelling the temporal evolution of a reduced combustion chemical system with an artificial
+    neural network. Combust Flame. 1998;113(1):38-52. doi:10.1016/S0010-2180(97)00211-3
+24. Nikitin V, Karandashev I, Malsagov MY, Mikhalchenko E. Approach to combustion calculation using neural network. Acta Astronaut.
+    2022;194:376-382. doi:10.1016/j.actaastro.2021.10.034
+25. Ji W, Qiu W, Shi Z, Pan S, Deng S. Stiff-PINN: physics-informed neural network for stiff chemical kinetics. Chem A Eur J.
+    2021;125(36):8098-8106. doi:10.1021/acs.jpca.1c05102
+26. Hawkes ER, Sankaran R, Sutherland JC, Chen JH. Direct numerical simulation of turbulent combustion: fundamental insights towards
+    predictive models. J Phys Conf Ser. 2005;16:65-79. doi:10.1088/1742-6596/16/1/009
+27. Spafford K, Meredith J, Vetter J, Chen J, Grout R, Sankaran R. Accelerating S3D: a GPGPU case study. Euro-Par 2009 - Parallel Processing
+    Workshops Conference Paper. Springer; 2009:122-131.
+                                                                                                                                                  10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                                      1485
+
+
+
+28. Niemeyer K, Sung CJ, Fotache C, Lee JC. Turbulence-chemistry closure method using graphics processing units: a prelim-
+    inary test. Paper presented at: 7th Fall Technical Meeting of the Eastern States Section of the Combustion Institute. 2011.
+    doi:10.6084/m9.figshare.3384964.v1
+29. Niemeyer KE, Sung CJ. Accelerating moderately stiff chemical kinetics in reactive-flow simulations using GPUs. J Comput Phys.
+    2014;256:854-871. doi:10.1016/j.jcp.2013.09.025
+30. Cash J, Karp A. A variable order Runge-Kutta method for initial value problems with rapidly varying right-hand sides. ACM Trans Math
+    Softw. 1990;16(3):201-222. doi:10.1145/79505.79507
+31. Van Der Houwen P, Sommeijer BP. On the internal stability of explicit, m-stage Runge-Kutta methods for large m-values. J Appl Math
+    Mech. 1980;60(10):479-485. doi:10.1002/zamm.19800601005
+32. Verwer J. Explicit Runge-Kutta methods for parabolic partial differential equations. Appl Numer Math. 1996;22(1-3):359-379.
+    doi:10.1016/S0168-9274(96)00022-0
+33. Stone C, Davis R. Techniques for solving stiff chemical kinetics on graphical processing units. J Propuls Power. 2013;29(4):764-773.
+    doi:10.2514/1.B34874
+34. Shi Y, Green WH, Wong HW, Oluwole OO. Accelerating multi-dimensional combustion simulations using GPU and hybrid
+    explicit/implicit ODE integration. Combust Flame. 2012;159(7):2388-2397. doi:10.1016/j.combustflame.2012.02.016
+35. Shampine L. Some practical Runge-Kutta formulas. Math Comput. 1986;46(173):135-150.
+36. Brock B, Belt A, Billings JJ, Guidry M. Explicit integration with GPU acceleration for large kinetic networks. J Comput Phys.
+    2015;302:591-602. doi:10.1016/j.jcp.2015.09.013
+37. Ferziger JH, Perić M, Street RL. Computational Methods for Fluid Dynamics. 4th ed. Springer; 2020.
+38. Press W, Teukolsky S, Vetterling W, Flannery B. Numerical Recipes in C. 2nd ed. Cambridge University Press; 1997.
+39. Abdelfattah A, Keyes D, Ltaief H. KBLAS: an optimized library for dense matrix-vector multiplication on GPU accelerators. ACM Trans
+    Math Softw. 2016;42(3):1-31. doi:10.1145/2818311
+40. Curtis NJ, Niemeyer KE, Sung CJ. An investigation of GPU-based stiff chemical kinetics integration methods. Combust Flame.
+    2017;179:312-324. doi:10.1016/j.combustflame.2017.02.005
+41. The OpenFOAM Foundation. OpenFOAM: a free, open source software for computational fluid dynamics. 2023 http://www.openfoam
+    .org/dev.php
+42. Goodwin DG, Speth RL, Moffat HK, Weber BW. Cantera: an object-oriented software toolkit for chemical kinetics, thermodynamics, and
+    transport processes. Version 2.4.0. 2018 https://www.cantera.org
+43. Poinsot T, Veynante D. Theoretical and Numerical Combustion. 3rd ed. CNRS; 2012.
+44. Gordon S, McBride B. Computer program for calculation of complex equi-librium compositions, rocket performance, incident and
+    reflected shocks, and Chapman-Jouguet detonations. Technical Report No. NASA SP-273. 1971.
+45. Caretto LS, Gosman AD, Patankar SV, Spalding DB. Two calculation procedures for steady, three-dimensional flows with recirculation. In:
+    Cabannes H, Temam R, eds. Proceedings of the Third International Conference on Numerical Methods in Fluid Mechanics. Springer Berlin
+    Heidelberg; 1973:60-68.
+46. Peinado J, Ibáñez J, Arias E, Hernández V. Adams–Bashforth and Adams–Moulton methods for solving differential Riccati equations.
+    Comput Math Appl. 2010;60(11):3032-3045. doi:10.1016/j.camwa.2010.10.002
+47. Jasak H. Error Analysis and Estimation in the Finite Volume Method with Applications to Fluid Flows. PhD Thesis. Imperial College,
+    University of London. 1996.
+48. Rhie C, Chow WL. A numerical study of the turbulent flow past an isolated airfoil with trailing edge separation. AIAA J. 1983;21:1525-1532.
+49. Martínez J, Piscaglia F, Montorfano A, Onorati A, Aithal S. Influence of momentum interpolation methods on the accuracy and conver-
+    gence of pressure–velocity coupling algorithms in OpenFOAM. J Comput Appl Math. 2017;309:654-673. doi:10.1016/j.cam.2016.03.037
+50. NVIDIA Corporation & Affiliates. CUDA C++ programming guide – release 12.3. 2024 https://docs.nvidia.com/cuda/pdf/CUDA_C
+    _Programming_Guide.pdf
+51. Volkov V. Better performance at lower occupancy. Proceedings of the 2008 ACM/IEEE Conference on Supercomputing. IEEE; 2008.
+52. Fehlberg E. Some experimental results concerning the error propagation in Runge-Kutta type integration formulas. NASA Technical
+    Report. National Aeronautics and Space Administration. 1970.
+53. Fehlberg E. Low-order classical Runge-Kutta formulas with Stepsize control and their application to some heat transfer problems. NASA
+    Technical Report. National Aeronautics and Space Administration. 1969.
+54. Nickolls J, Dally WJ. The GPU computing era. IEEE Micro. 2010;30(2):56-69. doi:10.1109/MM.2010.41
+55. Lindholm E, Nickolls J, Oberman S, Montrym J. NVIDIA tesla: a unified graphics and computing architecture. IEEE Micro.
+    2008;28(2):39-55. doi:10.1109/MM.2008.31
+56. Branch Statistics. https://docs.nvidia.com/gameworks/content/developertools/desktop/analysis/report/cudaexperiments/kernellevel
+    /branchstatistics.htm. Accessed February 3, 2023.
+57. Vingelmann P, Fitzek FH. NVIDIA. CUDA, release: 10.2.89. 2020.
+58. Klingbeil G, Erban R, Giles M, Maini PK. Fat versus thin threading approach on GPUs: application to stochastic simulation of chemical
+    reactions. IEEE Trans Parallel Distrib Syst. 2012;23(2):280-287. doi:10.1109/TPDS.2011.157
+59. Kuo K. Principles of Combustion. 2nd ed. Wiley; 2005.
+60. Hong Z, Davidson DF, Hanson RK. An improved H2/O2 mechanism based on recent shock tube/laser absorption measurements. Combust
+    Flame. 2011;158(4):633-644. Special Issue on Kinetics. doi:10.1016/j.combustflame.2010.10.002
+                                                                                                                                                  10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1486                                                                                                                      GHIOLDI and PISCAGLIA
+
+
+
+61. Sánchez AL, Williams FA. Recent advances in understanding of flammability characteristics of hydrogen. Progr Energy Combust Sci.
+    2014;41:1-55. doi:10.1016/j.pecs.2013.10.002
+62. Frenklach M, Wang H, Goldenberg M, et al. GRI-Mech – an optimized detailed chemical reaction mechanism for methane combustion.
+    2000.
+63. Chemical-kinetic mechanisms for combustion applications. Mechanical and Aerospace Engineering (Combustion Research), University
+    of California at San Diego. https://www.cerfacs.fr/cantera/mechanisms/eth.php#ucsd
+64. Wang H, Laskin A. A comprehensive kinetic model of ethylene and acetylene oxidation at high temperatures. Progress Report for an
+    AFOSR New World Vista Program. 1998 http://ignis.usc.edu/Mechanisms/C2-C4/c2.pdf
+65. Explosion Dynamics Laboratory, California Institute of Technology. https://shepherd.caltech.edu/EDL/PublicResources/sdt/cti_mech
+    .html
+66. ESI-OpenCFD. OpenFOAM: a free, open source software for computational fluid dynamics. 2023 http://www.openfoam.com
+
+
+
+
+   How to cite this article: Ghioldi F, Piscaglia F. A hybrid CPU-GPU paradigm to accelerate reactive
+   CFD simulations. Int J Numer Meth Fluids. 2024;96(8):1461-1488. doi: 10.1002/fld.5297
+
+
+
+APPENDIX A. LINK B ETWEEN DENSITY AND PRESSURE CORRECTION
+
+In the fully implicit unsteady solver, outer iterations (denoted with m in the following) are repeated multiple times while
+solving across the time interval [n; n+1]; the outer-loop ends when the entire set of nonlinear equations satisfies the
+solver’s stopping criteria. These iterations are different from the inner ones which are performed on linear systems with
+fixed coefficients.
+    Similarly to the procedure employed by SIMPLE-type methods for incompressible flows,45 the momentum equations
+are used to calculate an intermediate velocity field U∗ :
+
+                                      𝜕(𝜌U) |∗
+                                            | + ∇ ⋅ (𝜌m−1 Un ⋅ U∗ ) = −∇pm−1 + ∇ ⋅ R + SU .                                               (A1)
+                                        𝜕t |n
+
+In Equation (A1) the density 𝜌m−1 comes from previous outer iteration m − 1. If the flow viscosity depends on temperature
+or other variables, the viscous terms are also computed using quantities from the previous iteration. The velocity field U∗
+obtained via the linearized momentum equations structured on the old pressure and density values does not satisfy the
+mass conservation equation. In fact, when the mass fluxes computed using these velocities and the old density are inserted
+into the continuity equation, a mass imbalance is produced in the volume V and must be eliminated by a correction
+method:
+                                                     𝜕𝜌 |m   ∑
+                                                        | V+   (ṁ ∗f + ṁ ′f ) = 0,                                                      (A2)
+                                                     𝜕t | n
+                                                             f
+
+
+where
+
+                    ṁ f = ṁ ∗f + ṁ ′f = (𝜌∗ + 𝜌′ )f (U∗ + U′ )f Sf = (𝜌∗ U∗ )f ⋅ Sf + (𝜌∗ U′ + 𝜌′ U∗ +   ′ )f ⋅ Sf .
+                                                                                                          𝜌′ U                            (A3)
+                                                                        ⏟⏞⏞⏞⏞⏟⏞⏞⏞⏞⏟ ⏟⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏟⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏞⏟
+                                                                             ṁ ∗f             pressure correctionṁ ′f
+
+
+The second-order term in Equation (A3) is neglected because is assumed to go to zero more rapidly than the other terms.
+Such an approximation does not influence the convergence rate and does not impact the final solution because it tends
+to zero at convergence. It follows that:
+
+                                                       ṁ ′f = (𝜌∗ U′ + 𝜌′ U∗ ) ⋅ Sf ,                                                    (A4)
+
+in which Sf is the surface normal vector; U′ and p′ are defined from:
+
+                                                            Um = U∗ + U′ ,                                                                (A5)
+
+                                                           pm = pm−1 + p′ ,                                                               (A6)
+                                                                                                                                 10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+GHIOLDI and PISCAGLIA                                                                                                     1487
+
+
+
+and for the density:
+
+                                                          𝜌m = 𝜌m−1 + 𝜌′ .                                               (A7)
+
+While the pressure gradient only corrects the flow velocity in low-Mach implementations, in pressure-based compressible
+solvers the pressure correction acts on the density. The first term of Equation (A4) is similar to the term for incompressible
+flows, while the second term includes a density correction, that goes to zero in low-Mach number cases.
+    The intermediate velocity field U∗ calculated from the predictor step (Equation A1) must be corrected by a pressure
+gradient to enforce mass conservation in the domain. The combination of Equations (A2) and (A3) written in differential
+form reads:
+                                        𝜕𝜌 |m
+                                           | + ∇ ⋅ (𝜌′ U∗ ) + ∇ ⋅ (𝜌∗ U′ ) = −∇ ⋅ 𝜌∗ U∗ .                                (A8)
+                                        𝜕t |n
+Equation (A8) is called pressure correction equation; its solution determines the correction to be applied to the mass
+fluxes computed via the use of the intermediate velocity field U∗ . Being the correction done through pressure, the ther-
+modynamic state depends on the correction procedure as well. The time derivative in Equation (A8) can be decomposed
+as follows:
+                                                                        (      )
+                                      𝜕𝜌 |m 𝜕𝜌 |∗        𝜕𝜌′    𝜕𝜌 |∗     AP 𝜓 ′
+                                          | =    | + AP       =     | +          p.                                 (A9)
+                                       𝜕t |n  𝜕t |n       𝜕t    𝜕t |n      Δt
+
+In Equation (A9), 𝜓 is the fluid compressibility (see Appendix B), while the AP coefficient depends on the adopted time
+differencing scheme. For the three-time-level scheme (backward Euler method) AP = 32 , while for the two-level first order
+implicit method AP = 1. Also, being (Appendix B):
+                                                                  (       )
+                                                ∇ ⋅ (𝜌′ U∗ ) = ∇ ⋅ U∗ 𝜓 p′ ,                                        (A10)
+
+and (Appendix C):
+                                                                       (      )
+                                                                           Δt
+                                                ∇ ⋅ (𝜌 U ) = −𝜌
+                                                      ∗    ′       ∗
+                                                                               ∇2 p′ ,                                  (A11)
+                                                                           AP
+the final form of the pressure correction equation is written as follows:
+                           (      )                       ( )             [                ]
+                             AP 𝜓 ′         ( ∗ ′)       ∗ Δt               𝜕𝜌 |∗   ( ∗ ∗)
+                                    p + ∇ ⋅ U 𝜓p − 𝜌                2 ′
+                                                                  ∇ p =−       | +∇⋅ 𝜌 U .                              (A12)
+                              Δt                            AP              𝜕t |n
+Equation (A12) includes an incompressible divergence term to correct the mass fluxes and a compressible convective
+term to correct the density. They alternatively become dominant when the flow is largely incompressible or compressible,
+respectively, making the pressure-correction strategy applicable over a wide range of applications at all flow speeds.37 At
+low Mach number values, the ∇p′ correction term dominates, and Equation (A12) assumes an elliptic form for incom-
+pressible flow cases; at high Mach numbers, the contribution of the term containing p′ enlarges and Equation (A12)
+assumes an hyperbolic form. Upon solving the pressure-correction equation, velocity and density are updated to obtain
+Um and 𝜌∗ ; those values are used to solve the energy equation at the next step, from which the updated internal energy
+em is obtained. In turn, the temperature T m is determined via thermodynamics. The new density is computed from the
+EoS (see Appendix B):
+
+                                                               𝜌 = 𝜓T,                                                  (A13)
+
+and the velocity is updated:
+
+                                                      Un+1 = U∗ + ∇p′ .                                                 (A14)
+
+Finally, if turbulence modeling is active, turbulence is solved and turbulent viscosity is updated. After a sufficient number
+of iterations, the corrections become negligible and the state m → (n + 1); the solver can then proceed to the calculation
+of the next time step.
+                                                                                                                                   10970363, 2024, 8, Downloaded from https://onlinelibrary.wiley.com/doi/10.1002/fld.5297 by Shanghai Jiaotong University, Wiley Online Library on [19/11/2026]. See the Terms and Conditions (https://onlinelibrary.wiley.com/terms-and-conditions) on Wiley Online Library for rules of use; OA articles are governed by the applicable Creative Commons License
+1488                                                                                                       GHIOLDI and PISCAGLIA
+
+
+
+APPENDIX B. LINK B ETWEEN DENSITY AND PRESSURE CORRECTION
+
+The link between density correction and pressure correction is given by:
+                                                           𝜕𝜌 |
+                                                      𝜌=      | p = 𝜓p,                                                    (B1)
+                                                           𝜕p |T
+
+where
+                                                                𝜕𝜌 |
+                                                           𝜓=      | ,                                                     (B2)
+                                                                𝜕p |T
+
+is the compressibility of the fluid. Being:
+                                     𝜌′ = 𝜌∗ − 𝜌m−1 = 𝜓pm − 𝜓pm−1 = 𝜓(pm − pm−1 ) = 𝜓p′ ,                                  (B3)
+
+if follows:
+                                                           𝜌′ = 𝜓p′ .                                                      (B4)
+
+
+APPENDIX C. LINK B ETWEEN VELOCITY AND PRESSURE CORRECTION
+
+At the mth outer iteration within the time step integration from time n to n+1, the momentum equation can be written as:
+                             𝜕(𝜌m−1 U) |∗
+                                       | + ∇ ⋅ (𝜌m−1 Un ⋅ U∗ ) = −∇pm−1 + ∇ ⋅ R(U∗ ) + SU (U∗ ).                           (C1)
+                                𝜕t     |n
+
+The corrected velocity and pressure must also satisfy:
+                              𝜕(𝜌m−1 U) |m
+                                        | + ∇ ⋅ (𝜌m−1 Un ⋅ U∗ ) = −∇pm + ∇ ⋅ R(U∗ ) + SU (U∗ ).                            (C2)
+                                 𝜕t     |n
+
+By subtracting Equation (C1) from (C2), it follows:
+                                                       1
+                                                          AP U′ = −∇p′ ,                                                   (C3)
+                                                       Δt
+
+being:
+                                      𝜕(𝜌m−1 U) |m 𝜕(𝜌m−1 U) |∗ 𝜕(𝜌m−1 U′ )   1
+                                                | −          | =            =    AP U′ ,                                   (C4)
+                                         𝜕t     |n    𝜕t     |n     𝜕t        Δt
+
+where
+                             {
+                                 1     with a first-order two-time-level time differencing scheme
+                      AP =       3
+                                                                                                       .
+                                 2
+                                       with a second-order three-time-level time differencing scheme
+
+From Equation (C4), the time differencing scheme applied for temporal discretization appears in the coefficient AP only.
+Equation (C3) can be manipulated and written as:
+                                                           ( )
+                                                             Δt
+                                               𝜌∗ U′ = −𝜌∗       ∇p′ ,                                             (C5)
+                                                             AP
+
+being 𝜌∗ the density updated at the current outer iteration m (e.g., 𝜌∗ ≡ 𝜌m ). Finally:
+                                                               ( )
+                                                              ∗ Δt
+                                              ∇ ⋅ (𝜌 U ) = −𝜌
+                                                    ∗ ′
+                                                                        ∇2 p′ .                                            (C6)
+                                                                  AP
+

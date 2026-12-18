@@ -1,0 +1,750 @@
+                                             Enabling GPU Accelerated Computing in the SUNDIALS Time Integration Library
+
+                                                                       Cody J. Balosa,∗, David J. Gardnera , Carol S. Woodwarda , Daniel R. Reynoldsb
+                                                                             a Lawrence Livermore National Laboratory, 7000 East Avenue, Livermore CA 94550
+                                                                                   b Department of Mathematics, Southern Methodist University, Dallas TX 75275
+
+
+
+
+                                        Abstract
+                                        As part of the Exascale Computing Project (ECP), a recent focus of development efforts for the SUite of Nonlinear and DIffer-
+                                        ential/ALgebraic equation Solvers (SUNDIALS) has been to enable GPU-accelerated time integration in scientific applications at
+                                        extreme scales. This effort has resulted in several new GPU-enabled implementations of core SUNDIALS data structures, support
+                                        for programming paradigms which are aware of the heterogeneous architectures, and the introduction of utilities to provide new
+arXiv:2011.12984v2 [cs.DC] 8 Dec 2021
+
+
+
+
+                                        points of flexibility. In this paper, we discuss our considerations, both internal and external, when designing these new features
+                                        and present the features themselves. We also present performance results for several of the features on the Summit supercomputer
+                                        and early access hardware for the Frontier supercomputer, which demonstrate negligible performance overhead resulting from the
+                                        additional infrastructure and significant speedups when using both NVIDIA and AMD GPUs.
+                                        Keywords: Exascale Computing, GPU Accelerators, Time Integration, Numerical Software
+
+
+                                        1. Introduction                                                                    els. Thus, as applications prepare for the challenges that het-
+                                                                                                                           erogeneous computing architectures present, i.e., extreme lev-
+                                            The SUite of Nonlinear and DIfferential/ALgebraic equa-                        els of concurrency, deep memory hierarchies, new conceptual
+                                        tion Solvers (SUNDIALS) [1] is a freely available open source                      and programming paradigms, etc., mathematical libraries must
+                                        library of robust and scalable time integrators for ordinary dif-                  adapt to these challenges as well [8].
+                                        ferential equations (ODEs) and differential-algebraic equations                        As SUNDIALS resides in the middle of the typical numer-
+                                        (DAEs) as well as solvers for systems of nonlinear algebraic                       ical software stack, both being called by applications or dis-
+                                        equations. The library is comprised of six independent pack-                       cretization frameworks and calling other mathematical libraries,
+                                        ages: CVODE and IDA provide adaptive order and step im-                            we must address these challenges in a manner that will ac-
+                                        plicit linear multistep methods for ODEs and DAEs, respec-                         commodate the approaches utilized by application codes and
+                                        tively, CVODES and IDAS are extensions of CVODE and IDA                            other packages to achieve performance and portability. Meeting
+                                        with forward and adjoint sensitivity analysis capabilities, ARK-                   these challenges includes supporting various memory manage-
+                                        ODE includes adaptive step additive Runge-Kutta methods as                         ment strategies (distinct host and device memory spaces, uni-
+                                        well as multirate methods for ODEs, and KINSOL implements                          fied virtual memory, memory pools, etc.) and programming
+                                        solvers for nonlinear systems. The packages are all built on                       models (vendor specific languages, open standards, and perfor-
+                                        a set of shared vector, matrix, and solver classes and are de-                     mance portability layers). Additionally, the SUNDIALS time
+                                        signed to be easily incorporated into existing application codes.                  integration packages need to be able to support vastly different
+                                        As such, SUNDIALS has been integrated into numerous math-                          application use cases: (1) evolving large coupled systems of
+                                        ematical libraries and application codes including projects for                    ODEs, and (2) evolving numerous small independent systems.
+                                        block-structured adaptive mesh refinement [2], high-order finite                   These use cases each include distinct requirements for algebraic
+                                        elements [3], cosmology [4], combustion [5, 6], and materials                      solvers and kernel optimizations critical to performance. Nat-
+                                        science [7], all targeting exascale computing systems.                             urally, fulfilling such solver requirements necessitates seamless
+                                            The computational power provided by exascale systems will                      and performant interoperability with other libraries on hetero-
+                                        enable these and other application codes to simulate far larger                    geneous systems. Moreover, addressing these challenges must
+                                        and more detailed models than ever before, incorporating more                      also be done while managing the complexity and ensuring the
+                                        physical processes and scales, giving rise to increased predic-                    sustainability of the library.
+                                        tive capabilities. A robust mathematical library infrastructure                        As detailed in [9], we have recently made several enhance-
+                                        providing novel algorithms and highly performant implemen-                         ments to SUNDIALS as part of the United States Department
+                                        tations is a key component in ensuring the numerical stability,                    of Energy’s Exascale Computing Project (ECP) to increase the
+                                        accuracy, and computational efficiency of these complex mod-                       modularity and extensibility of SUNDIALS by creating new
+                                                                                                                           abstract classes for linear and nonlinear solvers and enhancing
+                                           ∗ Corresponding author.                                                         the capabilities of the abstract vector class. These class inter-
+                                            Email address: balos1@llnl.gov (Cody J. Balos)                                 faces are briefly summarized below and provide the founda-
+
+                                        Preprint submitted to Parallel Computing                                                                                           December 10, 2021
+tion for new class implementations, described in this work, that
+address the aforementioned challenges in supporting applica-
+tions running on hybrid CPU+GPU systems. This paper details
+the design considerations that went into creating the SUNDI-
+ALS GPU features, presents the current GPU capabilities, and
+demonstrates the GPU performance of the SUNDIALS time in-
+tegrators on a demonstration problem.
+    In the following section we present an overview of the object-
+oriented structure of SUNDIALS and the typical GPU use cases
+that inform the design of GPU support in SUNDIALS. Ad-
+vanced memory management features for GPUs are discussed
+in Section 3 and are followed by a presentation of the suite’s
+GPU enabled vector, matrix, and solver structures in Sections
+4 and 5. Section 6 highlights key considerations when using
+SUNDIALS on hybrid CPU+GPU systems. Results from a
+                                                                          Figure 1: The block diagonal Jacobian formed when grouping many small in-
+demonstration code illustrating the SUNDIALS GPU capabili-                dependent ODEs, occurring in each grid cell of the domain, into a larger ODE.
+ties are given in Section 7. Finally, in Section 8 we summarize
+the state of the SUNDIALS GPU capabilities and identify next
+steps for development.                                                    CVODE user documentation [10] for information on how users
+                                                                          can define their own implementations of the base classes.
+2. Design Considerations                                                      As the specific details for carrying out an operation are com-
+                                                                          pletely contained within a class implementation, the SUNDI-
+    As mentioned above, SUNDIALS packages are designed to                 ALS integrators can be utilized within many different parallel
+be utilized by application codes or discretization frameworks             contexts simply by providing class implementations tailored to
+and, in turn, SUNDIALS often calls other libraries that pro-              the desired data structure(s) and target architecture(s). This
+vide the algebraic solvers needed for the solution of nonlinear           flexibility provides a means to accommodate many program-
+and linear systems that arise within implicit integration meth-           ming models, including those necessary to utilize NVIDIA, AMD,
+ods. As a result, SUNDIALS occupies a position in the middle              and Intel GPUs with the same integrator source code. As this
+of the typical numerical software stack and must accommodate              design approach suggests, the integrator control logic resides
+application and framework data layouts and parallelization ap-            on the host (CPU) while the class implementations operate on
+proaches while simultaneously providing the flexibility for data          data that resides in whatever memory space the object dictates.
+to be seamlessly transferred to external solvers. This situation is       Thus, users are able to deploy approaches best suited to their
+further complicated in the GPU context by the variety of mem-             application use case in terms of memory management and pro-
+ory spaces and programming paradigms used by different ac-                gramming paradigm by providing their own class implementa-
+celerated hardware. Moreover, the transfer of data and control            tions. Alternatively, SUNDIALS provides a variety of native
+must be done in a way that allows the solver packages to fully            GPU class implementations (see Sections 4 and 5) that are de-
+exploit the power of GPUs.                                                signed to meet the needs of the most common SUNDIALS use
+    To address these challenges, SUNDIALS utilizes an object-             cases.
+oriented design where mathematical operations are written fully               The SUNDIALS integration packages are primarily used
+in terms of abstract operations on generic objects or calls to            in two contexts. In the first case, a SUNDIALS integrator is
+user-supplied callback functions. As a result, most of the core           invoked to evolve the full application model in time, i.e., ad-
+time-integration and solver algorithms are agnostic to underly-           vancing the nodes in a large-scale spatially discretized partial
+ing data layouts and parallelism. This encapsulation relies on            differential equation from one time step to the next. In the
+four base SUNDIALS classes that define generic vector, ma-                second case, a SUNDIALS integrator is used to evolve many
+trix, linear solver, and nonlinear solver operations. In the case         small, independent systems within a larger application. This
+of vectors, these operations are either streaming operations like         use case, for example, arises in combustion simulations where
+adding two vectors or scaling a vector, or reduction operations,          local chemical kinetics systems must be advanced in each grid
+like norms or dot products. Similarly, the generic matrix class           cell of the spatial domain. We will refer to these use cases as
+defines operations like scaling and adding matrices or comput-            “full model” and “submodel” throughout the remainder of this
+ing a matrix-vector product. The linear and nonlinear solver              paper, respectively.
+objects, working in conjunction with the vector and, if neces-                In both scenarios, minimizing data movement between the
+sary, matrix objects, provide generic operations to set up and            host and device is critical to performance. As such, object data
+solve linear and nonlinear systems, respectively. Implementa-             should remain resident in device memory as much as possi-
+tions of these classes may utilizes different algorithms in or-           ble, ideally for the full duration of the simulation. User-defined
+der to better leverage the unique features of the target hardware         class implementations fully control their memory management;
+or programming model. Readers interested in more details on               however, for the native SUNDIALS data structures a minimal
+the object-oriented design of SUNDIALS should see [9], or the
+                                                                      2
+interface is provided to allow for greater flexibility in the allo-       management. As such, most of the GPU-enabled, native SUN-
+cation, deallocation, and movement of data (see Section 3).               DIALS data structures utilize the SUNMemoryHelper API to
+     Additionally, performance hinges on providing a sufficient           abstract away the specific details of allocating and deallocating
+amount of work to occupy the device. In the full model use                memory, as well as copying data from one memory space to
+case, saturating the device is less of a concern than in the sub-         another.
+model use case as each independent system on its own may                      The SUNMemoryHelper API is comprised of the SUNMem-
+not constitute a sufficient amount of work to efficiently utilize         ory structure and the SUNMemoryHelper class. The SUN-
+the GPU. In such cases, the small systems can be grouped to-              Memory structure encapsulates three fields which are crucial to
+gether into a larger single system and integrated together. A             allowing the SUNMemoryHelper class to define generic opera-
+caveat is that large variations in stiffness among the small sys-         tions for allocating, deallocating, and copying memory. These
+tems can result in overly-restrictive step sizes for the larger           fields are: a void data pointer for the memory wrapped by the
+system. As such, the performance benefits of this approach                structure, a flag indicating ownership of the pointer to keep
+can depend on the variation in difficulty between the smaller             track of who is responsible for freeing the allocated data (SUN-
+systems and how the smaller systems are grouped to from the               DIALS or the user), and a memory type identifier (host, de-
+larger system and how well this potential expense is balanced             vice, UVM, or pinned). The ownership flag is needed to allow
+by increased performance with longer vectors. When using this             for user-provided data pointers, and the memory type identifier
+approach with implicit integration methods, the resulting Jaco-           is used by the SUNMemoryHelper to determine how to copy
+bian of the system has a block diagonal structure (for an ex-             data from the data pointer in one SUNMemory object to the
+ample see Figure 1) which can be exploited for greater con-               data pointer in another SUNMemory object which may store
+currency in linear solves. With implicit integration methods              data in a different memory space (host vs device). The SUN-
+and the full model use case, performant general purpose and               DIALS data structures that use the SUNMemoryHelper API
+application-specific algebraic solvers on GPUs are also essen-            hold SUNMemory objects, instead of raw pointers for data ar-
+tial for efficiency. SUNDIALS includes native solver objects              rays, and also hold a SUNMemoryHelper object for perform-
+targeting these distinct cases (see Section 5) and, for other use         ing the necessary memory operations. Natively, SUNDIALS
+cases, SUNDIALS’ object-oriented design allows users to pro-              provides SUNMemoryHelper implementations that interface to
+vide application-specific or third party solvers as needed.               each device-specific language that we support.
+     Finally, we note that SUNDIALS data structures must be
+able to adjust their device utilization in order to optimize op-
+                                                                          4. Vectors
+erations for both the large and small local problem sizes that
+arise in either use case. To this end, where possible, the native              An important architectural feature of modern extreme-scale
+data structures provide a means for setting execution policies            supercomputers is high compute-density. Thus, achieving high
+for different classes of operations (see Section 4 and 5).                utilization of the available computational power requires a hy-
+                                                                          brid parallelism approach. A common form of hybrid paral-
+3. Memory Management                                                      lelism is the so-called “MPI+X” paradigm where cross-node
+                                                                          parallelism is achieved with MPI and further on-node paral-
+     The memory hierarchies of exascale supercomputers intro-             lelism is achieved with some programming model X. The MPI-
+duce memory management challenges that vary depending on                  +X approach can be expanded upon to create complex combi-
+the machine and programming model. In some cases, appli-                  nations of MPI and multiple forms of on-node parallelism as
+cations and libraries will explicitly manage data coherency be-           well.
+tween distinct CPU (host) and GPU (device) memory spaces.                      To support such complex combinations, SUNDIALS pro-
+Alternatively, they may utilize unified virtual memory (UVM)              vides a “many-vector” implementation of the SUNDIALS N Vector
+that is addressable from the host or device. This is often re-            class, an abstraction layer of a mathematical vector that the time
+ferred to as managed memory, since the programming model                  integrators utilize to perform operations on data. The ManyVec-
+and runtimes handle the necessary data migration implicitly.              tor implementation allows for an arbitrarily complex partition-
+In addition, some programming models allow for other types                ing of vector data across different computational resources and
+of memory to be allocated, e.g. CUDA page-locked (pinned)                 memory spaces, by wrapping n distinct vectors into a single
+memory, that may be useful in some contexts.                              cohesive vector for the integrators and algebraic solvers to op-
+     To handle these memory management complexities, many                 erate on. For further details about the abstract N Vector base
+applications provide memory management data structures, or                class and the SUNDIALS ManyVector implementation, read-
+employ a memory management library such as Umpire [11].                   ers should refer to [10].
+To support these applications, SUNDIALS provides a set of                      For the simpler MPI+X partitioning, SUNDIALS provides
+utilities collectively referred to as the SUNMemoryHelper API.            a thin wrapper around the ManyVector, known as the MPIPlusX
+This API is not designed to be a full featured resource manage-           vector. Users of SUNDIALS who wish to employ the MPI+X
+ment abstraction like Umpire. Rather the intent is to provide             approach to hybrid parallelism create an MPIPlusX vector from
+a minimal common interface that the native SUNDIALS data                  any node-local vector object and an MPI communicator to con-
+structures (i.e., vector, matrix, and solver objects) can leverage        nect the local vectors, as illustrated in Figure 2. The MPIPlusX
+to maximize code reuse and allow for user-provided memory
+                                                                      3
+Figure 2: An illustration of the MPI+X vector with three MPI tasks. The MPI+X vector contains the MPI communicator and a reference to the node-local vector.
+The MPI+X vector invokes the node-local vector operations and then performs any necessary communication between the node-local vectors on each processor.
+
+
+
+vector is a specific type of ManyVector where the main vec-                      ation to perform the vector operations. Specifically the Open-
+tor handles MPI communication between vectors that perform                       MPDEV vector utilizes OpenMP target offloading, the CUDA
+node-local operations.                                                           vector utilizes the NVIDIA CUDA programming model, the
+    All streaming operations with an MPIPluxX vector use the                     HIP vector utilizes the AMD HIP programming model, and the
+on-node parallelism defined by the node-local vector. In the                     RAJA vector utilizes the RAJA performance portability layer to
+case of this work, these vectors are enabled with CUDA [12],                     target CUDA or HIP. Future work will introduce additional vec-
+RAJA [13], HIP [14], and OpenMP [15] (CPU-only and also                          tors that leverage the Kokkos performance portability library
+with target offloading). Similarly, for reduction operations the                 [16] as well as Intel’s oneAPI. While maintaining a plethora
+local contributions to the global value are computed using the                   of GPU vector implementations is not sustainable for the long-
+node-local vector, and the MPIPlusX vector performs the global                   term, SUNDIALS provides these distinct GPU vectors for max-
+reduction necessary to obtain the final result.                                  imum flexibility during the current era of rapid growth in GPU
+    The MPIPlusX vector is important for the long term sustain-                  programming models and architectures. In the future, once spe-
+ability of SUNDIALS, as it removes the need to create nearly                     cific GPU programming models have become more established,
+identical MPI-parallel and node-local versions of vectors. For                   these node-local implementations may be coalesced.
+users, the MPIPlusX API, detailed in the SUNDIALS docu-
+mentation [10, Section 7.15], provides enough flexibility that                   4.1. GPU Accelerated Vectors
+switching between different node-local vectors in an applica-                        A unique feature of the GPU accelerated vectors is that
+tion can be done by simply changing which vector constructor                     they must handle different memory management strategies. The
+function is called, e.g. see the code snippet in Listing 1 from                  CUDA, HIP, and RAJA vectors are designed to utilize distinct
+the demonstration program discussed in Section 7 (simplified                     host and device memory spaces or unified virtual memory. This
+to show switching between just two vectors for brevity).                         is achieved through the SUNMemory class, discussed in Sec-
+Listing 1: The MPIPlusX vector can be used to combine MPI parallelism with       tion 3, that allocates, deallocates, and moves the vector data ap-
+on-node parallelism. Any on-node vector can be supplied to the MPIPlusX          propriately. Therefore, the CUDA, HIP, and RAJA vectors can
+constructor, and the resulting vector uses both forms of parallelism.            also leverage application-defined memory manager or mem-
+   // Local vector length .                                                      ory pools. The OpenMPDEV vector is currently limited to us-
+   int N ;                                                                       ing distinct host and device memory spaces and employs the
+                                                                                 OpenMP standard-defined omp_target_alloc function to al-
+   // Create a node - local vector .
+   N_Vector LocalNvector ;                                                       locate device memory and malloc to allocate host memory. All
+   # if defined ( USE_GPU )                                                      of the SUNDIALS-provided GPU vectors perform operations
+   //     CUDA version .                                                         on the GPU and require that the data is coherent and accessi-
+   LocalNvector = N_VNew_Cuda ( N ) ;
+   # else
+                                                                                 ble on the GPU as a one-dimensional array. . For access to the
+   //     Serial version .                                                       underlying data pointers, the GPU vectors define functions of
+   LocalNvector = N_VNew_Serial ( N ) ;                                          the form N_VGet<Host|Device>ArrayPointer_* where the
+   # endif                                                                       * is the name of the vector implementation. To move the inter-
+   // Create the solution vector .
+                                                                                 nal data from one memory space to another, the vectors define
+   N_Vector y ;                                                                  the functions N_VCopy<From|To>Device_*.
+   y = N _ V M a k e _ M P I P l u s X (... , LocalNvector ) ;                       As explained in Section 2, the data operations defined by
+                                                                                 the SUNDIALS N Vector class can be grouped into stream-
+   // ...
+                                                                                 ing and reduction operations. For reduction operations, the
+   Several node-local N Vector implementations are provided                      SUNDIALS GPU vectors perform reductions entirely on the
+with SUNDIALS. The serial vector, as the name implies, per-                      GPU and the scalar result is returned to the host through a
+forms all operations on a single CPU core. The Pthreads and                      memory transfer, thus synchronizing the host and the device.
+OpenMP vectors provide CPU multi-threading, while the Open-                      When possible and applicable, the reduction result is stored in
+MPDEV, CUDA, HIP, and RAJA vectors utilize GPU acceler-                          page-locked (pinned) memory to maximize the efficiency of the
+
+                                                                             4
+transfer. In contrast, the streaming vector operations are exe-                     *BlockReduceExecPolicy implementation for block reduc-
+cuted asynchronously from the host. Thus, a transfer of con-                        tions. Additionally, users may define their own implementation
+trol from SUNDIALS to the user program must be followed by                          of the *ExecPolicy to employ alternative strategies for their
+a synchronization of the host and the device before accessing                       applications.
+data on the host or outside of the stream of execution used with
+the GPU vector. The listing 2 demonstrates this concept.                            4.2. Vector Performance
+Listing 2: Streaming vector operations are executed asynchronously with the             In this section, we present performance results of the native
+host thus, a user must ensure the device and host are synchronized before ac-       SUNDIALS vectors in isolation by measuring performance of
+cessing the data on the host. The CUDA code in this listing demonstrates this       each individual N Vector operation on random double precision
+with an explicit call to a CUDA synchronization function.                           data. All tests utilize SUNDIALS version 5.6.0 and are run on
+   // Create a CUDA N_Vector of length 10.                                          the Summit supercomputer at Oak Ridge National Laboratory1 .
+   N_Vector y1 = N_VNew_Cuda (10) ;
+                                                                                    Tests of the node-local vectors are run without MPI, and the
+   N_Vector y2 = N _ V N e w M a n a g e d _ C u d a (10) ;
+                                                                                    GPU vectors utilize one of the NVIDIA V100 GPUs on a Sum-
+   // Set all entries of the vector y1 to zero .                                    mit compute node. The OpenMP vector utilizes 42 threads, one
+   N_VConst (0.0 , y1 ) ;                                                           per CPU core available on a Summit compute node.
+   // Copying from device has an implicit
+                                                                                        The node-local vector results are plotted in Figure 3, with
+           synchronize .                                                            all of the streaming vector operations and all of the reduction
+   N _ V C o p y F r o m D e v i c e _ C u d a ( y1 ) ;                             operations plotted separately. These results are generated by
+                                                                                    performing each individual vector operation on random data 50
+   // Now we can access the y1 data on the host .
+   double * data1 =
+                                                                                    times and taking the mean execution time. We observe that
+           N _ V G e t H o s t A r r a y P o i n t e r _ C u d a ( y1 ) ;           the serial vector is faster than the accelerated vectors until the
+   m y _ f u n c t i o n _ t h a t _ p r i n t s _ v e c t o r ( data1 ) ;          vector length reaches ≈ 104 . This crossover point is easily ex-
+                                                                                    plainable: until the vector reaches a sufficient length, the serial
+   // Set all entries of the vector y2 to zero .
+   N_VConst (0.0 , y2 ) ;                                                           operation execution time is less than the approximately 8 mi-
+                                                                                    croseconds it takes to launch the kernel (measured by launch-
+   // Since y2 uses managed memory , we don ’t                                      ing an empty kernel one hundred thousand times). Furthermore,
+           need to copy .                                                           when using RAJA and OpenMPDEV, additional kernel launch
+   // Instead , we explicitly synchronize to
+           ensure N_VConst completed .                                              overhead is observed. Thus, it is unsurprising that the GPU
+   c u d a D e v i c e S y n c h r o n i z e () ;                                   vectors do not show benefit until the serial operation execution
+                                                                                    time exceeds ≈ 10−5 seconds.
+   // Now we can access the y2 data on the host .
+                                                                                        For longer vectors, the speedup provided by the accelerated
+   double * data2 =
+           N _ V G e t H o s t A r r a y P o i n t e r _ C u d a ( y2 ) ;           vectors is significant for both streaming and reduction opera-
+   m y _ f u n c t i o n _ t h a t _ p r i n t s _ v e c t o r ( data2 ) ;          tions. The N_VConstrMask operation achieves the maximum
+                                                                                    observed speedup of 385x with a vector that has 107 entries.
+     The CUDA and HIP vector implementations provide two                            Since this study performs the vector operations in isolation, e.g.
+more notable features, not currently supported by the RAJA                          not as part of the simulation of an ODE or DAE problem, it is
+and OpenMPDEV implementations, both of which allow users                            important to note that this study should not be interpreted as the
+to have further control over how the operations execute on the                      only, or most important, guidance on which node-local vector
+GPU. One of these features is the ability to use CUDA/HIP                           to use. In a complete simulation other factors, such as the re-
+streams. Once the desired stream is set, all of the vector op-                      quired data movement between memory spaces, the expense of
+erations, including data movement, will execute in that stream.                     the ODE right hand side function or DAE residual supplied by
+Thus, the vector operations may be overlapped with other ap-                        an application, and the linear solvers needed by the application
+plication operations, allowing for greater concurrency as dis-                      play a larger role in determining the optimal vector choice (as
+cussed further in Section 6. The second feature enables vary-                       shown in Section 7).
+ing the kernel parameters, that is the CUDA/HIP kernel grid                             To demonstrate the low overhead of the MPIPlusX vector,
+and block sizes, to optimize execution for differing application                    we also conducted tests comparing the standalone SUNDIALS
+contexts and vector lengths. Therefore, for maximum flexi-                          MPI-parallel vector implementation, and the MPIPlusX vector
+bility, the CUDA and HIP vectors also provide a function N_                         with the serial node-local vector. Again, these tests performed
+VSetKernelExecPolicy_* which takes an an object derived                             each individual vector operation on random data and the tim-
+from the *ExecPolicy class. This class defines virtual func-                        ings were averaged. The tests were run with 42 MPI tasks per
+tions that return the kernel parameter values for the grid size,                    Summit node and 1, 2, 4, 16, 64, 128, and 256 nodes with lo-
+block size, and stream. SUNDIALS natively provides two exe-                         cal vector lengths of 103 , 104 , and 105 per task2 . We define
+cution policy implementations for streaming vector operations.
+The *ThreadDirectExecPolicy maps a single GPU thread to
+a single vector element, while the *GridStrideExecPolicy                              1 All tests were compiled with the IBM XL compiler version 16.1.1-8. The
+
+maps multiple elements to a GPU thread for a “grid-stride loop”                     CUDA version used was 10.1.243. The RAJA version used was v0.12.1
+                                                                                      2 The MPI version used was IBM spectrum-mpi 10.3.1.2-20200121.
+strategy. For reduction operations SUNDIALS provides the
+                                                                                5
+the performance threshold as the minimum execution time of                    For matrix-vector product operations that occur within SUN-
+all operations of the same type (streaming or reduction) for the          DIALS, this SUNMatrix cuSparse module includes two ver-
+MPIPlusX vector at each length and number of tasks. The re-               sions of the sparse matrix-vector product operation. For ma-
+sults displayed in Figure 4 show that the overhead associated             trices in the cuSPARSE CSR matrix format, we directly call
+with the MPIPlusX vector is negligible in most cases. How-                NVIDIA’s cusparseSpMV routine to perform the multiply. How-
+ever, with a local vector length of 104 , we observed one reduc-          ever, for matrices stored in our custom low-storage format, we
+tion case and one streaming case where the MPIPlusX vector                provide our own implementation of the low-storage matrix-vector
+time was larger than the performance threshold. In these cases,           product that leverages the block-diagonal structure and shared
+the performance difference was 3 and 1.3 times the magnitude              sparsity pattern.
+of the error threshold respectively.                                          As with the SUNDIALS-provided GPU vectors, the cuS-
+                                                                          PARSE matrix and linear solver implementations require that
+5. Matrix and Solver Structures                                           the data is coherent and accessible on the GPU as a one-dimen-
+                                                                          sional array. A set of utility routines are provided to allocate
+    As described above, SUNDIALS employs an object-oriented               both CSR and block-CSR matrices in device memory and to ac-
+approach to algebraic solvers, assuming only that matrix and              cess the underlying data arrays for the nonzero entries in these
+linear and nonlinear solver implementations supply a minimum              matrices. These matrix and linear solver implementations may
+set of functionality in order to be used underneath the SUNDI-            optionally be used with CUDA streams, so long as the same
+ALS time integration modules. The existing set of matrix-free             stream is provided to the vector, matrix, and linear solvers that
+Krylov iterative linear solvers provided by SUNDIALS (GM-                 will be used together. Additionally, more nuanced control over
+RES, FGMRES, BiCGStab, TFQMR, and PCG) rely only on                       the kernel parameters is used when launching the CUDA ker-
+vector implementations to both store and operate on simula-               nels, as discussed in Section 4.
+tion data, these solvers may immediately leverage the GPU-
+based vector implementations discussed in Section 4, as well
+as user-defined vectors. Additionally, both of the existing non-          6. Using SUNDIALS on CPU+GPU Systems
+linear solvers provided by SUNDIALS, Newton and acceler-                      In this section, we discuss how to properly use SUNDI-
+ated fixed-point, rely on vector and linear solver implementa-            ALS on CPU+GPU systems. Interested readers and prospective
+tions to store and operate on simulation data, and thus they may          users should refer to Chapter 6 of the CVODE documentation
+leverage corresponding GPU-based implementations of those                 [10] for specific details.
+classes.                                                                      When using SUNDIALS with GPUs, the integrator con-
+    To complement these iterative linear solvers, we have con-            trol logic is executed on the CPU, and, whenever SUNDIALS
+structed a new direct linear solver object, and corresponding             is in control of the program, simulation data resides in what-
+matrix object, for GPU-based calculations. These leverage NVI-            ever memory space the vector or matrix object dictates. As
+DIA’s batched sparse QR factorization method provided by the              such, the general structure of a user’s calling program in the
+cuSOLVER library [17] and are accordingly named SUNLinear-                GPU-accelerated use case is largely the same as in the CPU-
+Solver cuSolverSp batchQR and SUNMatrix cuSparse, respec-                 only case; in fact, all of the calls to integrator (e.g., CVODE)
+tively. As the former primarily serves as a thin wrapper for the          functions are the same. Rather than using class implementa-
+SUNDIALS integrators’ calls to cuSolverSP routines, we focus              tions and providing user-defined functions targeting CPU hard-
+our discussion on the latter SUNMatrix cuSparse module. This              ware, the user should utilize GPU-enabled objects and define
+matrix interface supports the cuSPARSE compressed-sparse-                 any user-supplied function to perform calculations on the de-
+row (CSR) matrix format, as well as a unique low-storage for-             vice as much as possible. When compiling SUNDIALS with
+mat for block-diagonal matrices of the form                               specific GPU features enabled, the produced libraries will have
+                                                                          both the CPU and GPU symbols available. Therefore, it is pos-
+                           A1         0     ···    0 
+                                                            
+                                                                          sible to mix CPU objects with GPU objects, but this generally
+                                               ···
+                              0                          
+                                         A2           0 
+                   A =  .            ..           ..  .          should be avoided for performance reasons expanded upon be-
+                                               ..
+                                                             
+                                 ..     .      .     .             low. To summarize, for SUNDIALS simulations on CPU+GPU
+                                  
+                                    0    0     ···    An                  systems, a user should generally:
+
+Here, all of the block matrices, A j , are square and share the              1. Compile SUNDIALS with GPU features enabled.
+same sparsity pattern, as encountered in the submodel SUN-                   2. Utilize a GPU-enabled N Vector implementation.
+DIALS use case described in Section 2 (evolving many small,                  3. Utilize a GPU-enabled SUNNonlinearSolver implemen-
+independent systems within a larger application). This shared                   tation (if required by the time integrator).
+sparsity pattern is leveraged through storing only a single copy             4. Utilize a GPU-enabled SUNLinearSolver implementation
+of the CSR integer indexing arrays for a generic block Ai , result-             (if required by the nonlinear solver or integrator).
+ing in a significant memory savings when using a large number                5. Utilize a GPU-enabled SUNMatrix implementation (if
+of blocks. Furthermore, since the sparsity pattern within the QR                using a matrix-based linear solver).
+factorization may also be shared between blocks, this shared                 6. Supply user-defined callback functions that compute the
+sparsity pattern is leveraged within the cuSOLVER library.                      necessary quantities using GPU acceleration. Examples
+                                                                      6
+                          (a) Reduction vector operations                                                      (b) Streaming vector operations
+
+Figure 3: Node-local performance of various vectors supplied with SUNDIALS. Here, a marker represents the mean execution time of a specific vector operation
+using a specific vector implementation on random data. A best-fit curve is plotted through each set of markers. We see that the accelerated vectors are slower than
+the serial vector until the vector length exceeds ≈ 104 . The maximum speedup (385x) is achieved by the N_VConstrMask reduction operation with the CUDA
+vector when the length is 107 . Note, this study does not account for several factors that arise in the simulation of a complete problem. See Section 7 for performance
+comparisons in the context of evolving a system of ODEs.
+
+
+
+
+                              (a) Reduction vector operations                                                       (b) Streaming vector operations
+
+Figure 4: Comparison of the SUNDIALS MPI-parallel only vector, versus the SUNDIALS MPIPlusX vector with the serial node-local vector used underneath.
+Each line is the mean execution time of all reduction operations (left) or all streaming operations (right) respectively for a specific local vector length. For most
+cases the performance difference is negligible, i.e., within performance threshold. In one reduction case and one streaming case, the MPIPlusX vector is perceptibly
+slower, although the difference is only 3 and 1.3 times (respectively) the magnitude of the performance threshold.
+
+
+
+       of these functions include the ODE right-hand side func-                       pends entirely on the N Vector and, if applicable, SUNMa-
+       tion(s) or the DAE residual function, the Jacobian evalua-                     trix implementations that are utilized. With the SUNDIALS-
+       tion function, or the preconditioner setup and solve func-                     provided GPU-enabled vectors and matrices, the data is kept
+       tions. These callbacks must be host functions, and can                         resident in the GPU-device memory space. Thus, when control
+       internally launch GPU kernels.                                                 is passed from the user’s calling program to SUNDIALS, simu-
+                                                                                      lation data in vector or matrix objects must be up-to-date in the
+Two key considerations must be made when using SUNDIALS
+                                                                                      device memory space if using separate host and device memory
+with GPUs: (1) the user must ensure data coherency between
+                                                                                      (when using UVM, this requirement is handled by the underly-
+the CPU-host and GPU-device, and (2) for optimal performance
+                                                                                      ing memory system). Similarly, when control is returned to the
+it is critical to minimize data movement between the host and
+                                                                                      user, it should be assumed that any simulation data in vector
+device. For this latter point, it is recommended to only access
+                                                                                      and matrix objects are only up-to-date in the device memory
+data in the device memory space (unless an atypical data parti-
+                                                                                      space. To put it succinctly, it is the responsibility of the user’s
+tioning is used) as much as possible. Ideally, data would reside
+                                                                                      calling program to manage data coherency between the host and
+in device memory for the entire duration of the simulation.
+                                                                                      device memory spaces unless unified virtual memory is being
+     SUNDIALS integrators do not internally migrate data from
+                                                                                      utilized. Furthermore, in order to achieve good performance,
+one memory space to another, and the location of the data de-
+                                                                                      this means that users need to ensure that the callback functions
+
+                                                                                  7
+they supply to the integrators only operate on simulation data             the time interval t ∈ [0, t f ]. The initial condition is
+in the device memory space otherwise excessive memory trans-
+fers will be required. In the case of hybrid data partitioning via                            u(0, x) = A + p(x)
+the SUNDIALS ManyVector, or a custom N Vector and SUN-                                                  B
+                                                                                              v(0, x) = + p(x)
+Matrix implementation, the considerations are the same, but the                                         A
+details can be more complex. Generally, users just need to be                                 w(0, x) = 3.0 + p(x)
+aware that the vector and matrix objects determine where the
+                                                                                                                   (x − µ)2
+                                                                                                                            !
+data must reside and be updated.                                                                 p(x) = α exp −               ,
+    In the submodel use case, additional parallelism can be ob-                                                      2σ2
+tained by grouping the small independent systems into multi-               where α = 0.1, µ = b/2, and σ = b/4. A first order up-
+ple separate bundles that are integrated concurrently in differ-           wind finite difference scheme is used to discretize the spatial
+ent GPU streams by unique integrator instances. Since inte-                derivatives on a uniform mesh with n x points that are distributed
+grator function calls are blocking on the host execution thread,           across n px MPI tasks with n xl mesh points per task. As such,
+each integrator instance must be associated with a different host          there are 3n xl ODEs per MPI task. The discretized system is
+CPU thread and a corresponding GPU stream to enable concur-                evolved in time using an implicit–explicit (IMEX) method from
+rent execution. In this case, the user must also, in addition to           the ARKODE package in SUNDIALS in a way that falls under
+the above considerations, ensure that (a) objects are assigned             the full model use case described in Section 2. The advection
+to the appropriate GPU stream so that synchronizations across              terms are integrated explicitly and the stiff reaction terms are
+streams do not occur and (b) the kernel execution policies are             integrated implicitly. The state variables u, v, and w are or-
+set appropriately such that different instances of the integrator          ganized into an MPIPlusX vector, and different GPU-enabled
+may utilize the GPU resources simultaneously. Such a setup                 node-local vectors are used for evaluating performance.
+with CVODE is illustrated in Figure 5 where different CVODE                    Since the reactions are purely local to each mesh point, a
+instances are created by and associated with an OpenMP thread              custom SUNNonlinearSolver implementation that exploits this
+on the host. In a loop over multiple grid cells, groups of cells are       locality, and that requires no parallel communication, has been
+assigned to a different OpenMP thread and the corresponding                implemented specifically for this example. On each MPI task
+CVODE instance which utilizes GPU-enabled objects employ-                  the custom solver employs a Newton iteration to solve the n xl
+ing a particular GPU stream. The different CVODE instances                 implicit systems simultaneously. Each Newton iteration gives
+are able to integrate their group of cells in parallel to the other        rise to a 3n xl × 3n xl block-diagonal linear system that is solved
+CVODE instances and, once that work is complete, return to the             by applying the inverse of each 3 × 3 block matrix to the cor-
+pool of cells to integrate another group. This process continues           responding block vector. Since each block shares the same
+until all the cells have been integrated forward in time.                  structure the operations needed to invert each block matrix are
+                                                                           identical; thus, these operations are generated offline with a
+7. Demonstration Problem                                                   symbolic Gauss-Jordan method and then are embedded in the
+                                                                           demonstration code [21]. Figure 6 illustrates the different code
+    In this section, we present a demonstration problem that               objects used in this configuration of the example. As noted in
+highlights many of the SUNDIALS features for GPUs. The                     [9], in older versions of SUNDIALS users could not supply
+example code is located in the file examples/arkode/CXX_                   a custom nonlinear solver. As such, it would not have been
+parallel/ark_brusselator1D_task_local_nls.cpp dis-                         possible to implement the task-local method described above.
+tributed with SUNDIALS and can be downloaded from the SUN-                 Therefore, the example code also has an option to solve all of
+DIALS web page [19] or from GitHub [20]. The problem, a                    the n x implicit systems together by employing the native SUN-
+variation of the standard “brusselator” test problem from chem-            DIALS Newton SUNNonlinear and GMRES SUNLinearSolver
+ical kinetics, solves a one-dimensional advection-reaction sys-            with the problem-specific block linear solver method previously
+tem of partial differential equations given by                             described serving as a preconditioner.
+                                                                               In the following subsection we therefore compare results
+                ∂u       ∂u
+                    = −c + A − (w + 1)u + vu2                              using both of the nonlinear solver approaches above; these re-
+                 ∂t      ∂x                                                quire different types of MPI communication and global syn-
+                ∂v       ∂v
+                    = −c + wu − vu2                                        chronization. In both solvers, global reduction operations are
+                 ∂t      ∂x                                                required for assessing temporal error; these operations occur
+                ∂w       ∂w B − w                                          by CPU-to-CPU communication. Additionally, point-to-point
+                    = −c    +     − wu
+                ∂t       ∂x                                               communication is required for evaluating the explicit advec-
+where u, v, and w are the chemical concentrations, t is time, x is         tion operator; when using a GPU vector this communication
+the spatial variable, c = 0.01 is the advection speed, A = 1 and           occurs directly between GPUs, otherwise the transfers occur
+B = 3.5 are the concentrations of chemical species that remain             between CPUs. For the task-local Newton solver, the only ad-
+constant over space and time, and  = 5 × 10−6 is a parameter              ditional communication consists of CPU-to-CPU global reduc-
+that varies the stiffness of the system. We solve the problem on           tion operations to assess the success or failure of the ensemble
+the domain x ∈ [0, b] with periodic boundary conditions over               of task-local nonlinear solves; if any one solve fails then the
+
+                                                                       8
+Figure 5: An illustration of using SUNDIALS and hybrid parallelism in combustion applications to integrate many small ODE systems arising in each grid cell of
+the domain. In this example, three distinct groups of cells are integrated with CVODE. The groups, each defining a larger ODE system with a Jacobian like Figure
+1, are distributed across CPU threads with OpenMP. On each thread, a distinct and independent CVODE instance solves the larger ODE system. CVODE launches
+GPU kernels in streams, allowing some threads to operate simultaneously. Solution data for each group is stored in a distinct, node-local, GPU-enabled N Vector.
+Figure derived from [18] and used with permission of the original authors.
+
+
+
+entire time step is recomputed using a smaller step size. For                      ing the usage of the relevant computational resources on each
+the global Newton solver, global CPU-to-CPU reduction oper-                        node. The same versions of XL, Spectrum MPI, CUDA, and
+ations are additionally required for each Newton iteration and                     RAJA used for the vector tests in Section 4.2 were utilized for
+for all GMRES iterations therein however, no additional point-                     this weak-scaling study. For configurations which utilize the
+to-point communications are required due to the task locality of                   NVIDIA V100 GPUs, the problem is distributed so that there
+the stiff reaction terms.                                                          is one MPI task per GPU, resulting in 6 MPI tasks per node.
+    For all configurations of the problem, RAJA is utilized to                     This MPI parititioing results in primarily GPU-GPU commu-
+write the problem-specific code, i.e. the code specific to the                     nication over the NVIDIA NVLink interconnect, which has a
+demonstration problem similar to what a user would write when                      peak bandwidth of 50 GB/s [22]. The MPI-only configurations
+employing SUNDIALS, not code internal to SUNDIALS. Some                            use 40 MPI tasks per node, thus using 40 of the 42 available
+examples of problem-specific code are the custom nonlinear                         CPU cores per node while maintaining the same n xl for all MPI
+solver, the preconditioner, the advection operator, and the re-                    tasks. With this MPI partitioning, most communications are
+action operator. Using RAJA for the problem-specific code                          core–core and via shared-memory copies; the peak memory
+allows us to switch between different forms of on-node par-                        bandwidth for these transfers is 170 GB/s [22]. All configu-
+allelism with minimal code duplication in the demonstration                        rations use a fixed spatial resolution b/n x = 1.67 × 10−5 , and
+problem; this approach is found in many large-scale applica-                       the domain size, b ∈ {10, 40, 160, 640, 2560}, is increased with
+tions targeting exascale machines. It is important to note that                    the number of MPI tasks to keep n xl constant. The configu-
+using RAJA for the problem-specific code does not necessitate                      rations are run with the number of nodes ∈ {1, 4, 16, 64, 256},
+using the RAJA node-local vector, as we will demonstrate in                        thus n x ranges from 6 × 105 to 1.536 × 108 , i.e. n xl = 105 for the
+the following sections.                                                            GPU-enabled configurations and n xl = 1.5 × 104 for the MPI-
+                                                                                   only configurations. The simulations with the task-local solver
+7.1. Performance on Summit                                                         are run to t f = 10.0 while the global configurations are run to
+     To provide a robust look at the GPU performance of SUN-                       t f = 3.0 since they take significantly longer. Every configura-
+DIALS, we now present a weak-scaling study using the 1D                            tion is run 25 times, and the timing results are averaged.
+advection-reaction problem described above. Nine different con-                         Figures 7 and 8 plot the weak-scaling results for all of the
+figurations of the problem were run. We define a configura-                        configurations. When using the same nonlinear solver, the runs
+tion as a combination of a nonlinear solver option (task-local or                  using the CUDA node-local vector are the fastest, besting the
+global) and a node-local vector: serial, CUDA, CUDA with uni-                      runs using the RAJA vector and OpenMPDEV vector. The per-
+fied virtual memory (CUDA-UVM), RAJA targeting CUDA,                               formance difference between the CUDA and RAJA vectors is
+and OpenMP with target offloading (OpenMPDEV). For brevity                         more significant than in the vector tests discussed in Section
+we will refer to these configurations as solver+vector, e.g.                       4.2; this is largely due to the fact that the demonstration prob-
+global+serial refers to the global nonlinear solver and the se-                    lem is reliant on a small subset of the vector operations, e.g.
+rial node-local vector. All of the runs for this study were con-                   N VLinearSum and N VScale, where the performance differ-
+ducted on the Summit supercomputer with the goal of maximiz-                       ence is larger than the mean over all operations presented above.
+
+                                                                               9
+Figure 6: An illustration of the objects utilized in the 1D advection-reaction demonstration code. In this case the example utilizes the CUDA N Vector implementa-
+tion as the node-local vector which is wrapped by the MPIPlusX N Vector (left/light green box). The user code provides a problem-specific implementation of the
+nonlinear solver class (center/red box) leveraging several the SUNDIALS Newton solver to solve the task-local nonlinear systems. A custom linear solver method
+is embedded in the TaskLocalLSolve routine.
+
+
+
+                                                                                  To provide a better understanding of where the execution
+                                                                              time is spent and where speedup is obtained we compare (see
+                                                                              Figure 9) the timing of four different code regions for the task-
+                                                                              local+CUDA configuration and task-local+serial configuration.
+                                                                              The explicit advection operator category includes the time spent
+                                                                              communicating values at process boundaries and the finite dif-
+                                                                              ference stencil computations. The implicit reaction operator in-
+                                                                              cludes the computation time only, since there is no communica-
+                                                                              tion required. The linear solve category includes computing the
+                                                                              Jacobian, setting up the linear system, and then solving it. Fi-
+                                                                              nally, the other category includes everything else. Specifically
+                                                                              “other” includes core integrator functionality such as comput-
+Figure 7: Weak scaling of the 1D advection-reaction problem using the task-   ing and controlling errors, and the nonlinear solve excluding
+local nonlinear solver with the CUDA node-local vector with distinct host and the linear solve phase — all of which involve vector operations
+device memory versus with unified virtual memory. The error bars represent    (streaming and reduction).
+the standard deviation of the MPI+CUDA execution times. Since we carefully
+manage data movement in the demonstration problem, the performance differ-        From these results we make several observations. First, the
+ence is always negligible (within one standard deviation).                    task-local+CUDA spends a similar amount of time in the ex-
+                                                                              plicit advection operator as the task-local+serial, but as a per-
+                                                                              centage of the total execution time, it is greater in the CUDA
+     Comparing the task-local+CUDA to the task-local+serial                   case. Based on our analysis of the kernel launch latency in Sec-
+runs, the results show a speedup of 3.7x – 4.9x. That is, to solve            tion 4.2, we can attribute this behavior in part to the overhead
+the problem with the same number of spatial grid points and on                of launching the CUDA kernels for the finite difference sten-
+the same domain, the task-local+CUDA configuration is 3.7x –                  cil computation. An additional factor might be that the task-
+4.9x faster than the task-local+serial. Using this same defini-               local+CUDA involves primarily intranode GPU–GPU commu-
+tion of speedup, the global+CUDA configuration is 3.3x – 4.7x                 nication while task-local+serial primarily involves faster core–
+faster than the global+serial configuration. At the largest prob-             core communication. The results also show that the linear solve
+lem size, the task-local+serial configuration achieves only 60%               and other regions of the task-local+CUDA configuration are
+parallel efficiency while the task-local+CUDA, task-local+RAJA, significantly faster than in the serial case. Thus, we can state
+and task-local+OpenMPDEV achieve 79%, 83%, and 85% re-                        that the overall speedup is resulting from both faster vector op-
+spectively. The global configurations generally scale less effi-              erations as well as a faster linear solve.
+ciently; at the largest problem size the global+serial achieves                   Summarizing, our weak-scaling study on Summit shows the
+43% parallel efficiency and the global+CUDA, global+RAJA,                     importance of SUNDIALS algorithmic flexibility as it allows us
+global+OpenMPDEV achieve 63%, 74%, and 75% efficiency                         to employ the much faster and more scalable task-local nonlin-
+respectively. In addition, the results also demonstrate that the              ear solver. Moreover, these experiments demonstrate the low
+performance difference between runs that use UVM and those                    overhead of the additional infrastructure SUNDIALS required
+that do not (see Figure 7) are within the standard deviation of               for flexibility and GPU-enabled computing as well as the sig-
+the measured execution times with the CUDA vector and no                      nificant performance benefit of using the GPU-enabled features
+UVM. As such, the performance difference can be considered                    of SUNDIALS.
+to be negligible.
+
+                                                                               10
+                              (a) Task-local Newton                                                                 (b) Global Newton
+
+Figure 8: Weak scaling of the 1D advection-reaction problem using the MPI+X vector with different node-local vectors and two different algebraic solvers: the
+task-local Newton nonlinear solver that employs direct linear solves (left), and the global Newton nonlinear solver that employs preconditioned GMRES (right).
+Task-local configurations are run until t f = 10, while the global configuration was run until t f = 3 since the simulation takes significantly longer. The largest
+problem uses 256 nodes and all 6 GPUs per Summit node. Data points are annotated with the speedup over the configuration with the MPI+Serial vector.
+
+
+
+
+                              (a) Task-local CUDA                                                                  (b) Task-local Serial
+
+Figure 9: Breakdowns of the execution time for the task-local+CUDA (left) and task-local+serial (right) 1D advection-reaction problem configurations demonstrate
+that choice of solver can have significant impacts on where time is spent within a simulation. In the task-local+CUDA case, the average total execution times were
+10.18s, 11.03s, and 11.36s for the 106 , 107 , and 108 problem sizes respectively. For the task-local+serial case, the average times were 39.90s, 40.76s, and 47.49s.
+
+
+
+7.2. Performance on Frontier EAS                                                     scaling study, the bulk of the execution time is spent inside of
+     In addition to the above weak-scaling study conducted on                        the “other” category, i.e. mostly vector operations. The SUN-
+Summit, we also execute tests on the Tulip early access system                       DIALS vector operations accounting for most of the runtime
+(EAS) for the upcoming Frontier exascale supercomputer. We                           for this particular problem are memory-bound; thus, the afore-
+again utilize the 1D advection-reaction problem, but only two                        mentioned performance can be explained by examining both
+configurations are tested: the task-local nonlinear solver with                      the theoretical memory bandwidth of the different GPU devices
+the CUDA vector and the HIP vector. Simulations are run to                           and the achieved memory bandwidth. Profiling of the demon-
+t f = 10.0, with n x ∈ {105 , 106 , 107 }, b ∈ {10, 100, 1000}, and                  stration problem shows that the N VLinearSum operation is the
+only one MPI task is employed. The CUDA vector configura-                            most costly integrator operation in terms of cumulative execu-
+tion targets a NVIDIA V100 GPU while the HIP vector targets                          tion time, thus in Table 1 we list the mean achieved memory
+either an AMD MI60 or MI100 GPU.                                                     bandwidth of N VLinearSum (obtained by taking the averaged
+     Figure 10 shows the results from these tests. The task-                         achieved bandwidth of each call to the operation). The data
+local+CUDA configuration is the fastest for the smallest prob-                       in this table contextualizes the behavior of the execution time
+lem size (n x = 105 ), but the task-local+HIP targeting the AMD                      – for the smallest problem size (when the V100 run is fastest)
+MI100 is 10% faster than the task-local+CUDA for the largest                         the achieved memory bandwidth is much higher with the V100
+problem size (n x = 107 ). As demonstrated in the Summit weak-                       GPU and the CUDA vector, but for the largest problem size
+
+                                                                                11
+                                                                                 along with node-level acceleration for GPU programming mod-
+                                                                                 els. With these GPU-enabled vectors in place, the SUNDIALS
+                                                                                 iterative algebraic solvers, such as Krylov methods for linear
+                                                                                 systems and Newton methods for nonlinear systems, as needed
+                                                                                 in the full model use case, were immediately able to run with
+                                                                                 GPUs. Motivated by the submodel use case, we further en-
+                                                                                 abled CUDA-based direct linear solvers, through construction
+                                                                                 of a SUNDIALS matrix structure that supports both CSR and
+                                                                                 block-CSR formats, as well as accelerator-level matrix access
+                                                                                 and arithmetic operations. This matrix infrastructure will eas-
+                                                                                 ily support solvers based on other GPU programming models,
+                                                                                 including HIP and DPC++, as linear solvers based on those
+Figure 10: Execution time of the 1D advection-reaction problem using a single    models become more available.
+MPI task and a single GPU (NVIDIA V100, AMD MI60, or AMD MI100)                      In addition, we added a set of utilities to allow easy tuning
+on the Tulip EAS for Frontier. The V100 runs are the fastest for the smallest    of GPU    kernels and use of application-based memory manage-
+problem size (n x = 105 ), results are similar across all GPUs when n x = 106 ,
+                                                                                 ment   infrastructures underneath the SUNDIALS-provided data
+and for the largest problem size (n x = 107 ) the MI100 runs are 10% faster than
+the V100 runs and 17% faster than the MI60 runs.                                 structures  and  solvers. These utilities provide a minimal com-
+                                                                                 mon interface that the native SUNDIALS structures can lever-
+                                                                                 age to maximize code reuse within SUNDIALS and flexibility
+(when the MI100 run is fastest) the achieved bandwidth with the                  for users.
+MI100 GPU and the HIP vector is greatest, by approximately                           Results given above indicate that the overhead of using the
+12%, and beyond the peak theoretical bandwidth of the V100.                      MPI+X vector structure is generally negligible. An examina-
+                                                                                 tion of our node-local vectors (minus HIP) both in isolated tests
+Table 1: The theoretical peak memory bandwidth of each GPU targeted on           and in a weak-scaling study of an advection-reaction problem
+Tulip, and the mean achieved memory bandwidth of the most expensive (in
+execution time) integrator operation (N VLinearSum) when running the 1D          on Summit, showed that the CUDA vector performed the best
+advection-reaction problem with a single MPI-task/GPU on Tulip. Higher           out of the SUNDIALS CUDA-enabled node-local vectors. Re-
+bandwidth is achieved with the CUDA vector and V100 for the smallest prob-       sults from the advection-reaction problem also showed 3.3x-
+lem but with the MI100 and HIP vector for the largest problem.                   4.9x speedup using MPI+CUDA over MPI+Serial depending
+                                                                                 on the nonlinear solver used. In tests on the Tulip early access
+      GPU          theoretical peak (GB/s) achieved (GB/s)                       system for Frontier, the HIP vector targeting the AMD MI100
+      nx                                             105 106 107                 GPUs provided a 10% performance benefit for the largest prob-
+                                                                                 lem size over the CUDA vector targeting NVIDIA V100 GPUs
+      V100                     900                   699 766 814
+                                                                                 largely due to the greater memory bandwidth.
+      MI60                    1000                   271 674 787
+                                                                                     These results show that the additions we have made to the
+      MI100                   1200                   212 739 921
+                                                                                 SUNDIALS suite to support GPUs, including the new MPI+X
+                                                                                 vector infrastructure and flexibility for new algebraic solver classes,
+                                                                                 have little performance overhead and allow the suite to exploit
+8. Conclusions                                                                   GPUs for significant performance benefit. Future work will ex-
+                                                                                 pand on these capabilities through inclusion of DPC++ based
+     SUNDIALS follows an object-oriented design that allows                      vectors to target Intel GPUs as well as HIP and DPC++ com-
+extreme flexibility with respect to the underlying data struc-                   patible direct solvers.
+tures and algebraic solvers; in this work we leverage this design                    Finally, we part with some broader observations based on
+to enable efficient GPU-based simulations within the SUNDI-                      our personal experiences developing GPU support for SUN-
+ALS time integrators. Specifically, we target two main GPU use                   DIALS. First, our work suggests that targeting GPUs directly
+cases, (1) the full model case where the time integrator evolves                 through the vendor specific programming models and languages
+the full application model in time, and (2) the submodel case                    typically results in better performance at this time. While better
+where a SUNDIALS time integrator evolves many, small, inde-                      performance is excellent, we have also demonstrated that cur-
+pendent systems within a larger application.                                     rent performance portable GPU programming models (RAJA
+     To facilitate these use cases, SUNDIALS needed to be equipped and OpenMP offloading) can still provide significant speedup
+with vector data structures to support several GPU program-                      compared to using the CPU exclusively. Performance portable
+ming models. In addition, the SUNDIALS implicit time inte-                       GPU programming models also offer sustainability benefits, in-
+grators further need GPU-enabled algebraic solvers, both itera-                  cluding a lower maintenance burden and reduced reliance on
+tive and direct. To these ends, we developed new vector struc-                   developers knowing vendor specific language details. Further-
+tures based on CUDA, HIP, RAJA (with a CUDA backend), and                        more, based on our demonstration problem, it seems that a com-
+OpenMP with device offloading, as well as an MPI+X hybrid                        bination of a performance portability layer and vendor specific
+structure that utilizes MPI for distributed memory parallelism                   code could offer the best of both approaches to GPU program-
+                                                                                 ming. We advise that other software developers enabling GPU
+                                                                        12
+computing in mathematical libraries consider the effort required                        [4] A. S. Almgren, J. B. Bell, M. J. Lijewski, Z. Lukić, E. Van Andel, Nyx:
+to implement and support multiple programming models in the                                 A massively parallel AMR code for computational cosmology, The As-
+                                                                                            trophysical Journal 765 (1) (2013) 39.
+context of their projects and weigh the trade-offs of portability                       [5] M. Day, J. Bell, Numerical simulation of laminar reacting flows with com-
+against achieving the best possible performance.                                            plex chemistry, Combustion Theory and Modelling 4. doi:10.1088/
+                                                                                            1364-7830/4/4/309.
+                                                                                        [6] A. Nonaka, M. Day, J. Bell, A conservative, thermodynamically consis-
+Acknowledgements                                                                            tent numerical approach for low mach number combustion. Part I: Single-
+                                                                                            level integration, Combustion Theory and Modelling 22 (2017) 1–29.
+    The authors would like to thank Shelby Lockhart of the Uni-                             doi:10.1080/13647830.2017.1390610.
+versity of Illinois for her help in implementing the SUNDIALS                           [7] M. Dorr, J.-L. Fattebert, M. Wickett, J. Belak, P. Turchi, A numerical
+                                                                                            algorithm for the solution of a phase-field model of polycrystalline mate-
+vector using OpenMP with device offloading, and Daniel Mc-                                  rials, Journal of Computational Physics 229 (3) (2010) 626–641.
+Greer of the University of California at Santa Cruz for his help                        [8] I. Karlin, Y. Park, B. R. de Supinski, P. Wang, B. Still, D. Beckingsale,
+in implementing a HIP-based SUNDIALS vector.                                                R. Blake, T. Chen, G. Cong, C. Costa, et al., Preparation and optimiza-
+                                                                                            tion of a diverse workload for a large-scale heterogeneous system, in:
+    This work was performed under the auspices of the U.S.                                  Proceedings of the International Conference for High Performance Com-
+Department of Energy by Lawrence Livermore National Labo-                                   puting, Networking, Storage and Analysis, 2019, pp. 1–17.
+ratory under Contract DE-AC52-07NA27344. Lawrence Liver-                                [9] D. J. Gardner, D. R. Reynolds, C. S. Woodward, C. J. Balos, Enabling new
+more National Security, LLC. LLNL-JRNL-816232. This doc-                                    flexibility in the SUNDIALS suite of nonlinear and differential/algebraic
+                                                                                            equation solvers, arXiv preprint arXiv:2011.10073.
+ument was prepared as an account of work sponsored by an                               [10] A. C. Hindmarsh, R. Serban, C. J. Balos, D. J. Gardner, D. R.
+agency of the United States government. Neither the United                                  Reynolds, C. S. Woodward, User Documentation for CVODE,
+States government nor Lawrence Livermore National Security,                                 https://computing.llnl.gov/sites/default/files/public/
+LLC, nor any of their employees makes any warranty, expressed                               cv_guide.pdf (2020).
+                                                                                       [11] D. A. Beckingsale, M. J. McFadden, J. P. S. Dahm, R. Pankajakshan,
+or implied, or assumes any legal liability or responsibility for                            R. D. Hornung, Umpire: Application-focused management and coordi-
+the accuracy, completeness, or usefulness of any information,                               nation of complex hierarchical memory, IBM Journal of Research and
+apparatus, product, or process disclosed, or represents that its                            Development 64 (3/4) (2020) 00:1–00:10. doi:10.1147/JRD.2019.
+use would not infringe privately owned rights. Reference herein                             2954403.
+                                                                                       [12] NVIDIA, P. Vingelmann, F. H. Fitzek, Cuda, release: 10.1.243, https:
+to any specific commercial product, process, or service by trade                            //docs.nvidia.com/cuda/archive/10.1/index.html (2019).
+name, trademark, manufacturer, or otherwise does not neces-                            [13] D. A. Beckingsale, J. Burmark, R. Hornung, H. Jones, W. Killian, A. J.
+sarily constitute or imply its endorsement, recommendation, or                              Kunen, O. Pearce, P. Robinson, B. S. Ryujin, T. R. Scogland, RAJA:
+favoring by the United States government or Lawrence Liver-                                 Portable performance for large-scale scientific applications, in: 2019
+                                                                                            IEEE/ACM International Workshop on Performance, Portability and Pro-
+more National Security, LLC. The views and opinions of au-                                  ductivity in HPC (P3HPC), 2019, pp. 71–81.
+thors expressed herein do not necessarily state or reflect those                       [14] AMD ROCm,            HIP Programming Guide,             v3.10,     https:
+of the United States government or Lawrence Livermore Na-                                   //rocmdocs.amd.com/en/latest/Programming_Guides/
+                                                                                            Programming-Guides.html (2020).
+tional Security, LLC, and shall not be used for advertising or                         [15] OpenMP Architecture Review Board, OpenMP Application Program-
+product endorsement purposes.                                                               ming Interface, v5.1, https://www.openmp.org/specifications/
+    This research used resources of the Oak Ridge Leadership                                (2020).
+Computing Facility, which is a DOE Office of Science User                              [16] H. C. Edwards, C. R. Trott, D. Sunderland, Kokkos: Enabling
+                                                                                            manycore performance portability through polymorphic mem-
+Facility supported under Contract DE-AC05-00OR22725.                                        ory access patterns, Journal of Parallel and Distributed Com-
+    This work utilized the early-access system Tulip hosted by                              puting 74 (12) (2014) 3202 – 3216, domain-Specific Languages
+HPE and supported by the HPE and AMD staff of the Frontier                                  and High-Level Frameworks for High-Performance Computing.
+Center of Excellence.                                                                       doi:https://doi.org/10.1016/j.jpdc.2014.07.003.
+                                                                                            URL http://www.sciencedirect.com/science/article/pii/
+    Funding: This research was supported by the Exascale Com-                               S0743731514001257
+puting Project (17-SC-20-SC), a collaborative effort of the U.S.                       [17] NVIDIA, cuSOLVER library, release 10.1.243, https://docs.
+Department of Energy Office of Science and the National Nu-                                 nvidia.com/cuda/archive/10.1/pdf/CUSOLVER_Library.pdf
+clear Security Administration.                                                              (2019).
+                                                                                       [18] AMReX Team, Timeline illustration of GPU streams., https://
+                                                                                            amrex-codes.github.io/amrex/docs_html/GPU.html.
+                                                                                       [19] SUNDIALS, https://computing.llnl.gov/projects/sundials.
+References                                                                             [20] SUNDIALS GitHub, https://github.com/LLNL/sundials.
+                                                                                       [21] D. E. Willcox, accelerated-odes/gauss-jordan-solver: Symbolic Code
+References                                                                                  Generation for Sparsity-Aware Linear Solves (Nov. 2020). doi:10.
+                                                                                            5281/zenodo.4289375.
+ [1] A. C. Hindmarsh, P. N. Brown, K. E. Grant, S. L. Lee, R. Serban, D. E.            [22] Summit User Guide, https://docs.olcf.ornl.gov/systems/
+     Shumaker, C. S. Woodward, SUNDIALS: Suite of nonlinear and differen-                   summit_user_guide.html, accessed: 2021-05-27.
+     tial/algebraic equation solvers, ACM Trans. Math. Software 31 (3) (2005)
+     363–396.
+ [2] W. Zhang, A. Myers, K. Gott, A. Almgren, J. Bell, AMReX: Block-
+     structured adaptive mesh refinement for multiphysics applications, arXiv
+     preprint arXiv:2009.12009.
+ [3] R. Anderson, J. Andrej, A. Barker, J. Bramwell, J.-S. Camier, J. Cerveny,
+     V. Dobrev, Y. Dudouit, A. Fisher, T. Kolev, et al., Mfem: a modular finite
+     element methods library, Computers & Mathematics with Applications
+     81 (2021) 42–74.
+
+                                                                                  13
+

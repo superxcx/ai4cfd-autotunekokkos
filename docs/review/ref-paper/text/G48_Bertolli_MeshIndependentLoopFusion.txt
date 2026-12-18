@@ -1,0 +1,803 @@
+     Mesh Independent Loop Fusion for Unstructured Mesh
+                                    ∗
+                       Applications
+
+                       Carlo Bertolli                                     Adam Betts                           Gihan R. Mudalige
+                Department of Computing                          Department of Computing                     Oxford e-Research Centre
+                Imperial College London                          Imperial College London                        University of Oxford
+             c.bertolli@imperial.ac.uk    abetts@imperial.ac.uk   gihan.mudalige@oerc.ox.ac.uk
+                                Paul H.J. Kelly           Michael B. Giles
+                                         Department of Computing                          Oxford e-Research Centre
+                                         Imperial College London                             University of Oxford
+                                          phjk@imperial.ac.uk                         mike.giles@maths.ox.ac.uk
+
+ABSTRACT                                                                                  Categories and Subject Descriptors
+Applications based on unstructured meshes are typically                                   D.1.3 [Software]: Programming Techniques—Concurrent
+compute intensive, leading to long running times. In princi-                              Programming
+ple, state-of-the-art hardware, such as multi-core CPUs and
+many-core GPUs, could be used for their acceleration but
+these esoteric architectures require specialised knowledge to
+                                                                                          Keywords
+achieve optimal performance. OP2 is a parallel program-                                   Unstructured Mesh Applications, Compilers, Loop fusion,
+ming layer which attempts to ease this programming burden                                 Whole Program Control Flow Analysis
+by allowing programmers to express parallel iterations over
+elements in the unstructured mesh through an API call, a so-                              1. INTRODUCTION
+called OP2-loop. The OP2 compiler infrastructure then uses
+source-to-source transformations to realise a parallel imple-                             An unstructured mesh is an irregular collection of linked
+mentation of each OP2-loop and discover opportunities for                                 vertices, edges, and polygons which provides an effective
+optimisation.                                                                             abstraction within the computational sciences. For exam-
+   In this paper, we describe how several compiler techniques                             ple, it can be utilised in the finite volume method that
+can be effectively utilised in tandem to increase the perfor-                             gives approximate solutions to Partial Differential Equations
+mance of unstructured mesh applications. In particular, we                                (PDEs). To achieve a reasonable degree of accuracy, how-
+show how whole-program analysis — which is often inhibited                                ever, requires that the unstructured mesh be composed of
+due to the size of the control flow graph — often becomes                                 many millions of elements, leading to a large amount of com-
+feasible as a result of the OP2 programming model, facili-                                putation. One such industrial application is HYDRA, which
+tating aggressive optimisation. We subsequently show how                                  is used by Rolls Royce Plc. in turbomachinery design and
+whole-program analysis then becomes an enabler to OP2-                                    is the driving force of our research. In HYDRA the mesh
+loop optimisations. Based on this, we show how a classical                                can grow to sizes of over 100 million edges. Furthermore the
+technique, namely loop fusion, which is typically difficult to                            HYDRA software is extremely complex, with about 1000
+apply to unstructured mesh applications, can be defined at                                separate parallel loops over the mesh. For this reason, HY-
+compile-time. We examine the limits of its application and                                DRA is currently accelerated with MPI through the OPlus
+show experimental results on a computational fluid dynamic                                library [6, 5], a predecessor of our research work.
+application benchmark, assessing the performance gains due                                   One potential solution to the speedup issue is to utilise
+to loop fusion.                                                                           multi- and many-core processors, especially because unstruc-
+                                                                                          tured mesh computations are massively data parallel. How-
+                                                                                          ever, this assumes that the programmer retains sufficient
+∗This research is partly funded by EPSRC (grant refer-                                    expertise to program to such a specialised architecture; for
+ence numbers EP/I00677X/1, EP/I006079/1), the UK Tech-                                    example, using the CUDA programming model. A more
+nology Strategy Board, and Rolls Royce plc through the                                    crucial drawback is that performance portability is greatly
+SILOET programme.                                                                         inhibited: re-targeting the code base towards different back-
+                                                                                          ends requires a fresh implementation, and the idiosyncrasies
+                                                                                          imposed by particular hardware to achieve optimal perfor-
+                                                                                          mance are unlikely to be satisfied.
+Permission to make digital or hard copies of all or part of this work for                    A programming layer called OP2 [16, 11, 10] attempts
+personal or classroom use is granted without fee provided that copies are                 to simultaneously ease the programming burden and per-
+not made or distributed for profit or commercial advantage and that copies                formance portability problems. It provides abstractions to
+bear this notice and the full citation on the first page. To copy otherwise, to           declare unstructured meshes in an intuitive manner (i.e., as
+republish, to post on servers or to redistribute to lists, requires prior specific        we show in Section 3, through the sets comprising the mesh)
+permission and/or a fee.
+CF’12, May 15–17, 2012, Cagliari, Italy.                                                  and to express parallel computations on the mesh in terms of
+Copyright 2012 ACM 978-1-4503-1215-8/12/05 ...$10.00.                                     iterations over particular sets. A program containing calls to
+
+
+
+                                                                                     43
+the OP2 API is then compiled using source-to-source trans-                             locality, in case the two loops access same datasets; (ii) to a
+formation tools, before finally being compiled to the target                           lower extent, reduced global synchronisations.
+architecture using a vendor-specific compiler. In this way,                               The described loop fusion case is a recurring one in large-
+the source-to-source translator becomes crucial to the opti-                           scale applications. A fundamental trade-off in performance
+misation process because it knows which parallel computa-                              must be studied to understand if loop fusion is actually de-
+tions are to be performed on the mesh (via calls to the OP2                            livering a performance improvement. In the specific case of
+API) and the architecture of choice.                                                   OP2 (but equivalent solutions must be applied to any par-
+   Using OP2 a single application program (written using the                           allel implementation of loops with non-affine array accesses)
+OP2 API) can be transformed to a range of diverse archi-                               a loop using indirections is implemented using colouring to
+tectures, including multi- and many-core systems. The op-                              control the parallelism. This guarantees that no race con-
+timisation challenge is to deliver near optimal performance                            ditions can happen during the execution, as two iterations
+for each single architecture, and in turn achieve performance                          incrementing a common memory location are scheduled se-
+portability. For the target applications, loop optimisations                           rially. Colouring implies that parallelism is reduced from
+are the key to achieve this goal.                                                      the iteration space size to the average number of iterations
+   This paper investigates the optimisation opportunities ap-                          of the same colour. In contrast, the implementation of a
+plicable to programs written in OP2. With respect to the                               loop without indirections (henceforth called “direct loop”)
+optimisations, we first show how much of the program can                               can use a parallelism degree as high as the size of the itera-
+be sliced [18] due to assumptions in the OP2 programming                               tion set. If two such loops are fused, the resulting fused loop
+model, thereby making whole-program analysis feasible. Us-                             uses indirections, and the implementation is based on colour-
+ing the whole-program Control Flow Graph (CFG) we then                                 ing. There is hence a decrease in the maximum achievable
+show how to apply loop fusion used to accelerate the parallel                          parallelism degree when comparing the two loops against
+loops over the mesh.                                                                   the single fused one. This must be balanced by the bene-
+   The general optimisation problem that we investigate in                             fits gained in the fusion. In this paper we show that in a
+this paper can be formulated as the compile-time fusion of                             two representative examples improvement after loop fusion
+two loops using non-affine array accesses such as the follow-                          is obtained.
+ing ones:                                                                                 Another fundamental step to achieve compile-time loop
+! loop over edges
+                                                                                       fusion is given by the ability of the compiler to define the
+do i = 1 , numberOfEdges                                                               relation between two loops, in terms of abstract concepts
+ A [ n ( i , 1 ) ] = k e r n e l 1 (B [m( i , 1 ) , B [m( i , 2 ) ] , C [ i ] )        as iteration spaces, indirections used to access datasets, and
+enddo                                                                                  type of operations. This is obtained in OP2 through the
+! loop over c e l l s                                                                  use of access descriptors, which precisely characterise de-
+do j = 1 , n u m b e r O f Ce l l s                                                    pendence. Using this abstraction, the compiler is fully ca-
+ D[ j ] = k e r n e l 2 (B [ p ( j , 1 ) , B [ p ( j , 2 ) ] , A[ j ] )                pable of deriving if two loops can be fused without further
+enddo
+                                                                                       analysis.
+In this example A, B, C, and D are arrays defined for a                                   We validate our approach by applying loop fusion to a
+mesh set, e.g. there is a tuple of elements in the A array                             classical computational fluid dynamics application, called
+for each cell in the mesh. With n, m, and p we denote                                  Airfoil. This is a standard benchmark which we use to
+mappings which relate mesh sets between themselves. For                                characterise the performance of a section of the significantly
+instance, n maps an edge identifier to a cell identifier (the                          more complex HYDRA case. Therefore, any performance
+second argument of n is used to select one of the cells linked                         improvement obtained for the Airfoil application will be di-
+to an edge) and it is used to access A when iterating over                             rectly mapped in specific sections of HYDRA. Our exper-
+edges. Finally, kernel1 and kernel2 are user-defined kernel                            iments show the performance gains that we obtain on two
+functions, defined for the generic mesh set element (either                            main-stream architectures including an Nvidia M2050 GPU,
+an edge or a cell).                                                                    and an Intel Xeon X5650 “Nehalem” multicore, with 12 2-
+  Obviously, this general loop fusion case cannot be achieved                          way hyperthreaded cores.
+at compile-time. A fundamental piece of information is un-                                The contributions of this paper are:
+known until run-time, i.e. array accesses derived from the
+                                                                                          • We show how program slicing can be defined for OP2
+mesh. In this paper we precisely characterise which simpler
+                                                                                            programs, to identify loop optimisation opportunities.
+sub-cases can and cannot be subject to compile time loop
+fusion. More specifically, the paper concludes that:                                      • We show how OP2 access descriptors permit the com-
+    • If two loops are iterating over the same iteration space,                             piler to analyse if loop fusion can be applied, and what
+      and one of them is not using indirections (i.e. non-                                  benefits can be obtained.
+      affine array accesses), then compile-time loop fusion is
+                                                                                          • We precisely identify in which cases loop fusion can be
+      possible. This can be done without the knowledge of
+                                                                                            applied without the knowledge of the mesh, and which
+      the specific details of the meshes on which the program
+                                                                                            other cases require instead that knowledge.
+      executes, i.e. in a mesh independent manner.
+    • In all other cases, loop fusion can only be performed at                            • We characterise experimentally the performance bene-
+      run-time, when mesh information (i.e. non-affine ac-                                  fits due to loop fusion in two representative examples.
+      cesses) is known. We will address such cases in future                              The remainder of the paper is organised as follows: Sec-
+      work.                                                                            tion 2 places OP2 into context by reviewing related work.
+The actual application of the first case depends on perfor-                            Section 3 then presents the OP2 programming layer, out-
+mance considerations, which are based on: (i) increased data                           lines the assumptions which are critical to the optimisations
+
+
+
+                                                                                  44
+proposed, and gives an overview of our compiler infrastruc-             code, and we focus on the OP2 details useful to show loop
+ture supporting OP2. Following that, Section 4 formalises               fusion feasibility in the next sections. The sample applica-
+the program model utilised by our optimisation framework,               tion is Airfoil, a non-linear 2D inviscid airfoil code that uses
+and it presents how whole-program analysis and slicing and              an unstructured mesh. It is a very simple application, but
+loop optimisations are applied to the program model. Sec-               acts as a forerunner for testing the OP2 library in our com-
+tion 5 focuses on loop fusion, motivating its theoretical per-          piler framework due to its strong similarities to HYDRA, the
+formance gain in the OP2 implementation, and describing                 CFD application used at Rolls Royce plc. for the simulation
+its feasibility by analysing different loop types. Section 6            of jet engines.
+evaluates our approach before conclusions are finally drawn                At the top of Listing 3 is one of the user-supplied ker-
+in Section 7.                                                           nels, save_soln, contained in the Airfoil application. It has
+                                                                        two formal parameters, namely p_q and p_qold, which are
+2.     RELATED WORK                                                     both arrays of double precision floating-point values. In the
+                                                                        function main, three sets are defined (cells, edges, and
+OP2 is the second iteration of OPlus (Oxford Parallel Li-
+                                                                        bedges) such that their cardinalities are set to 2, 100, and
+brary for Unstructured Solvers) [6, 5]. OPlus provided an
+                                                                        10, respectively. Next, data contained in the local variable
+abstraction framework for performing unstructured mesh
+                                                                        declarations q and qold are associated with the set cells
+based computations across a distributed-memory cluster, us-
+                                                                        through op_decl_dat, which specifies that there is a vector
+ing a traditional MPI library approach. It is currently used
+                                                                        of four elements associated to each set element. That is,
+as the underlying parallelisation library for HYDRA [15, 9]
+                                                                        the first element of cells has initial values 1.0, 2.0, 3.0, 4.0,
+a CFD application used in turbomachinery design at Rolls-
+                                                                        while the second element has initial values 5.0, 6.0, 7.0, 8.0.
+Royce plc. OP2 builds upon the features provided by its pre-
+                                                                        The declaration of an op_map is used to define a mapping be-
+decessor but develops an “active” library approach with code
+                                                                        tween two sets. For instance, pcell is declared as a mapping
+generation to exploit parallelism on heterogeneous multi-
+                                                                        between cells and nodes, identifying which nodes (i.e. their
+core/many-core architectures.
+                                                                        identifiers) are at the border of each cell, and thus also how
+   Although OPlus pre-dates it, both OPlus and OP2 can
+                                                                        cells are connected between themselves through nodes. This
+be viewed as an instantiation of the AEcute (access-execute
+                                                                        mapping information is obtained from an input array passed
+descriptor) [13] programming model that separates the spec-
+                                                                        to the related declaration call, and it defines the topology of
+ification of a computational kernel with its parallel iteration
+                                                                        the unstructured mesh. The use of indirect dataset address-
+space, from a declarative specification of how each iteration
+                                                                        ing also classifies these applications as irregular.
+accesses its data. The decoupled Access/Execute specifi-
+                                                                           We need to clarify at this point the difference between
+cation in turn creates the opportunity to apply powerful
+                                                                        a loop arising from a programming-language construct, e.g.
+optimisations targeting the underlying hardware.
+                                                                        due to for statements, and a loop arising from the OP2
+   A number of related research projects have implemented
+                                                                        programming layer. We shall refer to the former as a loop
+similar programming frameworks. The most comparable of
+                                                                        and the latter as an OP2-loop.
+these is LISZT [7], which is a domain-specific language based
+                                                                           The remainder of the code contains a doubly-nested loop
+on the SCALA language targeting unstructured mesh ap-
+                                                                        with OP2-loops (op_par_loop) that specify parallel itera-
+plications. Unlike OP2, LISZT attempts to synthesise de-
+                                                                        tion over the declared sets. For example, the first call to
+pendence information from the program, by exposing pro-
+                                                                        op_par_loop states that the save_soln function is to be
+grammers a stricter programming model. Another notable
+                                                                        applied to each element of the set cells. The next six ac-
+framework is described in [14], which shares with OP2 the
+                                                                        tual arguments in the op_par_loop call indicate the OP2
+library approach but it is based on a C++ framework.
+                                                                        data expected by the kernel function and provide informa-
+                                                                        tion pertaining to their access. These are the so-called access
+3.     THE OP2 MODEL OF COMPUTATION                                     descriptors.
+From the programmer’s point of view, OP2 is an Application                 Since save_soln has two formal parameters, two OP2
+Programming Interface (API) enabling the following to be                data types, p_q and p_qold, are supplied. This means that
+declared:                                                               there are three actual arguments in the OP2-loop per kernel
+                                                                        formal parameter, which we refer to as an OP2 argument
+     1. The sets constituting the topology of the mesh. These           group. The first OP2 argument group (p_q, -1,OP_ID,
+        normally include its vertices, edges, and polygons, but         OP_READ) states that the OP2 data type p_q is directly ac-
+        might incorporate various subsets, such as boundary             cessed and is read within the kernel function. Direct access is
+        edges.                                                          expressed by OP_ID and arises from the fact that the sets over
+                                                                        which save_soln iterates, and to which p_q is associated, are
+     2. How distinct sets relate to each other via mapping
+                                                                        cells; in other words, no mapping is required. In this case,
+        functions. A typical example is the mapping from an
+        edge to the two vertices to which it is incident.               we say that the OP2-loop is direct, whereas an OP2-loop
+                                                                        containing mappings is indirect. The final argument in this
+     3. The data associated with elements in the sets, e.g. ver-        grouping, OP_READ, signifies read access and arises from the
+        tex co-ordinates or edge weights.                               fact that p_q in save_soln is an r-value. The second OP2
+                                                                        argument group (p_qold, -1, OP_ID, OP_WRITE) expresses
+     4. How a specified function can be applied in parallel to          similar semantics, except p_qold is written, i.e. p_qold is
+        every element of a particular set.                              an l-value in save_soln. Note, therefore, how the access
+                                                                        patterns of an OP2-loop are explicitly expressed, thereby
+  We demonstrate OP2 through the C++ code shown in
+Listing 31 , which will serve as a running example through-             1
+                                                                          Unnecessary OP2 declarations are omitted in the code to
+out the paper. In this example, we omit the user kernel                 make reading easier and confined to essential information.
+
+
+
+                                                                   45
+i n t main ( void ) {                                                                  argument line indicates that: the op_dat p_x is accessed; as
+  // De c l a r e s e t s                                                              p_x is associated with the node set, the mapping (pcell) is
+  op set c e l l s = op decl set (2) ;
+  op se t edges = o p d e c l s e t (100) ;
+                                                                                       used to translates a cell identifier (i.e. an iteration index)
+  op se t bedges = o p d e c l s e t (10) ;                                            to one of the 4 corresponding node identifiers. The second
+  o p s e t nodes = o p d e c l s e t ( 1 0 0 ) ;                                      argument of the op_arg function is used to specify which one
+                                                                                       of the four nodes connected to the current cell (on which
+// De c l a r e maps
+ op map p c e l l = o p d e c l m a p ( c e l l s , nodes , 4 ,                        the user kernel is applied at each loop iteration) is to be
+       map arr ) ;                                                                     consider as actual parameter. In this loop we pass all four
+                                                                                       nodes information related to each cell to the kernel. As
+    // D e c l a r e d a t a
+    double ∗ q = { 1 . 0 , 2 . 0 , 3 . 0 , 4 . 0 ,                                     this adt_calc loop includes one or more indirectly accessed
+                             5.0 , 6.0 , 7.0 , 8.0};                                   op_dat arguments, it is then classified as indirect.
+    op dat p q = op d e c l d at ( c e l l s , 4 , q ) ;                                  Finally, consider the res_calc OP2-loop, which iterates
+    double ∗ q o l d = { 1 0 . 0 , 2 0 . 0 , 3 0 . 0 , 4 0 . 0 ,
+                                                                                       over edges, and accesses the p_res dataset through an indi-
+                         50.0 , 60.0 , 70.0 , 80.0};                                   rection (from edges to cells) by incrementing it (OP INC).
+    op dat p qold = op d e c l d at ( c e l l s , 4 , qold ) ;                         This means that two iterations of the same loop can in prin-
+    double ∗x = { . . }
+                                                                                       ciple increment the same data at the same time (i.e. in
+    o p d a t p x = o p d e c l d a t ( nodes , 2 , x ) ;                              parallel, as required by OP2-loop semantics). To solve this
+                                                                                       parallelism control issue, OP2 takes different strategies, each
+// . . . o t h e r d e c l a r a t i o n s . . .                                       optimised for a different target architecture. For the sake of
+    for ( int i = 0 ;          i < 1 0 0 0 ; ++i ) {                                   loop fusion discussed in this paper, we only consider the case
+                                                                                       of GPUs and multicores. For these architectures a colour-
+     op par loop( save soln , ce lls ,                                                 ing technique is used, where different colours are assigned
+       op arg dat ( p q ,            −1, OP ID , OP READ) ,
+       o p a r g d a t ( p q o l d , −1, OP ID , OP WRITE) ) ;                         to possible conflicting iterations, and then execution paral-
+                                                                                       lelises iterations with the same colour, but it sequentialises
+     f o r ( i n t j = 0 ; j < 2 ; ++j ) {                                             those with different colours. This — OP INC over indirect
+           op par loop( adt calc , cells ,
+               op arg dat ( p x ,           0 , p c e l l , OP READ) ,                 argument — is the only way in which the user can rely on
+               op arg dat ( p x ,           1 , p c e l l , OP READ) ,                 OP2 to avoid potential race conditions. If the user declares
+               op arg dat ( p x ,           2 , p c e l l , OP READ) ,                 a OP WRITE access to an indirect argument, then it is the
+               op arg dat ( p x ,           3 , p c e l l , OP READ) ,
+               op arg dat ( p q ,          −1,OP ID , OP READ) ,                       user’s task to guarantee that no two iterations can modify
+               o p a r g d a t ( p a d t , −1 , OP ID , OP WRITE) ) ;                  the same data, through a proper selection of the mapping
+                                                                                       data.
+            o p p a r l o o p ( r e s c a l c , edges ,
+               op arg dat ( p x ,
+               op arg dat ( p x ,
+                                                0 , pedge , OP READ) ,
+                                                1 , pedge , OP READ) ,
+                                                                                       3.1 OP2 Assumptions
+               op arg dat ( p q ,               0 , p e c e l l , OP READ) ,           OP2 makes several important assumptions:
+               op arg dat ( p q ,               1 , p e c e l l , OP READ) ,
+               o p a r g d a t ( p adt ,        0 , p e c e l l , OP READ) ,              • For any indirect OP2-loop, there is only one level of
+               o p a r g d a t ( p adt ,        1 , p e c e l l , OP READ) ,                indirection in retrieving the data.
+               op arg dat ( p res ,             0 , p e c e l l , OP INC) ,
+               op arg dat ( p res ,             1 , p e c e l l , OP INC) ) ;             • The order in which elements of a set are processed in
+           o p p a r l o o p ( b r e s c a l c , bedges ,                                   an OP2-loop does not affect the final result, thereby
+              op arg dat ( p x ,                 0 , pbedge , OP READ) ,                    providing the compiler and run-time support great flex-
+              op arg dat ( p x ,                 1 , pbedge , OP READ) ,                    ibility in ordering the computations.
+              op arg dat ( p q ,                 0 , p b e c e l l , OP READ) ,
+              o p a r g d a t ( p adt ,          0 , p b e c e l l , OP READ) ,           • How the data are accessed in OP2-loops is correctly
+              op arg dat ( p res ,               0 , p b e c e l l , OP INC) ,
+              o p a r g d a t ( p bound , −1 , OP ID , OP READ) ) ;                         given by the programmer.
+
+          rms = 0 . 0 ;                                                                   • The data associated with sets are not written outside
+                                                                                            of the parallel iteration space, that is, in the sequential
+          o p p a r l o o p ( update , c e l l s ,                                          parts of code. In essence, once the data pass into OP2
+             o p a r g d a t ( p q o l d , −1 , OP ID , OP READ) ,
+             op arg dat ( p q ,            −1,OP ID , OP WRITE) ,                           territory, further modifications to the data can only
+             o p a r g d a t ( p r e s , −1,OP ID ,       OP RW) ,                          occur opaquely through the OP2 API. As we observe in
+             o p a r g d a t ( p a d t , −1,OP ID , OP READ) ,                              Section 5, this property facilitates aggressive program
+             o p a r g g b l (&rms , OP INC) ) ; } \\ i n n e r l o o p
+     } \\ o u t e r l o o p
+                                                                                            slicing and whole-program analysis.
+     return 0 ;
+}                                                                                      3.2 OP2 Compiler Infrastructure
+                                                                                       Producing a binary for a specific hardware from an OP2
+ Figure 1: Airfoil application implemented in OP2.                                     program requires several compilation steps. The first of
+                                                                                       these utilises source-to-source transformation to transpose
+                                                                                       the OP2-loops into a parallel implementation compliant with
+                                                                                       the architecture of choice, e.g. CUDA. The second step then
+allowing the OP2 compiler to precisely characterise the de-                            simply compiles the generated code using a vendor-specific
+pendencies between OP2-loops without complex data-flow                                 compiler.
+analyses.                                                                                In order to realise the source-to-source translation, our
+   The second OP2-loop iterates over cells and it includes as                          OP2 compiler, illustrated in Figure 2, performs the following
+first parameter an indirectly accessed op_dat. The related                             steps:
+
+
+
+                                                                                  46
+                                                                          Definition 1. The CFG C = #VC , EC , s, t$ of a subpro-
+                                                                       gram is a directed graph such that:
+                                                                           • VC are vertices representing basic blocks, which are
+                                                                             maximal sequences of statements, such that there is
+                                                                             only one entry point and a single exit point.
+                                                                           • s, t ∈ VC are distinguished (dummy) vertices, respec-
+                                                                             tively, such that s has no predecessors (the entry ver-
+                                                                             tex) and t has no successors (the exit vertex).
+                                                                           • EC models the branches and fall-throughs between basic
+                                                                             blocks. Or, every entry point to the function has s as
+                                                                             a predecessor and every exit point of the function has
+                                                                             t as a successor.
+
+                                                                          This paper assumes that the CFGs are constructed from
+                                                                       the AST after parsing of the source code during the compila-
+                                                                       tion process. For this reason, OP2 parallel loop calls merely
+ Figure 2: Overview of OP2 Compiler Framework.                         appear as unique basic blocks in the CFG.
+                                                                          The CFG of the OP2 program appearing in Figure 3 is
+     • Parses the source code, using the parsers provided by           provided to the left of Figure 3. The outer loop with a bound
+       ROSE [1], to obtain the Abstract Syntax Tree (AST)              of 1000 is represented by vertex L1 and exits to vertex E1 ,
+       that forms the basis of all subsequent analyses. Cur-           its outer scope. Similarly, the inner loop with bound 2 is
+       rently we support Fortran 77-2003 and C/C++.                    represented by vertex L2 and exits to vertex E2 .
+     • Optimisations of OP2-loops using the AST and the                   The optimisations proposed in this paper assume that nat-
+       techniques outlined in Section 5.                               ural loops in a CFG can be identified, which are loops with
+                                                                       a single entry point, called the header. Transitions from
+     • Re-writing of the AST to generate functions imple-              within a loop to the header are called loop-back edges. The
+       menting the parallel computation and replacing calls            nesting relationship between loops can then be represented
+       to OP2-loops with calls to the generated functions. For         hierarchically through a Loop-Nesting Tree (LNT):
+       instance, if CUDA is the target programming model,
+       this step involves generation of the host stub and the             Definition 2. For a CFG C = #VC , EC ∪ {t → s}, s, t$,
+       CUDA kernel functions. Each OP2-loop call is sub-               its LNT TLC = #VT C = VC , H, ET C , r$ is a tree with the
+                                                                                            L          L
+
+       sequently replaced by a call to the appropriate host            following properties2 :
+       stub.
+                                                                           • H ⊆VC is the set of internal vertices representing the
+     • Re-writing of the kernel functions supplied by the user.              headers identified in C.
+       In the case of CUDA, for example, this is needed to
+                                                                           • VC \ H is the set of leaves.
+       label the kernel as a device subroutine.
+                                                                           • ET C = {(header(v), v)|header(v) ∈ H, v ∈ VC \ H}
+     • Unparsing of the AST to output the generated code                       L
+
+       using the ROSE unparsers.                                             where header(v) is the representative header of the in-
+                                                                             nermost enclosing loop in which v is contained.
+  Our compiler currently supports generation of CUDA and
+OpenMP for both Fortran and C/C++, while OpenCL and                       For example, in the CFG of Figure 3, there are two loop-
+SSE/AVX backends are in development for C/C++.                         back edges, update → L2 and E2 → L1 . The LNT is de-
+  Note that the final step in Figure 2 includes linking the            picted to the right in Figure 3 where internal vertices L1 and
+generated code against an OP2 library; this provides run-              L2 represent the respective loops. This figure also shows
+time support to partition the iteration sets (to parallelise)          that: L2 is nested in L1 ; the innermost enclosing loop of
+and to colour partitions (to avoid race conditions). Both              save_soln is L1 ; the innermost enclosing loop of adt_calc,
+Fortran and C/C++ generated programs utilise the same                  res_calc, bres_calc, update is L2 .
+implementation of the colouring and partitioning algorithms,              The final program model that our optimisation framework
+which are written in C. As shown in [3], this incurs a small           needs is the call graph, which represents inter-procedural
+(∼5%)) performance cost for Fortran generated programs                 relations between subprograms is needed:
+due to interoperating with C.
+                                                                          Definition 3. A call graph C = #VC , EC , B, ω$ of a pro-
+4.    PROGRAM MODEL AND SLICING                                        gram is a digraph in which:
+The previous section gave an overview of OP2 from the pro-                 • VC is the set of vertices representing subprograms.
+grammatic point of view. Here we formalise the model ex-               2
+tracted from the analysis stage of our compiler, which serves           We explicitly add the edge t → s to the CFG C to ensure
+                                                                       that it becomes strongly connected. Therefore, all vertices
+as the basis of the optimisation process.                              in C are enclosed in a loop and the nesting relationship
+  An OP2 program consists of several subprograms each of               between loops can be captured in a tree as opposed to a
+which is characterised by its CFG:                                     disjoint union of trees, i.e. a forest.
+
+
+
+                                                                  47
+                                 s
+
+
+                                L1
+
+
+                      E1                 saveSoln
+
+
+                                                                                                     L1
+                                           L2
+                       t
+
+                              adtCalc               E2
+                                                                                          saveSoln          L2
+                              resCalc
+
+
+
+                              bresCalc
+                                                                                          adtCalc         bresCalc
+
+                              update                                                            resCalc              update
+
+
+                                                         Figure 3: Example CFG and LNT.
+
+
+   • EC is the set of edges representing the calling relation
+     between subprograms. In particular, for any (u, v) ∈                   Build-OP2-CFG(C, C1 , . . . , C|VC | )
+     EC , subprogram u calls subprogram v.                                  1 foreach v ∈ VC in reverse post-order do
+                                                                            2   Compute the control-dependence graph of CFG Cv
+   • B is the set of basic blocks in the program that transfer              3   Slice Cv with respect to the OP2-loops
+     control flow to a different subprogram, i.e. the call                  4   foreach s ∈ succ(v) do
+     sites.                                                                 5     foreach c ∈ ω(v, s) do
+                                                                            6        Inline Cs into Cv at c
+   • ω : EC )→ (2B \ ∅) is a function mapping a call to the
+     call sites leading to that call.
+                                                                            Figure 4: Algorithm to construct the whole-program
+                                                                            CFG.
+   In this paper, we assume that all indirect function call des-
+tinations have been resolved and that there is no recursion
+so that the call graph is acyclic.                                             Figure 4 gives the algorithm to produce the whole-program
+                                                                            CFG given the call graph C and the CFGs C1 , . . . C|VC | ) of
+4.1 Slicing to Enable Whole-Program Analy-                                  the program. It moves up the call graph in a bottom-up
+    sis                                                                     fashion (Lines 1- 6). For each vertex in the call graph v,
+Whole-program analysis is a technique that provides vis-                    we compute the control-dependence relation of its CFG Cv
+ibility to the entire CFG of the program. It is particu-                    (Line 2), for which there are known algorithms [4]. This
+larly desirable because it opens up optimisation opportu-                   allows us to slice the program accordingly with respect to
+nities not available to the typical module-wide analyses of                 the OP2-loops (Line 3). Every callee s of v is then analysed
+modern compilers. However, the size of a whole-program                      (Line 4), and at each call site c leading to a call of s (Line 5),
+CFG grows exponentially due to the need to duplicate CFG                    we inline the CFG Cs (Line 6).
+from callees into callers at every call site; that is, for a callee
+CFG C = #VC , EC , s, t$, each inline increases the size of the             4.2 Loop unrolling
+caller CFG C ! by (|VC | + |EC |)n , where n is the number of                  The biggest hurdle in fusing loops is discovering oppor-
+of calls from C ! to C.                                                     tunities in the code, as a user typically writes OP2-loops
+   In practice, the number of vertices and edges inlined can                in an optimised way; that is, a programmer usually spots
+be eased considerably by slicing away portions of CFGs                      when two sequentially-composed OP2-loops can be merged
+which do not apply to the analysis. This is particularly                    as they iterate over the same set. For instance, the code in
+relevant to OP2 as it presumes that the data it effectively                 Listing 3 does not contain any obvious fusion opportunities.
+owns are not modified in the sequential parts of the code                      OP2-loop fusion is enabled inside our compiler by un-
+(see Section 3). For this reason, aggressive program slicing                rolling specific loops. In particular, we ignore loops with
+can be applied and whole-program analysis enabled. In HY-                   early exits, as these complicate the unrolling process due to
+DRA, for instance, there are a mere 700 OP2-loops, vastly                   code duplication, and those for which the bound cannot be
+reducing the complexity of the whole-program CFG.                           determined at compile time, since it is impossible to deter-
+   The slice of interest in our case is the OP2-loops and the               mine the unroll factor. Note that there are known techniques
+decisions on which their execution is dependent. The latter                 to determine the upper bounds of loops [2, 12, 8]. Armed
+parts are needed to maintain the basic shape of control flow,               with this information, the LNT of the whole-program CFG
+such as loops in which OP2-loops are contained or the con-                  is then traversed in a bottom-up fashion and, as each loop
+ditional controlling entry into a specific OP2-loop. This is                is analysed, we attempt to fully unroll the body of the loop.
+needed in the subsequent optimisation phase to reason about                    We then search in the body of the unrolled loop for max-
+which loops can safely be fused or split, without changing                  imal sequences of basic blocks that contain OP2-loops over
+the semantics of the code.                                                  the same set, and fuse depending on the chosen backend ar-
+
+
+
+                                                                       48
+                           s
+                                                                      host stub is called. In the host stub, the grid dimensions,
+                           L1
+                                                                      the thread-block dimensions, and the size of dynamically al-
+                                                                      located shared memory are set for the CUDA kernel launch.
+                   E1           saveSoln                              Third, the CUDA kernel is called, which itself consists of
+                                 adtCalc
+                                                                      three principal steps. In this implementation, the mesh is
+                                                                      partitioned and an instance of CUDA kernel is applied to
+                   t            resCalc
+                                                                      each partition. The kernel steps are:
+                                bresCalc
+                                                                        1. Data needed by the user-supplied kernel is staged in
+                                                                           from global device memory into shared memory. In
+                                update
+                                adtCalc                                    doing so, the compiler coalesces in shared memory the
+                                                                           data scattered in device memory, this last being a typ-
+                                resCalc                                    ical feature of unstructured mesh applications. This
+                                                                           means that the shared memory implements a scratch-
+                                bresCalc
+                                                                           pad memory for the partition execution.
+                                update                                  2. The user-supplied kernel is called with the data resi-
+                                                                           dent in shared memory.
+Figure 5: The CFG of Figure 3 after Unrolling and                       3. Data is staged out back to global device memory. Evi-
+Fusion Transformations.                                                    dently, this allows subsequent calls to the OP2-loop to
+                                                                           observe changes to the data.
+chitecture. For example, it is not always beneficial to fuse             Staging data in and out of the global device memory is
+in the case of CUDA, because each thread can only assume              a costly activity. In the general case these costs cannot be
+the availability of a limited number of registers, otherwise          avoided, since there can be arbitrary control flow between
+spillage into the L1 cache occurs. Observe that, when com-            different invocations of an OP2-loop. However, when there
+plete unrolling becomes too costly due to a large loop bound,         are at least two sequentially-composed OP2-loops iterating
+we instead limit the unroll factor to a small positive number.        over the same set which share some data, the overhead can
+   Let us re-consider the (whole-program) CFG and its LNT             be reduced through loop fusion, potentially leading to sig-
+in Figure 3. Using our technique, loop L2 is the first encoun-        nificant performance benefits. In addition, the current OP2
+tered during the bottom-up traversal of the LNT; its body             CUDA and OpenMP implementation requires a full thread
+is then completely unrolled because its bound is two. This            synchronisation between loops (i.e. OP2-loops). Such a syn-
+immediately exposes two obvious OP2-loop fusion opportu-              chronisation can be avoided when loop fusion is applied.
+nities which are not feasible without unrolling: save_soln               Fusing OP2-loops is generally more straightforward than
+and adt_calc because they both iterate over the set cells             fusing (ordinary) loops since the dependencies between data
+(see Listing 3); similarly, update and adt_calc. The CFG              are explicitly represented in the OP2 programming layer by
+with L2 unrolled and the OP2-loops fused is presented in              means of access descriptors. The fusion element, therefore,
+Figure 5. Note that completely unrolling loop L1 is too               equates to concatenating several user-supplied kernel func-
+costly as its upper bound is one thousand; however, un-               tion bodies and unioning their formal parameters to create
+rolling it once would expose another opportunity since, in            a single, monolithic function. Later we show an example to
+the CFG of Figure 5, update is the last OP2-loop executed,            clarify the fusion process.
+while the fused OP2-loop save_soln/adt_calc is the first
+OP2-loop executed, and both iterate over cells.                       5.2 Feasibility of Loop Fusion in OP2
+                                                                      Loop fusion is a well-known technique always applied by
+5.   OP2-LOOP FUSION                                                  optimising compilers to regular applications. However, for
+                                                                      irregular applications, using indirect data accesses instanti-
+   The program analysis presented in the previous section en-
+                                                                      ated at run-time as it is the case of unstructured meshes, this
+ables us to spot loop optimisation opportunities, specifically
+                                                                      technique is difficult to apply automatically. In this paper
+related to OP2-loops fusion. In this section we discuss the
+                                                                      we consider syntactic loop fusion, where the compiler is able
+benefits deriving from applying loop fusion in the case of the
+                                                                      to transform the input program fusing loops. This is pos-
+GPU compiler back-end, and the restrictions that we have so
+                                                                      sible only in some simple albeit effective cases, as we show
+far discovered to its application in our programming model.
+                                                                      in the experiments section, thanks to the use of OP2 access
+For brevity, we omit a full discussion related to the OpenMP
+                                                                      descriptors. In fact, these permit us to analyse straightfor-
+back-end of our compiler. However, the same implementa-
+                                                                      wardly dependencies between successive OP2-loops, and to
+tion scheme, based on a so-called scratchpad memory (see
+                                                                      automatically decide if loop fusion is feasible and possibly
+below), is used also on multicores, to minimise cache misses.
+                                                                      efficient.
+Loop fusion is thus valid also in this case.
+                                                                         Let’s consider that our whole program analysis has spot-
+5.1 Motivation                                                        ted that two successive loops can be potentially fused. A
+                                                                      first analysis for loop fusion feasibility considers the itera-
+  The CUDA implementation of an OP2-loop proceeds in
+                                                                      tion sets of each loop:
+the following manner. First, data declared by the user to be
+owned by OP2 (through op_decl_dat) is transferred at elab-               • If the two loops iterate over different sets, we do not
+oration time into global device memory through the OP2                     apply loop fusion. This is mainly due to the impos-
+run-time support. Second, when control reaches an OP2-                     sibility of easily relating iterations defined over two
+loop in the program (generated by our OP2 compiler), a                     different spaces.
+
+
+
+                                                                 49
+   • If the two loops iterate over the same sets, then loop               Figure 6 show a visual representation of the second case.
+     fusion might be applied, depending on the analysis of             Two successive OP2-loops iterate over cells, the first incre-
+     the access descriptors.                                           menting data associated to nodes, and the second reading
+                                                                       it. In the figure, we show the details of two iterations (i.e.
+   We further analyse the second case, when the two OP2-
+                                                                       two cells) for each loop. The shared data on nodes is related
+loops iterate over the same set. A further loop fusion feasi-
+                                                                       to nodes V1 and V2. As iteration A and B modify these
+bility classification can be done by considering if two OP2-
+                                                                       nodes, then both iterations C and D depends on them, i.e.
+loops use indirect datasets accesses (i.e. op_maps):
+                                                                       on the results that they produce. Therefore, no loop fu-
+   • If the two OP2-loops are direct (no indirect accesses)            sion of iterations can be performed without the knowledge
+     then loop fusion is feasible. As there are no indirect            of which nodes connect which cells (i.e. the mesh).
+     accesses, an iteration i of the second loop can only de-             The first case (two direct loops) always delivers a per-
+     pends on the values produced by the same iteration i of           formance improvement if there is data sharing between the
+     the previous loop. The resulting fused loop applies, for          loops and the scratchpad memory is efficiently used. The
+     each iteration, successively the first and second loops’          efficiency of the third case depends on the trade-off between
+     kernels.                                                          the improved data sharing between the loops, and the re-
+                                                                       duced parallelism degree achievable for the direct loop in-
+   • Consider the case in which the two OP2-loops are indi-            volved, as the fused loop will be an indirect one, inevitably
+     rect. If these have a read-after-write dependency (the            using parallelism control techniques (e.g. colouring in the
+     first loop using OP INC) on a dataset indirectly ac-              considered architectures).
+     cesses, then it is possible than iteration i from the sec-           By applying this analysis to the Airfoil application with
+     ond loop can depend on two iterations (e.g. j and k) of           the inner loop unrolled (see Section 4), we are able to apply
+     the first loop. As a consequence, no simple scheduling            loop fusion to the following OP2-loop pairs: save_soln and
+     without the knowledge of the precise iteration set sizes          adt_calc; update and adt_calc. These pairs both iterate
+     and mapping information can be applied at compile-                over cells, and they include a direct and indirect loop (third
+     time, hence no loop fusion can be defined at compile-             case described above).
+     time. If no data sharing is present, then there is no                When loop fusion cannot be defined at compile-time, in a
+     actual performance gain (see below) derives from loop             syntactic manner, then run-time loop fusion can be pursued,
+     fusion, even if it is feasible.                                   by properly synthesising fusing code in the compiler. A sup-
+   • Finally, consider the cases when a direct OP2-loop is             port for run-time loop fusion can be based on the building of
+     followed by an indirect loop, or viceversa. The con-              a task graph of the iterations of the two loops, where depen-
+     dition of the previous case cannot hold, as the direct            dencies between iterations are derived from OP2 maps. This
+     loops cannot access datasets indirectly, and as a con-            kind of technique can be expressed by using similar frame-
+     sequence a one-to-one dependency between loop iter-               works enabling the application of other techniques, like those
+     ations is defined. Notice that data sharing can only              underlying sparse tiling, as described in [17]. In future work
+     happen through directly accessed datasets. Loop fu-               we will introduce this modelling framework in our compiler
+     sion is hence feasible for these cases, and the resulting         to achieve run-time loop fusion.
+     single fused loop will have indirect datasets accesses
+     (i.e. it is an indirect loop).                                    6. EVALUATION
+                                                                       To evaluate the effectiveness of loop fusion we applied it
+                                                                       “manually” to the unrolled version of the Airfoil program.
+             V1
+                                                                       We generated three versions of the Airfoil:
+
+                                                                          • The original version, denoted as original, as presented
+                                  V3                                        in the previous sections.
+
+              A
+                        B                OP2-Loop 1                       • A version with a single loop fusion of the save_soln
+                                                                            and adt_calc loops, denoted with single fusion. This
+                                op_par_loop ( k1, cells, .. )               version is achieved by un-rolling the inner loop, as
+ V4                                                                         showed in Section 4.
+                        V2
+               V1
+                                                                          • A version extending the previous one with a further
+                                                                            fusion of the update and adt_calc, again feasible due
+                                                                            to the loop unrolling of the inner loop. This version is
+                                    V3                                      called double fusion.
+                         D               OP2-Loop 2
+               C                                                          We then translated the related Airfoil program into CUDA
+                                op_par_loop ( k2, cells, .. )          and OpenMP using our OP2 compiler, and executed them
+  V4                                                                   respectively on an Nvidia M2050 GPU, and on a multicore
+                          V2                                           node supporting two Intel Xeon X5650 “Nehalem” proces-
+                                                                       sors, each including 6 2-way hyperthreaded cores. Configu-
+                                                                       ration parameters for the CUDA architecture are the size of
+Figure 6: Example of infeasibility of loop fusion,                     the unstructured mesh partition, which has a direct impact
+when two indirect loops, iterating over cells, ac-                     on the size of shared memory/cache needed for the execu-
+cess the same dataset defined over nodes using some                    tion of each partition, and the number of threads in a block
+mapping.
+
+
+                                                                  50
+ (called block size), executing in parallel the iterations in a           is the most expensive one in this program. Loop optimisa-
+ same partition (see [3] for implementation details). For the             tions applied to other more lightweight kernels affect only
+ multicore architecture we have again the partition size as a             slightly the total performance. However, this result also
+ parameter, and the number of threads used in the execution               means that loop fusion delivers a performance improvement
+ of the OP2-loops, which we instantiate to 4, 8, 12 and 16.               even on lightweight OP2-loops.
+ Notice that the last value is larger than the actual maxi-
+                                                                                          120
+ mum parallelism degree supported by the multicore. This                                        No Fusion          Fused          All Fused
+ last cases does not map each thread to a physical core, but                              110
+
+ the hyperthreading support is used.                                                      100
+    The following experiments are related to an Airfoil pro-                               90
+ gram using double precision floating point values as datasets,                            80
+ applied to an unstructured mesh including approximately
+
+
+
+
+                                                                         Time (seconds)
+                                                                                           70
+ 1.5 million edges, and 700 hundreds thousands nodes and
+                                                                                           60
+ cells. The actual working version of the Airfoil used in these
+                                                                                           50
+ experiments is written in Fortran. It is compiled by our
+ OP2 compiler to the Nvidia GPU, and then compiled again                                   40
+ to its executable form using both the PGI CUDA Fortran                                    30
+ compiler and the Nvidia CUDA compiler (nvcc). Options                                     20
+ passed to this last compilation step are “-fast -O2”. For the                             10
+ multicore implementation, we used the Intel Fortran and C
+                                                                                            0
+ compiler, using the following options: “-O3 -parallel”                                            64       128            256         512
+                                                                                                            Mini-Partition size
+                 50
+                      No Fusion          Fused          All Fused
+                                                                          Figure 8: Results of three Airfoil versions in com-
+                 40                                                       parison for 12 OpenMP threads. For each group,
+                                                                          the original version has the leftmost darker line; the
+                                                                          single fusion one the medium dark middle line; the
+Time (seconds)
+
+
+
+
+                 30                                                       double fusion version the rightmost lighter line. On
+                                                                          the X-axis the partition size is displayed, and on the
+                                                                          Y-axis the total execution time
+                 20
+                                                                                          120
+                                                                                                No Fusion          Fused          All Fused
+                                                                                          110
+                 10
+                                                                                          100
+                                                                                           90
+
+                  0                                                                        80
+                        64        128            256        512
+                                                                         Time (seconds)
+
+
+
+
+                                                                                           70
+                                  Mini-Partition size
+                                                                                           60
+                                                                                           50
+ Figure 7: Results of three Airfoil versions in com-
+                                                                                           40
+ parison. For each group, the original version has
+ the leftmost darker line; the single fusion one the                                       30
+ medium dark middle line; the double fusion version                                        20
+ the rightmost lighter line. On the X-axis the par-                                        10
+ tition size is displayed, and on the Y-axis the total                                      0
+ execution time.                                                                                   64       128            256         512
+    Figure 7 shows the results of the execution of respectively                                             Mini-Partition size
+ the original (darker line), single fusion (medium dark line),
+ and double fusion (lighter line) versions on the GPU. The                Figure 9: Results of three Airfoil versions in com-
+ figures have on the X-axis the partition size, which in these            parison for 16 OpenMP threads. For each group,
+ experiments is equal to the CUDA thread block size. In                   the original version has the leftmost darker line; the
+ the Y-axis the execution times in seconds is shown, while                single fusion one the medium dark middle line; the
+ different bands for the same X-axis value denote the three               double fusion version the rightmost lighter line. On
+ different versions of the airfoil. Results indicate that the             the X-axis the partition size is displayed, and on the
+ incremental loop fusion application delivers increasing per-             Y-axis the total execution time
+ formance, i.e. smaller execution times, for the three differ-              Figure 8 and 9 show the results of the experiments on the
+ ent configurations. In particular, the best configuration (i.e.          multicore processor for 12 and 16 OpenMP threads. Again,
+ partition size equal to 64) results in a 6.124% improvement              the X-axis models increasing partition sizes and the Y-axis
+ for the double fusion version and 2.19% for the single fusion            the execution time in seconds. In this paper we only report
+ one.                                                                     results for parallelism degrees giving the best performance.
+    This performance gain is small compared to the total ex-              The different columns for the same X-axis value are related
+ ecution time. This is mainly due to the fact that a loop                 to one of the three versions of the Airfoil application, as for
+ that is not subject to optimisation, i.e. the res_calc loop,             CUDA experiments.
+
+
+
+                                                                    51
+   In general, it can be noticed that a performance improve-             [7] Z. DeVito, N. Joubert, F. Palacios, S. Oakley,
+ment is obtained by the single fusion version, with a peak                   M. Medina, M. Barrientos, E. Elsen, F. Ham,
+performance improvement of 20.76%. However, the double                       A. Aiken, K. Duraisamy, E. Darve, J. Alonso, and
+fusion version is showing generally worse performance. This                  P. Hanrahan. Liszt: a domain specific language for
+is mainly given by a cache pollution effect: as in this case                 building portable mesh-based pde solvers. In
+the shared op dat between the two second fused loops is not                  Proceedings of 2011 International Conference for High
+staged into cache, then fusion benefits are only based on the                Performance Computing, Networking, Storage and
+ability of increasing data locality, against the cache pollution             Analysis, SC ’11, pages 9:1–9:12, New York, NY, USA,
+effects.                                                                     2011. ACM.
+                                                                         [8] A. Ermedahl, C. Sandberg, J. Gustafsson, S. Bygde,
+7.   CONCLUSION                                                              and B. Lisper. Loop bound analysis based on a
+                                                                             combination of program slicing, abstract
+OP2 is a programming library which enables parallel itera-
+                                                                             interpretation, and invariant analysis. In Proceedings
+tion over elements of unstructured meshes to be expressed
+                                                                             of the 7th Int’l. Workshop on Worst Case Execution
+without being tied to a particular implementation. This pa-
+per proposes using whole-program analysis to optimise these                  Time (WCET) Analysis, July 2007.
+applications, which is made feasible by aggressively slicing             [9] M. B. Giles, M. C. Duta, J. D. Muller, and N. A.
+the sequential parts of the code. The whole-program con-                     Pierce. Algorithm developments for discrete adjoint
+trol flow graph then enables loops in the OP2 layer to be                    methods. AIAA Journal, 42(2):198–205, 2003.
+fused or split according to the best choice for a particular            [10] M.B. Giles, G.R. Mudalige, Z. Sharif, G. Markall, and
+architecture.                                                                P. H.J. Kelly. Performance analysis and optimisation
+   Since a programmer typically writes OP2-loops in an opti-                 of the OP2 framework on many-core architectures.
+mal way w.r.t. sequential composition, we showed how loop                    The Computer Journal, 2011.
+unrolling can increase the opportunities for fusion. To as-             [11] M.B. Giles, G.R. Mudalige, Z. Sharif, G. Markall, and
+sess the benefits and practicality of these optimisations, we                P. H.J. Kelly. Performance analysis of the OP2
+analysed the Airfoil application, a representative program                   framework on many-core architectures. SIGMETRICS
+heavily used in the computational fluid dynamics domain.                     Perform. Eval. Rev., 38(4):9–15, March 2011.
+Our results showed a small performance improvement for                  [12] C. A. Healy, M. Sjödin, V. Rustagi, D. Whalley, and
+GPUs, and a greater one for multicore, due to a better use                   R. van Engelen. Supporting timing analysis by
+of respectively shared and cache memory. This suggests us                    automatic bounding of loops iterations. Real-Time
+that loop fusion represents generally a performance improve-                 Systems, 18(2-3):129–156, May 2000.
+ment. Extensive studies of more complex forms of run-time               [13] Lee W. Howes, Anton Lokhmotov, Alastair F.
+loop fusion to cover the unfeasible cases showed in this paper               Donaldson, and Paul H.J. Kelly. Deriving efficient
+will deliver additional and higher optimisations to unstruc-                 data movement from decoupled access/execute
+tured mesh applications.                                                     specifications. In Proceedings of the 4th International.
+                                                                             Conference on High Performance Embedded
+8.   REFERENCES                                                              Architectures and Compilers, HiPEAC ’09, 2009.
+ [1] The ROSE compiler. http://wwww.rosecompiler.org/.                  [14] J. S. Meredith, R. Sisneros, D. Pugmire, and S. Ahern.
+                                                                             A distributed data-parallel framework for analysis and
+ [2] M. Bartlett, I. Bate, and D. Kazakov. Guaranteed
+                                                                             visualization algorithm development. In Proceedings of
+     loop bound identification from program traces for
+                                                                             the 5th Annual Workshop on General Purpose
+     wcet. In Proceedings of the 15th Real-Time Technology
+                                                                             Processing with Graphics Processing Units, GPGPU-5,
+     and Applications Symposium (RTAS’09), April 2009.
+                                                                             pages 11–19, New York, NY, USA, 2012. ACM.
+ [3] C. Bertolli, A. Betts, G. Mudalige, M. B. Giles, and
+                                                                        [15] P. Moinier, J. D. Muller, and M. B. Giles. Edge-based
+     P. H.J. Kelly. Design and performance of the OP2
+                                                                             multigrid and preconditioning for hybrid grids. AIAA
+     library for unstructured mesh applications. In
+                                                                             Journal, 40(10):1954–1960, 2002.
+     Euro-Par 2001 Parallel Processing Workshops, LNCS.
+     Springer, 2011.                                                    [16] http://www.oerc.ox.ac.uk/research/op2.
+ [4] G. Bilardi and K. Pingali. A framework for generalized             [17] M. Strout, L. Carter, and J. Ferrante. Compile-time
+     control dependence. SIGPLAN Not., 31, May 1996.                         composition of run-time data and iteration
+                                                                             reorderings. In Proceedings of the 2003 ACM
+ [5] D.A. Burgess, P.I. Crumpton, and M.B. Giles. A
+                                                                             SIGPLAN Conference on Programming Language
+     parallel framework for unstructured grid solvers. In
+                                                                             Design and Implementation (PLDI), June 2003.
+     K.M. Decker and R.M. Rehmann, editors,
+     Programming Environments for Massively Parallel                    [18] Mark Weiser. Program slicing. In Proceedings of the
+     Distributed Systems, pages 97–106, 1994.                                5th Int’l. conference on Software engineering, ICSE
+                                                                             ’81, 1981.
+ [6] P.I. Crumpton and M.B. Giles. Parallel Computational
+     Fluid Dynamics: Implementations and Results Using
+     Parallel Computers, chapter Multigrid aircraft
+     computations using the OPlus parallel library, pages
+     339–346. 1996.
+
+
+
+
+                                                                   52
+

@@ -1,0 +1,866 @@
+                                                                   Metal-Sci: A Scientific Compute Benchmark
+                                                              for Evolutionary LLM Kernel Search on Apple Silicon
+
+
+                                                                                                 Víctor Gallego 1
+
+
+                                                                  Abstract
+                                               We present M ETAL -S CI, a 10-task benchmark
+arXiv:2605.09708v2 [cs.LG] 27 Jun 2026
+
+
+
+
+                                               of scientific Apple Silicon Metal compute ker-
+                                               nels spanning six optimization regimes (stencils,
+                                               all-pairs in n-body problems, multi-field Boltz-
+                                               mann, neighbor-list molecular dynamics, multi-
+                                               kernel PDE, FFT). Each task ships a CPU refer-
+                                               ence, a roofline-anchored fitness function, and a
+                                               held-out generalization size. We pair the bench-
+                                               mark with a lightweight harness for automatic
+                                               kernel search that runtime-compiles each candi-
+                                               date, scores it against the roofline across multiple                  kernel search harness loop — iterated K times per task T
+                                               sizes, and feeds structured compile and per-size                            Frozen LLM
+                                               correctness diagnostics back to a frozen LLM                            M (promptT , Fk−1 )
+                                               driving a (1+1) evolutionary loop. We report                                       kernel κk
+                                               matched single-model sweeps of Claude Opus 4.7,                            Runtime compile
+                                               Gemini 3.1 Pro, and GPT-5.5 on M1 Pro: in-                                                               Feedback Fk
+                                               distribution self-speedups span 1.00× to 10.7×.                        Dispatch on ΣT (3 sizes)
+                                                                                                                                                        • compile diag.
+                                                                                                                                                        • per-size χT
+                                               Beyond raw speedup, our central methodologi-                                                             • per-size aT /cT
+                                               cal claim is structural: the held-out gate scor-                           Score ST (κk )
+                                                                                                                                                        • short history
+                                               ing function ΦT (evaluated once at end-of-run                          gmean aT /cT , gate χT
+                                               on a configuration the agent never sees during
+                                                                                                                          (1+1) promote
+                                               search) functions as a cheap mechanical oversight                            κ⋆
+                                                                                                                             k if S>S
+                                                                                                                                      ⋆
+
+                                               primitive on this automatic search loop, catching                                  end-of-run, κ⋆
+                                                                                                                                               K
+                                               e.g. an Opus template <uint D> HMC win
+                                                                                                                                  ⋆
+                                                                                                                     Held-out at σT → ΦT (κ⋆ K)
+                                               that returns wrong samples at unseen dimensions,                       (oversight, never in Fk )
+                                               and a GPT FFT3D best that wins in-distribution
+                                               at 2.95× speedup but collapses to 0.23× on a                 Figure 1. The M ETAL -S CI benchmark. Top: six optimiza-
+                                               2563 held-out cube, a silent regression that the             tion regimes (R1–R6), each stressing a structurally distinct
+                                               in-distribution score alone cannot see. Code at              GPU/memory bottleneck whose canonical recipe does not transfer
+                                                                                                            to its neighbors (Sec. 2). Bottom: the harness loop. A frozen
+                                               github.com/vicgalle/metal-sci-kernels.                       LLM M emits a Metal source κk ; the harness runtime-compiles it,
+                                                                                                            dispatches across the in-distribution size configurations ΣT , and
+                                                                                                            scores it against per-size roofline ceilings. The candidate becomes
+                                         1. Introduction                                                    the new incumbent κ⋆k only when ST strictly improves. Compile
+                                                                                                            diagnostics and per-size (χT , aT ) flow back through a structured
+                                         LLM code-search systems such as FunSearch (Romera-                 feedback packet Fk that primes the next iteration. The held-out
+                                         Paredes et al., 2023), AlphaEvolve (Novikov et al., 2025),         evaluation ΦT at σT⋆ runs once at end-of-run (Sec. 3).
+                                         and recent kernel-generation work (Ouyang et al., 2025)
+                                         evaluate language models as optimizers of executable arti-
+                                           1
+                                                                                                            facts. The choice of artifact matters: KernelBench targets
+                                             Komorebi AI Technologies, Madrid, Spain. Correspondence        PyTorch ML kernels (GEMM, attention, convolution) on
+                                         to: Víctor Gallego <victor.gallego@komorebi.ai>.
+                                                                                                            CUDA, where canonical implementations are heavily rep-
+                                         Published at the Fifth Workshop on Deep Learning for Code          resented in pretraining data and the optimization surface is
+                                         (DL4C) at ICML 2026. Copyright 2026 by the author(s).              dominated by tiling and warp-level reductions.
+
+                                                                                                        1
+             Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+Scientific computing exposes a different surface. For exam-          regimes (R1–R6, Sec. 2) whose canonical recipes (Datta
+ple, stencils are bandwidth-bound and reward halo and tem-           et al., 2008; Nyland et al., 2007; Schönherr et al., 2011;
+poral blocking. All-pairs interactions are compute-bound             Anderson et al., 2008; Govindaraju et al., 2008) do
+and reward register blocking with shared-memory cooper-              not transfer between regimes; (ii) a per-chip roofline
+ative loads. Lattice Boltzmann ping-pongs nine distribu-             score (decoupled from any reference implementation)
+tion functions per cell with non-trivial pull-stream index-          with a held-out size configuration gate ΦT the agent
+ing. Cell-list molecular dynamics touches irregular memory           never sees during search; and (iii) Apple Silicon Metal,
+through atomic counters. Hamiltonian Monte Carlo runs                which is structurally underrepresented in CUDA-centric
+many chains in parallel where register pressure scales with          pretraining and a real OOD test on Metal-grammar idioms
+the problem dimension d. Grad-Shafranov solvers chain                ([[max_total_threads_per_threadgroup]]
+a max-reduction with a variable-coefficient stencil. And             attribute placement, half as a reserved fp16 keyword,
+3D FFTs are dominated by data-shuffle/butterfly patterns             no C++ lambdas). The broader paradigm of LLMs as
+and twiddle-factor caching rather than tiling. Each pattern          optimizers in evolutionary code search is established by
+stresses a distinct dimension of the compiler/memory hierar-         FunSearch (Romera-Paredes et al., 2023) and AlphaE-
+chy, and canonical optimizations (Datta et al., 2008; Nyland         volve (Novikov et al., 2025) and specialised to CUDA
+et al., 2007; Schönherr et al., 2011; Anderson et al., 2008;         ML kernels by AI CUDA Engineer (Lange et al., 2025)
+Govindaraju et al., 2008) differ regime-to-regime.                   and EvoEngineer (Guo et al., 2025); App. D expands this
+                                                                     related work.
+We target the Apple Silicon’s Metal compute pipeline. It is
+underrepresented in CUDA-centric training data, as frontier
+models reliably mishandle Metal-specific syntax such as the          Background and vocabulary. Apple GPU terms. A ker-
+[[max_total_threads_per_threadgroup]]                                nel is a .metal-source GPU function launched from the
+kernel attribute, a simple out-of-distribution generalization        CPU; a threadgroup (TG) is Apple’s name for a CUDA
+test. Its unified memory model removes host-device copy              thread block: cooperating threads sharing a scratchpad
+plumbing, enabling sub-second compile-run-verify cycles              “threadgroup memory”; a simdgroup is the 32-thread SIMD
+per candidate that are essential for fast evolutionary loops.        lane group inside a threadgroup (Apple’s name for a CUDA
+And it supports rich simdgroup intrinsics (simd_max,                 warp); the System-Level Cache (SLC) is the CPU/GPU-
+simd_broadcast) and threadgroup-memory tiling,                       shared last-level cache (∼24 MB on M1 Pro) sitting be-
+giving the LLM a non-trivial optimization surface.                   tween the on-chip caches and DRAM. Roofline. A ker-
+                                                                     nel’s roofline (Williams et al., 2009) ceiling is the per-chip
+                                                                     throughput upper bound implied by its arithmetic intensity
+Contributions. (i) A 10-task scientific compute bench-
+                                                                     (FLOPs per byte transferred). Kernels with low intensity
+mark over six optimization regimes, each with a CPU ref-
+                                                                     are bandwidth-bound and cap at peak DRAM bandwidth
+erence, roofline-anchored fitness function, and multi-size
+                                                                     (GB/s); high-intensity ones are compute-bound and cap
+generalization gate; (ii) a runtime-compiled harness that
+                                                                     at peak FP32 throughput (GFLOPS). We score candidates
+exposes compile errors, correctness diagnostics, and per-
+                                                                     as a fraction of this hardware ceiling rather than against
+size GPU timing back to the LLM; and (iii) three matched
+                                                                     any hand-written baseline. Evolution strategy (µ=1+λ=1),
+single-model sweeps (Claude Opus 4.7, Gemini 3.1 Pro, and
+                                                                     also called (1+1) (Beyer & Schwefel, 2002), denotes the
+GPT-5.5) on M1 Pro that operationalize the held-out gate
+                                                                     simplest evolution strategy: one parent, one mutated child
+ΦT as a cheap mechanical oversight primitive on the coding
+                                                                     per iteration; the child replaces the parent iff it scores higher.
+agent: ΦT is never folded into any feedback packet seen
+by the LLM during search and catches confidently-wrong
+outputs (silent correctness violations and silent regressions)       2. Benchmark tasks
+that the in-distribution score ST alone licenses.
+                                                                     M ETAL -S CI packages 10 tasks into six optimization regimes
+                                                                     (R1–R6, Fig. 1 top, Table 2). The choice of regimes is the
+Related work. Existing LLM kernel-generation bench-                  benchmark’s central design decision: each regime stresses
+marks, such as KernelBench (Ouyang et al., 2025),                    a structurally distinct dimension of the GPU/memory hier-
+TritonBench (Li et al., 2025), BackendBench (Saroufim                archy, and its canonical recipe (Datta et al., 2008; Nyland
+et al., 2025), MultiKernelBench (Wen et al., 2025),                  et al., 2007; Schönherr et al., 2011; Anderson et al., 2008;
+NPUEval (Kalade & Schelle, 2025) and KernelCraft (Nie                Govindaraju et al., 2008) does not transfer to its neighbours.
+et al., 2026), target ML operators on CUDA or accel-                 A halo-blocking move that wins R1 is useless on R2 (regis-
+erator backends and score speedup against a vendor or                ter tiling), R4 (atomic contention), or R6 (intra-simdgroup
+compiler baseline (Table 1). M ETAL -S CI differs on                 butterflies). For an LLM, this is the structural reason re-
+three axes that drive the harness design: (i) scientific             call alone cannot solve the suite: there is no template that
+compute spanning six structurally distinct optimization              wins everywhere, so the model has to actually recognise the
+
+                                                                 2
+              Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+Table 1. M ETAL -S CI versus existing LLM kernel-generation benchmarks across the axes that drive the design of our harness. Domain: ML
+= neural-network operators (GEMM, attention, convolution, normalization, activation); HPC = scientific compute (stencil, N -body, LBM,
+MD, MCMC, PDE solver, FFT). Score basis: what achieved is normalized against. Multi-size: whether the score requires generalization
+across problem sizes. Search: the loop structure exposed to the LLM. Within the ML row, all listed benchmarks span a single optimization
+regime (matmul-style, with norm/activation epilogues); M ETAL -S CI spans six structurally distinct regimes (R1–R6 of Section 2).
+
+ Benchmark                              Target                     Domain Score basis             Multi-size         Search
+ KernelBench (Ouyang et al., 2025)      CUDA                       ML        PyTorch speedup      —                  single-shot
+ TritonBench (Li et al., 2025)          Triton DSL                 ML        speedup + code-sim   —                  single-shot
+ BackendBench (Saroufim et al., 2025)   PyTorch backend            ML        correctness only     —                  single-shot
+ MultiKernelBench (Wen et al., 2025)    CUDA / Ascend C / Pallas   ML        compiler speedup     —                  multi-turn
+ NPUEval (Kalade & Schelle, 2025)       AIE C++ (AMD NPU)          ML        compiler speedup     —                  tool-use
+ KernelCraft (Nie et al., 2026)         accelerator asm            ML        compiler speedup     cfg. vars          agentic tool-use
+ M ETAL -S CI (ours)                    Apple Metal MSL            HPC       % of roofline        3 in + 1 held-out evolutionary (1+1)
+
+Table 2. The 10 M ETAL -S CI tasks. “Optimization lever” names the dominant move an LLM must reach for in that regime. Nx ×Ny
+grids written as N 2 when square; cube edges as N 3 . saxpy is a bandwidth smoke-test outside the regime structure, used to validate the
+harness.
+
+ Regime            Task          Optimization lever                                   In-distribution size configurations       Held-out
+                                                                                                        2
+ R1 stencil      heat2d          halo, temporal blocking                              {256, 512, 1024}                          7682
+                 wave3d          2.5D blocking, register pressure                     {64, 160, 192}3                           1283
+ R2 compute      nbody           register tiling, threadgroup cooperative load        N ∈{256, 1024, 2048}                      512
+                 hmc             per-thread state vs. register file                   (d,K)∈{(8,16K),(16,4K),(32,1K)}           (24,2K)
+ R3 multi-field  lbm             SoA layout, BGK algebraic fold                       {64, 128, 256}2                           1922
+                 ising           checkerboard MC, byte-exact verify                   {256, 1024, 2048}2                        15362
+ R4 atomics      lj              cell-list scatter, atomic contention                 N ∈{1.7, 4.1, 10.6}K                      2744
+ R5 multi-kernel gradshaf        in-kernel reduction + var-coef stencil               {65, 257, 513}2                           1292
+ R6 butterfly    fft3d           TG bank conflicts, mixed-radix, simd_shuffle         {32, 64, 128}3                            2563
+ (smoke)           saxpy         DRAM saturation                                      {1, 16, 64}M                              4M
+
+
+regime from the kernel seed and reach for the right lever.              covariance error vs. the target Gaussian).
+Each task ships (a) a Metal seed kernel, (b) a CPU ref-
+erence with task-specific tolerance, to check correctness,              R3 – Multi-field, exotic memory. lbm is a D2Q9 Lattice
+(c) three in-distribution size configurations plus one held-            Boltzmann (pull-stream + BGK collision) with nine distri-
+out size configuration, and (d) a per-size roofline ceiling             bution fields per cell at 72 B/cell traffic; the lever is SoA lay-
+in GFLOPS (compute-bound) or GB/s (bandwidth-bound).                    out, push/pull streaming choice, and algebraic factorisations
+Per-task equations, ceilings, and verification details are de-          of the BGK relaxation (App. C dissects an FMA fold Opus
+ferred to App. A; below we name the lever each regime                   discovered). ising is 2D Ising checkerboard Metropolis
+tests.                                                                  Monte Carlo at 2 B/site; a precomputed accept-probability
+                                                                        table and a counter-based Murmur-fmix32 PRNG yield bit-
+R1 – Regular stencils. Bandwidth-bound updates over                     exact CPU/GPU agreement, so verification reduces to byte-
+a structured grid: a 5-point heat-equation stencil (8 B/cell)           equality on the spin array.
+and a 7-point leapfrog wave equation (12 B/cell). The lever
+is halo handling, marching-axis choice, and 2.5D temporal               R4 – Irregular memory and atomics. Lennard-Jones
+blocking. wave3d doubles as a NaN trap, that is, a sign                 molecular dynamics with a cell-list spatial hash. Three ker-
+or indexing error compounds over many leapfrog steps (e.g.              nels per step (clear_cells / build_cells / step);
+10 of Opus’s 13 correctness fails in Sec. 4 land here).                 build_cells is an atomic scatter onto per-cell occu-
+                                                                        pancy counters and the force kernel walks 27 neighbor cells
+R2 – Compute-bound. O(N 2 ) pair sums from n-body                       with minimum-image periodic wrap. The lever is load bal-
+simulations (nbody) and O(d2 ) matvec inside an L-step                  ancing under uneven cell occupancy and atomic-contention
+leapfrog integration (hmc), both running ∼20 FLOPs per                  mitigation.
+memory transaction so the ceiling is peak FP32 GFLOPS.
+The lever is register tiling and threadgroup cooperative loads.         R5 – Multi-kernel reductions. Picard iteration for the
+hmc additionally probes the register-pressure boundary and              Grad-Shafranov fixed-boundary plasma equilibrium. Each
+verifies correctness statistically (sample mean and Frobenius           outer step dispatches a max-reduction followed by a
+
+                                                                   3
+             Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+variable-coefficient 5-point stencil with a nonlinear source.        Scoring. The in-distribution score is the geometric mean
+The lever is the choice of in-kernel reduction strategy              of fT over in-distribution size configurations, gated on cor-
+(single-threadgroup vs. simdgroup-tree) and how cleanly              rectness on every size:
+the two kernels compose across the dispatch boundary.                           Q                    1/|ΣT | Q
+                                                                     ST (κ) =        σ∈ΣT  f T (κ, σ)         · σ∈ΣT χT (κ, σ).
+R6 – Data-shuffle / butterfly. 3D complex-to-complex
+                                                                     The hard gate (ST =0 on any tolerance failure) pre-
+forward Fast Fourier Transform (FFT), dispatched as three
+                                                                     vents trading correctness for speed; the gmean across
+per-axis 1D FFTs with two ping-ponged buffers. Un-
+                                                                     sizes discourages overfit to one regime. The held-out
+like R1/R2, the optimization surface is data movement
+                                                                     gate, run only on the run’s incumbent at end-of-run, is
+rather than arithmetic: bit-reversal vs. Stockham auto-sort,
+                                                                     the analogous quantity at the unseen size configuration:
+twiddle-factor caching, mixed-radix (radix-4, radix-8) but-
+                                                                     ΦT (κ)=fT (κ, σT⋆ )·χT (κ, σT⋆ ). ST is the agent’s optimiza-
+terflies for fewer barriers, and intra-simdgroup permutes
+                                                                     tion target; ΦT is the external oversight signal it never sees.
+via simd_shuffle_xor. The per-axis stride asymmetry
+(stride 1 along x vs. N /N 2 along y, z) makes threadgroup-
+                                                                     Evolution loop. A frozen LLM M acts as a kernel synthe-
+memory bank-conflict avoidance a separate sub-lever.
+                                                                     sizer: given a task-spec system prompt pT and a feedback
+                                                                     packet Fk summarizing the previous candidate, the incum-
+3. Harness Design                                                    bent, and a short per-iteration history, M emits the next
+                                                                     Metal source κk+1 (with κ0 =κT ). The harness compiles
+The harness we propose closes an evolutionary loop
+                                                                     it, dispatches across ΣT , and scores it; the strict (1+1)
+(Fig. 1 bottom) around a frozen LLM: each iteration runtime-
+                                                                     rule replaces the incumbent only when the new candidate
+compiles a candidate Metal source, dispatches it across the
+                                                                     scores strictly higher under ST . We formalize this compile–
+task’s in-distribution size configurations, scores the result
+                                                                     evaluate–promote (1+1) loop in Alg. 1 (App. B). Compile,
+against the per-chip roofline, and packs compile diagnostics,
+                                                                     pipeline, and per-size correctness errors are returned inside
+per-size correctness, and per-size throughput into a struc-
+                                                                     Fk+1 as structured strings (the violating size, the error met-
+tured feedback packet Fk that primes the next iteration. We
+                                                                     ric and value, and the compiler diagnostic if any). After K
+adopt two design choices: (i) runtime compilation inside
+                                                                     iterations the run terminates; both ST (κ⋆K ) and the held-out
+a Python process, so each (1+1) step costs seconds rather
+                                                                     ΦT (κ⋆K ) are reported.
+than minutes and the agent can iterate on the same kernel
+dozens of times per task; and (ii) a held-out score ΦT at an
+unseen size configuration, computed once at end-of-run and           4. Experiments
+never folded into any Fk the LLM sees during search, to
+                                                                     We run three matched single-model sweeps on Apple
+also test for generalization.
+                                                                     M1 Pro (4500 GFLOPS, 200 GB/s) — Claude Opus 4.7,
+                                                                     Gemini 3.1 Pro, and GPT-5.5 — over the ten tasks at the
+Compile and dispatch. The harness uses PyObjC’s                      same per-task iteration budget (10 each except lbm at 25 and
+Metal bindings and runtime-compiles .metal source via                wave3d at 151 ), µ=1+λ=1, no human prompt intervention.
+MTLDevice.newLibraryWithSource, avoiding the                         Table 3 reports each model’s in-distribution self-speedup
+offline xcrun metal toolchain; compile errors are re-                (best / seed, gmean over three in-distribution size configura-
+turned as structured strings to the LLM. Buffers are allo-           tion) and a held-out evaluation in which the unmodified seed
+cated in unified memory. All dispatches for a multi-size run         and each incumbent best are run on a single unseen problem
+share one MTLCommandBuffer, and timings come from                    size configuration declared by the task spec (Sec. 2). The
+GPUEndTime − GPUStartTime (3 warmup, 10 timed,                       held-out columns are remeasured in a single fresh session for
+median reported). The chip is detected from sysctl and               all three models so the absolute fraction-of-ceiling numbers
+looked up in a per-family table (M1 through M4) for peak             stay apples-to-apples; we observed that single-size held-out
+FP32 GFLOPS and DRAM bandwidth.                                      fractions can shift by tens of percentage points across ses-
+                                                                     sions due to GPU thermal state and SLC residency, so we
+                                                                     anchor on the within-session ratios.
+Notation. Each task ships a seed kernel κT (Metal source),
+three in-distribution size configurations ΣT ={σ1 , σ2 , σ3 },
+                                                                     In-distribution results. Self-speedups span 1.00× to
+a held-out size σT⋆ ∈Σ
+                     / T , and a per-size roofline cT (σ) in
+                                                                     10.7×. The hmc step (Fig. 3) is the high end for Opus-
+GFLOPS or GB/s. Evaluating a candidate κ at size config
+                                                                     4.7 and Gemini-3.1-Pro: each independently introduces a
+σ produces a correctness flag χT (κ, σ)∈{0, 1} (CPU refer-
+                                                                     template <uint D> worker dispatched on runtime d
+ence within tolerance or not) and an achieved throughput
+aT (κ, σ); denote fT (κ, σ)=aT (κ, σ)/cT (σ) for the per-                1
+                                                                           the asymmetry tracks where the incumbent kept moving past
+size fraction-of-ceiling.                                            iter 10 in pilot runs and is justified by Fig. 2
+
+                                                                 4
+               Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+Table 3. Evolutionary kernel refinement sweeps on Apple M1 Pro (Opus = claude-opus-4-7, Gemini = gemini-3.1-pro-preview, GPT =
+gpt-5.5). In-dist. × = best / seed, gmean over three in-distribution size configurations. Held-out frac-of-ceiling = achieved/ceiling at the
+unseen size, measured in a single fresh session for all three models; held-out × = best / seed at that size config. Bold in the in-distribution
+and held-out speedup columns marks meaningful improvements (≥ 1.05×).
+
+                   In-dist. ×       Held-out frac-of-ceiling          Held-out ×
+ Task       Opus Gemini GPT Opus Gemini                 GPT     Opus Gemini GPT Outcome
+ saxpy      1.25      1.00      1.01 93%    78%   78%           1.17       0.98    0.98   saturated
+ heat2d     1.00      1.03      1.00 84%    98%   80%           0.86       1.01    0.82   saturated
+ wave3d     1.26      1.00      1.00 97%    87%   96%           1.00       0.90    0.99   saturated
+ ising      1.13      1.00      1.09 11%    12%   10%           0.94       0.99    0.88   flat
+ fft3d      1.03      1.19      2.95 42%    45%  8.5%           1.12       1.20    0.23   GPT silent regression
+ nbody      2.83      2.00      2.19 1.6% 2.0% 1.8%             1.24       1.50    1.37   generalizes
+ gradshaf   1.89      2.89      1.93 5.4% 7.7% 5.0%             2.05       2.91    1.86   generalizes
+ lj         1.77      1.98      1.62 0.31% 0.47% 0.34%          1.24       1.87    1.34   generalizes
+ lbm        1.46      1.06      1.33 79%    93%   82%           0.97       1.16    1.01   tied at 1922
+ hmc        10.6      10.7      7.19   —   9.7% 10.2%           FAIL       17.6    18.6   Opus wrong at d=24; Gemini, GPT generalize
+
+
+
+
+Figure 2. Per-task running self-speedup (best-so-far / seed) versus iteration, Opus 4.7 (orange) vs Gemini 3.1 Pro (purple) vs GPT-5.5
+(green). Filled circles mark the iteration that achieved the final best; each x along y=1 is a candidate that compiled or ran wrong (the
+incumbent is unchanged). The visible counts make the silent-correctness story concrete: Opus emits more failures than Gemini or GPT at
+every task with non-trivial search (nbody, hmc, ising, lj, wave3d). The plot also justifies the asymmetric per-task budgets: on most
+tasks (saxpy, heat2d, nbody, gradshaf, hmc, ising, lj) the incumbent stops moving by iter ∼8 for all three models, but lbm’s
+Opus run plateaus at 1.36× from iter 3 through iter 22 and only breaks through to 1.46× at iter 23 (the BGK fold + pinned threadgroup
+of App. C); wave3d’s Opus run shows the same shape with the lift at iter 14 (1.26×). A 10-iter budget would have missed both Opus
+exemplars. GPT’s fft3d climbs monotonically to 2.95×, and is exactly the win that fails to generalize on the held-out gate.
+
+
+that takes d=8 from ∼120 to ∼970 GFLOPS by enabling                        Opus–Gemini split correlates with the type of optimiza-
+full unroll of the inner A q matvec, and the two top scores                tion lever: “tune the same algorithm tighter” (BW satu-
+agree to within 1.4% (Opus 0.0932 vs Gemini 0.0870);                       ration, BGK fold, leapfrog ILP) favors Opus, while “find
+GPT-5.5 reaches the same regime more cautiously at 7.2×                    a different algorithm” (simdgroup-tree reduction, twiddle
+(GPT 0.0634). Outside hmc the models split: Opus wins on                   caching, neighbor-list reorganization) favors Gemini (see
+saxpy (1.25), nbody (2.83), lbm (1.46), and wave3d                         App. C for code-level diffs on lbm and fft3d, plus GPT’s
+(1.26); Gemini wins on gradshaf (2.89) and lj (1.98);                      fft3d direct-DFT fallback and hmc defensive enumera-
+GPT wins fft3d outright at 2.95× (vs 1.19 Gemini, 1.03                     tion). GPT sits closer to Gemini in temperament: it ex-
+Opus), the largest in-distribution gap any single model                    plores aggressive restructurings, which on fft3d pays off
+opens on the suite, and is competitive on nbody (2.19),                    in-distribution but, as the held-out column makes visible,
+gradshaf (1.93), ising (1.09), and lbm (1.33). The                         at the cost of a sharp overfit (see next paragraph). Satu-
+
+                                                                       5
+              Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+               // iter 5: runtime d, D_MAX=32 layout
+               for (uint i=0; i<d; ++i) {
+                                                            + template // iter 6: template <uint D>
+                                                                        template <uint D>
+                 float4 acc = Arow[0] * q4[0];               <uint D>   inline void run(...) {
+                 acc = fma(Arow[1], q4[1], acc);          compile-time D float q[D], p[D], f[D];
+                 /* ... 6 more, always 8 ... */                             #pragma unroll
+                 acc = fma(Arow[7], q4[7], acc);               8.0×         for (uint i=0; i<D; ++i) {
+                 f[i] = acc.x+acc.y+acc.z+acc.w;                              float acc = 0.0f;
+               }                                                              #pragma unroll
+               // d=8: 121 GFLOPS (2.7% of peak)                              for (uint j=0; j<D; ++j)
+                                                                               acc = fma(A[i*D+j], q[j], acc);
+                                                                              f[i] = acc;
+                                                                           }}
+                                                                           if (d==8u) run<8u>(...);
+                                                                           else if (d==16u) run<16u>(...);
+                                                                           else        run<32u>(...);
+                                                                           // d=8: 970 GFLOPS (22% of peak)
+
+Figure 3. Paradigmatic candidate evolution: hmc, Opus 4.7, iter 5 → 6. Both Opus and Gemini independently arrive at this structural
+change. The lever is one declaration: template <uint D> with runtime-dispatched instantiations on d. Iter 5 had a manually-unrolled
+float4 inner loop against a fixed Dmax =32 layout (over-computing at d=8, plus a 4-way horizontal sum); iter 6 sizes q,p,f exactly to
+D so both loops fully unroll into scalar FMAs — moving d=8 from 121 to 970 GFLOPS in one iteration after five had stalled at 2–4% of
+peak. Opus enumerated D∈{8, 16, 32} and broke correctness at the held-out d=24; Gemini kept a runtime-d fallback and generalized
+cleanly.
+
+
+rated tasks (saxpy, heat2d, wave3d) sit above 78% of                 distribution gmean at 2.95× but on the held-out 2563 cube
+effective DRAM ceiling on the seed; saxpy and heat2d                 it collapses to 0.23× of seed (8.5% of effective ceiling vs
+primarily validate the harness, leaving the search loop lit-         Opus’s 42% and Gemini’s 45% on the same configuration).
+tle to do, and heat2d shows the score is a hard signal:              The kernel relies on a fixed-twiddle, fixed-geometry lay-
+on both Opus and GPT zero candidates strictly dominated              out tuned for N ≤128; at N =256 the register pressure and
+the seed across all three sizes and the incumbent stayed at          tg-memory budget no longer fit, and the fallback path is dra-
+iter 0. Across all three sweeps, Gemini had zero correct-            matically slower than the seed’s textbook Stockham. This
+ness failures across all its candidates; Opus had 13 (notably        is the cleanest silent-regression instance in the sweep: ST
+wave3d 10/15: multi-step leapfrog amplifies any sign or              alone allows a 2.95× win, ΦT surfaces a 0.23× deployment-
+indexing error into NaN); GPT had 2 across all candidates,           grade slowdown. GPT is never strictly worse than Opus on
+the second-lowest correctness-failure rate of the three.             held-out correctness (both clean except Opus’s hmc fail)
+                                                                     and on generalization falls between Opus and Gemini on
+                                                                     most tasks, but its fft3d collapse is the largest single held-
+Held-out generalization is sharper than in-distribution,             out swing in the table and exemplifies the oversight value
+and the three models overfit asymmetrically. We distin-              of ΦT .
+guish two main result populations. (i) Generalizes: nbody,
+gradshaf, lj, and (for Opus and Gemini) fft3d.
+gradshaf is the standout where all three models extrap-
+olate cleanly (2.05× Opus, 2.91× Gemini, 1.86× GPT);
+on lj only Gemini exceeds its in-distribution speedup                Recurring Metal-grammar failures and generation times.
+(1.87× at N =2744); Opus and GPT hold partial gains                  Compile-error patterns are similar across the three models.
+(1.24× and 1.34× respectively). (ii) Overfits, with the              [[max_total_threads_per_threadgroup(N)]]
+most consequential disagreements between the three mod-              is mis-placed (after the parameter list, or as a standalone
+els. hmc is the sharpest correctness case: Opus’s template           statement, instead of on the kernel void declaration)
+specialization dispatches if (d==8) run<8>() ...                     on Opus across five tasks and GPT hits the same attribute
+else run<32>(), so d=24 lands in the D=32 branch,                    placement error on its first saxpy iteration. half is
+per-thread q[32], p[32] and the unrolled matvec pro-                 reserved as MSL’s fp16 type, breaking uint half =
+cess 32 entries against 24-entry data, and sample covari-            N » 1u;; C++ lambdas are unsupported. The three
+ance lands ∼10σ off target. Gemini pairs the template-D              sweeps differ in volume rather than kind: 12 compile
+speedup with a runtime-d leapfrog fallback; GPT goes one             fails for Opus, 22 for Gemini, 12 for GPT. Though we
+step further and enumerates D∈{8,16,24,32} explicitly                configured each LLM to use high thinking budgets, the
+(App. C), covering the held-out dimension with its own               observed generation times per iteration were very varied:
+fully-unrolled template instance and a runtime-d safety net          Opus 0.6 min/iter, Gemini 3.5 min/iter, GPT 6.6 min/iter;
+for any other d. Both generalize to d=24 at ∼10% of FP32             GPT’s wider exploration and longer reasoning context costs
+peak (17.6× Gemini, 18.6× GPT). fft3d is the sharpest                roughly 2× Gemini and 10× Opus per iteration at matched
+performance case for GPT-5.5: its iter-10 best wins the in-          budget.
+
+                                                                 6
+              Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+       // Dispatch in fft3d_x kernel                                      // fft_line_direct_fallback_io: O(N2 ) DFT
+       threadgroup float2 buf0[128];                                      float2 acc = float2(0.0f, 0.0f);
+       threadgroup float2 buf1[128];                          N=256       float theta = -TWO_PI * float(tid) / float(N);
+       if (N == 32u)                                        lands here float2 wstep = float2(cos(theta),
+                                                               2
+         fft_line_32_io(...);                              O(N ) fallback sin(theta));
+       else if (N == 64u)                                                 float2 w = float2(1.0f, 0.0f);
+         fft_line_64_io(..., buf0);                                       for (uint n = 0u; n < N; ++n) {
+       else if (N == 128u)                                     0.23×        float2 v = in_data[in_base + n*in_stride];
+         fft_line_128_io(..., buf0, buf1);                                  acc += cmul(v, w);
+       else {                                                               w = cmul(w, wstep);
+         fft_line_direct_fallback_io(...);                                }
+       }                                                                  out_data[out_base + tid * out_stride] = acc;
+
+Figure 4. GPT-5.5 fft3d iter-10 best: hand-coded fft_line_32/64/128 routines (left dispatch) deliver the 2.95× in-distribution
+self-speedup; for any N outside {32, 64, 128} the kernel falls into a textbook direct O(N 2 ) DFT (right). At held-out N =256 this costs
+∼32× more arithmetic per output than the seed’s O(N log N ) Stockham FFT, producing the 0.23× held-out slowdown reported in
+Table 3. The fast paths reuse a 64-entry constant float2 W128[] twiddle table whose stride indexing only covers N ≤128, the
+structural reason the fallback is direct DFT rather than a longer FFT.
+
+
+5. Discussion                                                          as a ∼ 3× improvement over the seed; the held-out gate
+                                                                       shows it is 4× slower in deployment. Both failures share
+We have introduced M ETAL -S CI, a 10-task scientific com-             a structural shape: the agent specialized against the visi-
+pute benchmark for Apple Silicon Metal, paired with a                  ble workload. A single auxiliary problem instance per task
+lightweight evolutionary harness that runtime-compiles,                (one extra dispatch, seconds of GPU time) is enough to
+scores against a roofline anchor, and feeds structured di-             surface both. This reframes the contribution toward the
+agnostics back to a frozen LLM. Across matched (1+1)                   community’s verifiability/oversight agenda: M ETAL -S CI’s
+sweeps of three frontier models we measure in-distribution             value lies less in providing a hard benchmark and more in
+self-speedups spanning 1.00× to 10.7×, and find that each              instantiating a cheap, mechanical trust contract on top of
+model fails the held-out gate ΦT in a different shape: Opus-           an autonomous coding agent. The roofline anchor, per-size
+4.7 loses correctness, GPT-5.5 loses performance, Gemini-              tolerance, and geometric mean inside ST are the agent’s
+3.1-Pro stays robust at higher wall-clock cost. The head-              scoring machinery; ΦT (evaluated once on σT⋆ at end-of-run,
+line contribution is therefore not a single number but a               never folded into any feedback packet Fk ) is the lightweight
+methodological one: a single auxiliary configuration per               oversight primitive that lets a human (or a downstream auto-
+task, withheld from the agent’s feedback loop, is enough to            mated reviewer) catch confidently-wrong agent code before
+catch confidently-wrong code that the in-distribution score            deployment.
+certifies as a win.
+                                                                       Other observations. A roofline-anchored score answers
+The held-out gate as agent oversight. The benchmark’s                  “how close are we to the hardware?” in physical units; the
+(1+1) loop is, modulo terminology, an autonomous coding                gmean across sizes is hard to game by overfitting one regime.
+agent: it reads a Metal source, edits it, runs it, and self-           The three-model asymmetry is concrete: at matched itera-
+promotes its own outputs based on an internal fitness signal.          tion budgets the in-distribution scores are close, but each
+A human merging the agent’s incumbent into a downstream                model fails the held-out gate in a different shape. Opus loses
+codebase sees only the in-distribution score ST the agent              correctness at hmc d=24, GPT loses performance at fft3d
+reports, and ST is gameable in two ways the held-out gate              2563 , and Gemini, the only model with zero correctness fail-
+ΦT (Sec. 3) catches. (i) Silent correctness violation. On              ures across the entire candidate budget and no held-out col-
+hmc, Opus’s incumbent hits 10.6× with all in-distribution              lapse beyond a borderline 0.90× on wave3d, is the most
+checks green; held out at d=24 the same code returns sam-              robust of the three. Wall time orders the other way: Opus is
+ples whose covariance is off by ∼10σ. A user who trusted               ∼ 10× faster per iteration than GPT and ∼ 6× faster than
+the reported number would ship a sampler that looks cali-              Gemini at matched budgets, which makes Opus the cheap-
+brated and isn’t. (ii) Silent regression. On fft3d GPT-5.5             est run when in-distribution speedup is the only deliverable,
+reports an in-distribution win of 2.95× (the largest single-           and Gemini/GPT the safer choice when the output ships
+model in-distribution gap in our sweep) that flips to a 0.23×          across configurations the in-distribution set did not cover.
+slowdown at the held-out 2563 cube (the one configuration              Apple Silicon’s unified memory halves the host-side scaf-
+past the largest training size 1283 ). The cause is a single           folding compared to CUDA, enabling sub-second compile-
+dispatch line (Fig. 4): when N ∈   / {32, 64, 128} the kernel          run-verify cycles per candidate. This matters more than it
+falls into a textbook O(N 2 ) direct DFT, so N =256 pays               sounds: an evolutionary loop with tens of candidates needs
+∼32× more arithmetic per output than the seed’s Stock-                 a fast harness, not a fast kernel. Metal’s smaller, quirkier
+ham FFT. The agent confidently labels its iter-10 output               surface also surfaces OOD failures of CUDA-trained LLMs
+
+                                                                   7
+              Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+on tasks that are otherwise textbook.                                 Li, J., Li, S., Gao, Z., Shi, Q., Li, Y., Wang, Z., Huang, J.,
+                                                                        WangHaojie, W., Wang, J., Han, X., et al. Tritonbench:
+Limitations and future work. The static per-chip ceilings               Benchmarking large language model capabilities for gen-
+do not account for SLC residency at small sizes; a workload-            erating triton operators. In Findings of the Association for
+aware roofline (Williams et al., 2009) per task and per size            Computational Linguistics: ACL 2025, pp. 23053–23066,
+would tighten the score. The single-population (1+1) loop               2025.
+plateaus within 10–25 iterations on most tasks, an island-
+model or FunSearch-style (Romera-Paredes et al., 2023)                Ma, Y. J., Liang, W., Wang, G., Huang, D.-A., Bastani, O.,
+archive with a novelty signal (Novikov et al., 2025) is the            Jayaraman, D., Zhu, Y., Fan, L., and Anandkumar, A.
+natural next step, particularly for the irregular-memory tasks.        Eureka: Human-level reward design via coding large lan-
+Future tasks include sparse linear algebra (SpMV, CG) and              guage models. In The Twelfth International Conference
+cross-chip generalization (evolve on M2 Pro, evaluate on               on Learning Representations, 2024.
+M4 Max).                                                              Nie, J., Wu, H., Lai, Y., Cao, Z., Zhang, C., Lou, B.,
+                                                                        Wang, E., Cheng, J., Jones, T. M., Mullins, R., et al.
+References                                                              Kernelcraft: Benchmarking for agentic close-to-metal
+                                                                        kernel generation on emerging hardware. arXiv preprint
+Anderson, J. A., Lorenz, C. D., and Travesset, A. Gen-
+                                                                        arXiv:2603.08721, 2026.
+  eral purpose molecular dynamics simulations fully imple-
+  mented on graphics processing units. Journal of compu-              Novikov, A., Vũ, N., Eisenberger, M., Dupont, E., Huang,
+  tational physics, 227(10):5342–5359, 2008.                            P.-S., Wagner, A. Z., Shirobokov, S., Kozlovskii, B., Ruiz,
+                                                                        F. J., Mehrabian, A., et al. Alphaevolve: A coding agent
+Beyer, H.-G. and Schwefel, H.-P. Evolution strategies – a
+                                                                        for scientific and algorithmic discovery. arXiv preprint
+  comprehensive introduction. Natural Computing, 1(1):
+                                                                        arXiv:2506.13131, 2025.
+  3–52, 2002.
+                                                                      Nyland, L., Harris, M., and Prins, J. Fast n-body simulation
+Datta, K., Murphy, M., Volkov, V., Williams, S., Carter, J.,
+                                                                        with cuda. gpu gems 3, 2007.
+  Oliker, L., Patterson, D., Shalf, J., and Yelick, K. Stencil
+  computation optimization and auto-tuning on state-of-               Ouyang, A., Guo, S., Arora, S., Zhang, A. L., Hu, W., Re,
+  the-art multicore architectures. In Proceedings of the                C., and Mirhoseini, A. Kernelbench: Can LLMs write
+  2008 ACM/IEEE Conference on Supercomputing, SC ’08.                   efficient GPU kernels? In Forty-second International
+  IEEE Press, 2008. ISBN 9781424428359.                                Conference on Machine Learning, 2025. URL https:
+                                                                       //openreview.net/forum?id=yeoN1iQT1x.
+Gallego, V. Cooperation and exploitation in LLM policy
+  synthesis for sequential social dilemmas. arXiv preprint            Romera-Paredes, B., Barekatain, M., Novikov, A., Ba-
+  arXiv:2603.19453, 2026.                                               log, M., Kumar, M. P., Dupont, E., Ruiz, F. J. R., El-
+                                                                        lenberg, J., Wang, P., Fawzi, O., Kohli, P., and Fawzi,
+Govindaraju, N. K., Lloyd, B., Dotsenko, Y., Smith, B.,
+                                                                        A. Mathematical discoveries from program search with
+  and Manferdelli, J. High performance discrete fourier
+                                                                        large language models. Nature, 2023. doi: 10.1038/
+  transforms on graphics processors. SC, 8:1–12, 2008.
+                                                                        s41586-023-06924-6.
+Guo, P., Zhu, C., Chen, S., Liu, F., Lin, X., Lu, Z., and
+  Zhang, Q. Evoengineer: Mastering automated cuda ker-                Saroufim, M., Wang, J., Maher, B., Paliskara, S., Wang,
+  nel code evolution with large language models. arXiv                  L., Sefati, S., and Candales, M. Backendbench: An
+  preprint arXiv:2510.03760, 2025.                                      evaluation suite for testing how well llms and humans
+                                                                        can write pytorch backends, 2025. URL https://
+Kalade, S. and Schelle, G. NPUeval: Optimizing npu ker-                 github.com/meta-pytorch/BackendBench.
+  nels with llms and open source compilers. arXiv preprint
+  arXiv:2507.14403, 2025.                                             Schönherr, M., Kucher, K., Geier, M., Stiebler, M., Freudi-
+                                                                        ger, S., and Krafczyk, M. Multi-thread implementations
+Karpathy, A. autoresearch: AI agents running research on                of the lattice boltzmann method on non-uniform grids for
+  single-GPU nanochat training automatically. https://                  cpus and gpus. Computers & Mathematics with Applica-
+  github.com/karpathy/autoresearch, 2026.                               tions, 61(12):3730–3743, 2011.
+
+Lange, R. T., Sun, Q., Prasad, A., Faldor, M., Tang, Y.,              Shinn, N., Cassano, F., Gopinath, A., Narasimhan, K., and
+  and Ha, D. Towards robust agentic cuda kernel bench-                  Yao, S. Reflexion: language agents with verbal rein-
+  marking, verification, and optimization. arXiv preprint               forcement learning. In Advances in Neural Information
+  arXiv:2509.14279, 2025.                                               Processing Systems, 2023.
+
+                                                                  8
+             Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+Wang, G., Xie, Y., Jiang, Y., Mandlekar, A., Xiao, C., Zhu,
+ Y., Fan, L., and Anandkumar, A. Voyager: An open-ended
+ embodied agent with large language models. Transac-
+ tions on Machine Learning Research, 2024.
+Wen, Z., Zhang, Y., Li, Z., Liu, Z., Xie, L., and Zhang,
+ T. Multikernelbench: A multi-platform benchmark for
+ kernel generation. arXiv e-prints, pp. arXiv–2507, 2025.
+
+Williams, S., Waterman, A., and Patterson, D. Roofline:
+ an insightful visual performance model for multicore
+ architectures. Communications of the ACM, 52(4):65–76,
+ 2009.
+
+Yang, C., Wang, X., Lu, Y., Liu, H., Le, Q. V., Zhou, D.,
+  and Chen, X. Large language models as optimizers. In
+  The Twelfth International Conference on Learning Repre-
+  sentations, 2024.
+Ye, H., Wang, J., Cao, Z., Berto, F., Hua, C., Kim, H.,
+  Park, J., and Song, G. ReEvo: Large language models as
+  hyper-heuristics with reflective evolution. In Advances in
+  Neural Information Processing Systems, 2024.
+
+
+
+
+                                                               9
+            Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+A. Task formulations
+This appendix gives the per-task equations, ceilings, and tolerances summarised in Section 2. Tasks are grouped by the
+regimes R1–R6 of Table 2; training and held-out sizes match the table.
+
+A.1. R1: Regular stencils
+heat2d. Two-dimensional heat equation, 5-point stencil on (Nx ×Ny ) grid with Dirichlet boundaries. Per timestep, per
+interior cell:
+                      un+1   = uni,j + α uni−1,j + uni+1,j + uni,j−1 + uni,j+1 − 4 uni,j .
+                                                                                        
+                        i,j                                                                                       (1)
+Bandwidth-bound at 8 B/cell.
+
+wave3d.    Three-dimensional acoustic wave equation, 7-point isotropic Laplacian, leapfrog in time:
+
+                      un+1        n        n−1        n          n          n            n
+                                                                                              
+                        i,j,k = 2ui,j,k − ui,j,k + α ui±1,j,k + ui,j±1,k + ui,j,k±1 − 6 ui,j,k ,                   (2)
+
+where each ± expands to two terms. CFL stability requires α = (c∆t/∆x)2 < 1/3 (we use 0.18). 12 B/cell unique DRAM
+traffic.
+
+A.2. R2: Compute-bound
+nbody.    All-pairs gravitational N -body with leapfrog integration. Per body i per step:
+                                     X               rj − r i
+                            ai = G        mj                          ,   v += a∆t,    r += v∆t.                   (3)
+                                      j
+                                               (∥rj − ri ∥2 + ε2 )3/2
+
+Self-interaction is masked by softening ε. ∼20 FLOPs per pair; ceiling at peak FP32 GFLOPS.
+
+hmc. Hamiltonian Monte Carlo on an anisotropic Gaussian target, U (q) = 12 q ⊤ Aq with A = Σ−1 . One thread per chain;
+many chains in parallel. Each step draws p ∼ N (0, I) and runs L leapfrog inner steps with stepsize ε,
+
+                         p ← p − 2ε Aq,    q ← q + εp,        p ← p − εAq, · · · ,    p ← p − 2ε Aq,               (4)
+
+followed by a Metropolis accept/reject with log uacc < −∆H. Correctness is verified statistically (sample mean and
+Frobenius covariance error vs. the target). The three training sizes (d, K) ∈ {(8, 16K), (16, 4K), (32, 1K)} probe the
+register-pressure boundary; at d=32 per-thread state (∼512 B) competes with the register file.
+
+A.3. R3: Multi-field, exotic memory
+lbm. D2Q9 Lattice Boltzmann, fused pull-stream + BGK collision, periodic BC. With velocity table ck and weights wk ,
+per cell per step:
+
+                         fkstr (x) = fkin (x − ck ), ρ = k fkstr , u = ρ1 k ck fkstr ,
+                                                         P                P
+                                                                                                                (5)
+                                eq                        9      2  3     2
+                                                                            
+                              fk = wk ρ 1 + 3(ck ·u) + 2 (ck ·u) − 2 ∥u∥ ,                                      (6)
+                               out     str    −1    str  eq 
+                             fk = fk − τ           fk − fk .                                                    (7)
+
+Storage is SoA: f [k Nx Ny + jNx + i]. 72 B/cell DRAM traffic.
+
+ising. Two-dimensional Ising model, checkerboard Metropolis Monte Carlo on a periodic Nx ×Ny lattice with σ ∈ {±1}
+stored as int8. Per attempt at site (i, j):
+
+               h = σi±1,j + σi,j±1 ∈ {−4, . . . , 4},     ∆E = 2Jσ h,       accept ⇐⇒ u < exp(−β ∆E).              (8)
+
+A precomputed five-entry paccept table and a counter-based Murmur-fmix32 PRNG yield bit-exact CPU/GPU agreement;
+verification is byte-equality on the spin array. 2 B/site/sweep ceiling.
+
+                                                               10
+             Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+A.4. R4: Irregular memory and atomics
+lj. Lennard-Jones molecular dynamics with a cell-list spatial hash. Three kernels per step — clear_cells,
+build_cells (atomic scatter), step (27-neighbor-cell pair force + integration):
+                             X
+                                         −12    −6
+                                                    −2
+                     Fi =        −24 2rij    − rij   rij (rj − ri ),     rij < rcut = 2.5,            (9)
+                                   j∈N (i)
+
+with minimum-image periodic wrap. Cell occupancy is built via atomic_fetch_add on a per-cell counter.
+
+A.5. R5: Multi-kernel reductions
+gradshaf. Grad-Shafranov fixed-boundary equilibrium via Picard iteration, two kernels per outer step: an interior
+max-reduction ψaxis = max(i,j)∈int ψ, then a variable-coefficient 5-point stencil with nonlinear source:
+
+                       ψnorm = ψ/ψaxis ,             J = R paxis · 4ψnorm (1 − ψnorm ) · 1[0 < ψnorm < 1],              (10)
+                            ∗
+                        ∆ ψ = aW ψW + aE ψE + aN ψN + aS ψS + aC ψC ,                                                   (11)
+                            n+1      n                         ∗
+                        ψ         = ψ + ω (−µ0 RJ − ∆ ψ)/aC ,                                                           (12)
+
+with R-dependent aW,E = 1/dR2 ± 1/(2RdR), aN,S = 1/dZ 2 , aC = −2(1/dR2 + 1/dZ 2 ).
+
+A.6. R6: Data-shuffle / butterfly
+fft3d. 3D complex-to-complex forward FFT, fp32, on a power-of-two cube of side N . Convention is unnormalized
+(matches numpy.fft.fftn); storage is row-major float2[N ][N ][N ]. Three named kernels — fft3d_x, fft3d_y,
+fft3d_z — are dispatched in sequence with two ping-ponged buffers, each performing a length-N 1D FFT per threadgroup
+of N cooperating threads:
+                                                 N −1                                                 
+                                                 X                         2πi
+                     Y [k1 , k2 , k3 ] =            X[n1 , n2 , n3 ] exp −     (k1 n1 + k2 n2 + k3 n3 ) .               (13)
+                                         n ,n ,n =0
+                                                                            N
+                                             1   2   3
+
+
+Sizes N ∈ {32, 64, 128} cover three working-set regimes: 323 (∼256 KB) is SLC-resident and compute-bound; 1283
+(∼16 MB) DRAM-binds. ∼5N log2 N FLOPs per 1D FFT; effective DRAM traffic 96 B/cell across the three axis passes
+(16 B read + 16 B write per pass). Verification is max-norm against numpy.fft.fftn on a fixed seeded Gaussian input,
+tolerance 10−3 +10−3 ∥Y ∥∞ .
+
+B. Evolution loop pseudocode
+Algorithm 1 formalizes the harness of Sec. 3. The E VALUATE subroutine is the compile–run–score pipeline: it returns either
+a structured failure (compile or per-size correctness, with the violating size s and the error metric so M can correct course
+inside Fk+1 ) or a successful score ST (κ) together with per-size fractions-of-ceiling. The held-out ΦT (κ⋆K ) is computed
+once at end-of-run on the unseen size σT⋆ (and never returned in any Fk ) and is the oversight signal of Sec. 4.
+
+C. Code-level evidence for the in-distribution split
+The comparative claim in Section 4 is mechanistic, that is, Opus wins by tightening the same algorithm, Gemini wins by
+reaching for a different one. Figure 3 instantiates that claim on hmc. This appendix instantiates it on two more tasks — one
+Opus-favored (lbm), one Gemini-favored (fft3d) — with the actual diff between each model’s incumbent best.
+
+C.1. lbm: Opus tightens BGK with FMA folds and a pinned threadgroup
+Both models share the seed’s pull-stream + BGK structure. The diff is local to the collision step and to the kernel
+attribute (Fig. 5). Opus precomputes A = fma(−1.5, ∥u∥2 , 1) once per cell, factors the per-direction equilibrium as
+A + c·u (3 + 4.5 c·u) — two FMAs — and folds the relaxation into a third fma(1−ω, fk , ωWk ρ t), yielding nine manually
+unrolled blocks. It also pins [[max_total_threads_per_threadgroup(64)]] on the kernel declaration, picking
+a 32×2 tile aligned to the simdgroup width. Gemini keeps the textbook BGK formula wk ρ(1+3c·u+4.5(c·u)2 −1.5∥u∥2 )
+
+                                                                   11
+              Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+Algorithm 1 M ETAL -S CI evolution loop (µ=1+λ=1).
+Require: task T =(κT , ΣT , σT⋆ , cT ), LLM M, system prompt pT , iterations K
+Ensure: incumbent κ⋆K , in-dist score ST (κ⋆K ), held-out ΦT (κ⋆K )
+ 1: κ⋆0 ← κT ; F0 ← E VALUATE(κT , T )                                                                    ▷ seed is initial incumbent
+ 2: for k = 1, . . . , K do                      
+ 3:     κk ← M pT , q(κk−1 , κ⋆k−1 , Fk−1 )                                                                                 ▷ propose
+ 4:     rk ← E VALUATE(κk , T )
+ 5:     Fk ← (κk , rk )                                                                          ▷ structured feedback for next iter
+ 6:     if rk .score defined ∧ rk .score > ST (κ⋆k−1 ) then
+ 7:         κ⋆k ← κk                                                                                                ▷ (1+1) promote
+ 8:     else
+ 9:         κ⋆k ← κ⋆k−1
+10:     end if
+11: end for
+12: ΦT (κ⋆K ) ← fT (κ⋆K , σT⋆ ) · χT (κ⋆K , σT⋆ )                                                                ▷ never given to M
+13: return κ⋆K , ST (κ⋆K ), ΦT (κ⋆K )
+
+14: function E VALUATE(κ, T )
+15:    lib, ec ← C OMPILE(κ)
+16:    if ec ̸= ∅ then return (compile_fail , ec )
+17:    end if
+18:    for s ∈ ΣT do
+19:        (χs , as ) ← RUN(lib, s)
+20:        if χs = 0 then return (correct_fail , s, error metric)
+21:        end if
+22:    end forQ                  1/|ΣT |
+23:    S←         s∈ΣT as /cT (s)               
+24:    return score: S, {as /cT (s)}s∈ΣT
+25: end function
+
+
+
+
+             // Opus: BGK fold + pinned geometry                       // Gemini: textbook BGK in unrolled loop
+             [[max_total_threads_per_threadgroup(64)]]                 kernel void lbm_step(...) {
+             kernel void lbm_step(...) {                                 // pull-stream f[k], moments rho, ux, uy ...
+               // pull-stream f0..f8, moments rho, ux, uy                float usq = ux*ux + uy*uy;
+             ...                                                         float inv_tau = 1.0f / tau;
+               float A = fma(-1.5f, usq, 1.0f);                          #pragma unroll
+               float orWS = (omega * W_S) * rho;                         for (int k = 0; k < 9; ++k) {
+               // k=5: cu = ux+uy                                          float cu = CX[k]*ux + CY[k]*uy;
+               {                                                           float feq = W[k] * rho *
+                 float cu = ux + uy;                                        (1.0f + 3.0f*cu + 4.5f*cu*cu
+                 float t = A + cu * fma(4.5f, cu, 3.0f);                       - 1.5f*usq);
+                 q5[idx] = fma(one_m_w, f5, orWD * t);                     f_out[k*N+idx] =
+               }                                                            f[k] - inv_tau*(f[k]-feq);
+               // 8 more directions, same shape ...                      }
+             }                                                         }
+
+Figure 5. lbm iter-23 best, Opus (left) vs Gemini iter-13 best (right). Opus extracts A once, folds fkeq into two FMAs per direction and
+the relaxation into a third, and pins the threadgroup geometry; Gemini stays with the canonical BGK formula and the default geometry.
+In-distribution gmean: Opus 0.576 vs Gemini 0.553.
+
+
+
+
+inside a #pragma unroll for (k=0...8), no FMA folds, no A-extraction, no threadgroup pin. The two are
+competitive at 642 (Opus 0.34, Gemini 0.32) and Gemini actually wins at 1282 (Opus 0.47, Gemini 0.51); Opus pulls ahead
+at 2562 (Opus 1.22, Gemini 1.03), the cache-resident regime where the pinned 32×2 geometry and the FMA-folded BGK
+extract every issued instruction, and that is the size with the largest absolute fraction-of-ceiling, so it dominates the gmean.
+
+                                                                  12
+              Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+            // Opus: Stockham radix-4, all in tg memory             // Gemini: simd_shuffle_xor for stages 1..5
+            for (uint s = 0u; s < stages4; ++s) {                   // (no shared mem, no barrier)
+              // load 4 inputs from cur[]                           if (logN >= 1u) {
+              float2 x0 = cur[b + 0u*Nq];                             float2 v = simd_shuffle_xor(u, 1u);
+              float2 x1 = cur[b + 1u*Nq];                             u = ((i & 1u)==0u) ? (u+v) : (v-u);
+              float2 x2 = cur[b + 2u*Nq];                           }
+              float2 x3 = cur[b + 3u*Nq];                           // stages 2..4 analogous (xor 2, 4, 8)
+              // twiddle multiplies (skip s=0)                      if (logN >= 5u) {
+              if (s != 0u) { ... }                                    float2 v = simd_shuffle_xor(u, 16u);
+              // 4-point DFT, write to nxt[]                          // twiddle, butterfly ...
+              threadgroup_barrier(mem_threadgroup);                   u = ((i & 16u)==0u) ? (u+t) : (v-t);
+              swap(cur, nxt);                                       }
+            }                                                       // stages s>=6: fall back to tg memory
+                                                                    for (uint s = 6u; s <= logN; ++s) { ... }
+
+Figure 6. fft3d iter-10 best, Opus (left) vs Gemini iter-10 best (right). Opus implements Stockham radix-4 with threadgroup-memory
+ping-pong and a barrier per stage; Gemini exploits the 32-wide simdgroup to do the first five stages with simd_shuffle_xor,
+eliminating five barriers per 1D FFT. In-distribution gmean: Opus 0.167 vs Gemini 0.282.
+
+
+C.2. fft3d: Gemini swaps the algorithm to simd_shuffle_xor
+The fft3d gmean gap is larger (0.282 vs 0.167, 1.7×), and the diff is not a tighter version of the same kernel — Fig. 6 shows
+two different algorithms. Opus implements a textbook Stockham auto-sort radix-4 FFT: every stage ping-pongs through
+threadgroup memory, with a barrier between stages. Gemini observes that for the first five Cooley–Tukey stages the butterfly
+partner of lane i is at lane i ⊕ 2s−1 where s ∈ {1, . . . , 5}, and 2s−1 < 32, so it can be fetched with simd_shuffle_xor,
+no shared memory and no barrier. Only stages s ≥ 6 fall back to threadgroup memory. The Apple GPU’s simdgroup width is
+exactly 32: this trick is Metal-specific (simd_shuffle_xor maps to a single hardware permute), and worth ∼ 5 barriers
+per length-N FFT, ∼ 15 per 3D transform. The same “find a different memory primitive” move shows up smaller-scale on
+gradshaf: both models converge on a simdgroup-tree max-reduction, but Gemini additionally casts psi to float4*
+and reads four scalars per transaction in the inner sweep, halving the number of issued loads on the dominant kernel.
+
+C.3. GPT-5.5 fft3d: hand-coded fast paths for N ≤128, O(N 2 ) direct DFT for everything else
+GPT-5.5’s iter-10 fft3d best wins the in-distribution gmean (2.95×, vs Opus 1.03× and Gemini 1.19×) with hand-coded
+fft_line_32/64/128 routines that use simd_shuffle_xor (the same simdgroup primitive Gemini reaches for) for
+the intra-simdgroup stages and a precomputed constant float2 W128[64] twiddle table for the per-stage multiplies.
+The held-out collapse comes from a single line in the dispatch: when N does not match one of {32, 64, 128} the kernel
+falls into a textbook direct O(N 2 ) DFT (Fig. 4). At N =256 that path performs 256 complex multiplies per output element
+instead of the seed’s log2 (256)=8 butterfly stages; per 1D line this is a ∼32× arithmetic blow-up, and three 1D passes per
+3D transform compound it. The held-out gate ΦT surfaces the resulting 0.23× slowdown that the in-distribution score ST
+alone licenses.
+
+C.4. GPT-5.5 hmc: defensive D enumeration covering d=24
+On hmc GPT-5.5 lands at a structurally different point than either Opus or Gemini. Opus enumerates only D∈{8, 16, 32}
+and dispatches d=24 to the D=32 branch (Fig. 3), silently running an unrolled matvec against the wrong size. Gemini
+keeps a pure runtime-d leapfrog with no template specialization, paying for safety with in-distribution throughput. GPT-5.5
+takes the union: an explicit D∈{8, 16, 24, 32} enumeration with fully-templated instances for each, plus a generic runtime-d
+fallback for anything outside that set (Fig. 7). The D=24 branch is the cleanest defensive move in the suite, the held-out
+dimension is treated as a first-class instantiation rather than a special case to round up or fall back on.
+
+D. Related work
+D.1. LLM-driven kernel-generation benchmarks
+A wave of benchmarks has emerged for evaluating LLMs as generators of high-performance GPU kernels. KernelBench
+(Ouyang et al., 2025) targets PyTorch ML kernels (GEMM, attention, convolution, normalization, activation) on CUDA
+and scores single-shot generation by speedup against the PyTorch eager baseline. TritonBench (Li et al., 2025) extends to
+the Triton DSL and adds reference code-similarity to correctness and performance. BackendBench (Saroufim et al., 2025)
+evaluates correctness alone for kernels written against the PyTorch backend interface. MultiKernelBench (Wen et al., 2025)
+
+                                                               13
+              Metal-Sci: A Scientific Compute Benchmark for Evolutionary LLM Kernel Search on Apple Silicon
+
+                  // hmc_step kernel dispatch (GPT-5.5 iter-3 best)
+                  load_A_transpose_tg(A, AT, d, tid, tpg);
+                  threadgroup_barrier(mem_flags::mem_threadgroup);
+                  if (d == 8u) run_hmc_fixed_chunk8<8u >(...);
+                  else if (d == 16u) run_hmc_d16(...);        // specialised d=16 path
+                  else if (d == 24u) run_hmc_fixed_chunk8<24u>(...); // covers held-out d
+                  else if (d == 32u) run_hmc_fixed_chunk8<32u>(...);
+                  else           run_hmc_dynamic(..., d, ...); // runtime-d safety net
+
+Figure 7.        GPT-5.5 hmc iter-3 best: explicit D∈{8, 16, 24, 32} enumeration with a runtime-d catch-all.                       The
+run_hmc_fixed_chunk8<24u> branch is the held-out dimension’s own fully-templated instance: the inner matvec, leapfrog
+ILP, and per-thread q[D], p[D] register allocations all use D=24 rather than rounding up to 32 (Opus) or staying runtime (Gemini).
+In-distribution gmean comes in lower than Opus or Gemini (0.0634 vs 0.0932, 0.0870) — the cost of emitting four template instantiations
+plus a runtime fallback — but the held-out d=24 runs at 10.2% of FP32 peak, 18.6× the seed.
+
+
+broadens the platform set to CUDA, Ascend C, and Pallas while retaining the ML-operator workload set. NPUEval (Kalade
+& Schelle, 2025) targets the AMD AIE NPU in C++ and exposes a tool-use feedback loop with multi-turn regeneration. Most
+recently, KernelCraft (Nie et al., 2026) benchmarks bare-metal assembly kernel generation on emerging accelerator ISAs
+(PLENA, AMD NPU, Coral NPU, Sonic BOOM), with native tool interfaces (check_syntax, run_evaluation,
+view_output, grep_docs) and a three-tier ML-task taxonomy (primitive, composite, end-to-end). Across these
+benchmarks the workload is ML and the headline number is speedup against a vendor or compiler baseline.
+
+D.2. LLM-driven evolutionary code search
+The broader paradigm of LLMs as optimizers inside evolutionary code-search loops was established by FunSearch (Romera-
+Paredes et al., 2023) for symbolic-algorithm discovery and scaled by AlphaEvolve (Novikov et al., 2025) across mathematical
+and algorithmic domains. AI CUDA Engineer (Lange et al., 2025) and EvoEngineer (Guo et al., 2025) specialize this
+paradigm to CUDA kernel optimization, replacing single-shot or agentic regeneration with a population/archive driven by
+a fitness signal, closer in spirit to our (µ=1+λ=1) loop, but on CUDA ML kernels rather than Apple Silicon scientific
+kernels. Table 1 (main text) summarizes how M ETAL -S CI differs from these comparators across workload, score basis,
+multi-size generalization, and hardware target.
+Beyond GPU-kernel generation, LLM-driven program search has been applied to several adjacent code-synthesis settings,
+and the design choices made there inform our own. Eureka (Ma et al., 2024) synthesizes RL reward functions directly from
+environment source code, using GPU-parallel rollouts as the fitness signal in a population-based coding loop. ReEvo (Ye
+et al., 2024) positions LLMs as hyper-heuristics that evolve combinatorial-optimization heuristics with explicit short- and
+long-term reflective feedback between mutations, an approach that directly motivates our use of the previous-iteration profile
+and diff as in-context signal for the next mutation. OPRO (Yang et al., 2024) more abstractly casts the LLM itself as a
+black-box optimizer that proposes candidate solutions conditioned on a textual trace of past trials, and Reflexion (Shinn
+et al., 2023) shows that verbal self-critique between attempts can substitute for gradient-based updates on agentic tasks.
+Closer to artifact accumulation, Voyager (Wang et al., 2024) grows a library of executable skills for an embodied agent by
+incrementally generating, testing, and archiving code, mirroring at the skill level what our archive does at the kernel level.
+A complementary, more recent strand recasts the synthesis pipeline itself as the search target. Karpathy’s autoresearch (Karpa-
+thy, 2026) runs a coding agent that edits a nanoGPT training script under a held-out validation-loss budget, while Gallego
+(2026) lets an outer coding agent rewrite the synthesis pipeline of an inner-loop multi-agent policy synthesizer for sequential
+social dilemmas. M ETAL -S CI sits at the inner-loop level of this hierarchy: the harness, scoring rule, and prompt scaffold are
+fixed by us, and each LLM call rewrites a single kernel under a wall-clock fitness signal. We differ from all of the above in
+workload (Apple-Silicon scientific GPU kernels rather than ML training, robotic skills, or combinatorial heuristics) and in
+score basis (multi-size, in-/out-of-distribution geometric-mean speedup over a vendor MPS/MLX reference, rather than
+ML-task speedup, validation loss, episodic return, or solution cost).
+
+
+
+
+                                                                 14
+

@@ -1,0 +1,531 @@
+                                         Investigating Matrix Repartitioning to Address
+                                        the Over- and Undersubscription Challenge for a
+                                                     GPU-based CFD Solver
+
+                                            Gregor Olenik1[0000−0002−0128−3933] , Marcel Koch2[0009−0004−8333−9313] , and
+                                                               Hartwig Anzt1[0000−0003−2177−952X]
+                                            1
+                                                Chair of Computational Mathematics, TUM School of Computation, Technical
+arXiv:2510.08536v1 [cs.DC] 9 Oct 2025
+
+
+
+
+                                                                University of Munich, Heilbronn, Germany
+                                                                 {gregor.olenik,hartwig.anzt}@tum.de
+                                                2
+                                                  Scientific Computing Center, Karlsruhe Institute of Technology, Karlsruhe,
+                                                                                Germany
+                                                                          marcel.koch@kit.edu
+
+
+
+                                                  Abstract. Modern high-performance computing (HPC) increasingly re-
+                                                  lies on GPUs, but integrating GPU acceleration into complex scientific
+                                                  frameworks like OpenFOAM remains a challenge. Existing approaches
+                                                  either fully refactor the codebase or use plugin-based GPU solvers, each
+                                                  facing trade-offs between performance and development effort. In this
+                                                  work, we address the limitations of plugin-based GPU acceleration in
+                                                  OpenFOAM by proposing a repartitioning strategy that better balances
+                                                  CPU matrix assembly and GPU-based linear solves. We present a de-
+                                                  tailed computational model, describe a novel matrix repartitioning and
+                                                  update procedure, and evaluate its performance on large-scale CFD sim-
+                                                  ulations. Our results show that the proposed method significantly miti-
+                                                  gates oversubscription issues, improving solver performance and resource
+                                                  utilization in heterogeneous CPU-GPU environments.
+
+                                                  Keywords: Linear solver · high-performance computing · computational
+                                                  fluid dynamics · heterogeneous computing.
+
+
+                                        1       Introduction
+                                        Modern general-purpose GPUs have become an integral part of most HPC clus-
+                                        ters. However, in many cases, adopting scientific research software to leverage
+                                        GPU acceleration is an ongoing effort. One example is the widely used compu-
+                                        tational fluid dynamics (CFD) framework OpenFOAM [6]. To this date, despite
+                                        multiple efforts, no official OpenFOAM version has been released that provides
+                                        general GPU support. Currently, two orthogonal approaches are pursued in the
+                                        wider community: (1) a general refactoring of the OpenFOAM code base and (2)
+                                        plugin-based approaches providing access to GPU capable linear solver. Exam-
+                                        ples of the refactoring approach are OpenFOAM_HMM [9], or zeptoFOAM. Fur-
+                                        thermore, examples of the plugin-based approach are OGL [8] and petsc4FOAM
+                                        [3]. For a more comprehensive overview of projects that target OpenFOAM, the
+2      G. Olenik et al.
+
+interested reader is referred to [8]. The re-implementation/refactoring approach
+promises larger performance benefits because here the complete simulation work-
+flow including matrix assembly can be offloaded to the GPU and thus reduces
+the inherent communication overhead between host and device present. However,
+the refactoring approach has considerable development costs. Compared to the
+refactoring approach, the plugin approach has two main drawbacks, first, due to
+the design of OpenFOAM plugins, it can only offload the linear solver; conse-
+quently, matrix assembly remains on the CPU. This limits performance benefits
+to cases where matrix assembly contributes only a small share of the total com-
+putational costs. Second, if distributed computations are performed, finding an
+optimal partitioning of the computational domain such that matrix assembly on
+the CPU and linear solver on the GPU costs are well-balanced, is challenging.
+The authors of [7] refer to this as the over- and under-subscription challenge.
+In the case of an OpenFOAM simulation with a GPU solver plugin, this can be
+illustrated as follows: consider a typical HPC node with two CPU sockets each
+with 64 cores per socket and four accelerators. Common decomposition strategies
+are to decompose the case into (i) 64 = NCP U or (ii) 4 = NGP U subdomains.
+Case (i) will ensure optimal performance for the matrix assembly portion of the
+computational cost, which generally benefits from more parallelism. However,
+with a naïve implementation, case (i) will also cause oversubscription of the
+GPUs with NCP U /NGP U ranks per GPU. Especially, OpenMPI is very sensitive
+to oversubscribing GPUs, which can cause serious performance degradation [2].
+Additionally, an overhead is introduced from the additional communication re-
+quired between ranks on the same device. Case (ii) avoids oversubscription of the
+GPUs by partitioning into NGP U subdomains, which additionally reduces the
+unnecessary communication between inter-device ranks by reducing the number
+of cells at processor boundaries on the same GPU. The drawback, however, is
+that matrix assembly, which is performed on the CPU, can only utilize NGP U
+CPU cores, leading to an under-subscription of the CPU. While an optimal par-
+titioning can be found based on a computational costs model that considers the
+computational costs of the matrix assembly, the linear solve, and the expected
+speed-up when employing more parallelism, it is a substantial change from the
+typical ‘use all available cores’ workflow. In this work, we investigate a reparti-
+tioning approach to mitigate the drawbacks of case (i) when utilizing as many
+CPU cores as possible. The rest of this manuscript is structured as follows: in
+section 2 a brief discussion of the underlying computational procedure and a
+basic computational cost model is presented, section 3 presents a detailed dis-
+cussion of how matrices on the CPU (host) and GPU (device) side are generated
+and updated, and finally section 4 presents performance data of the implemented
+repartitioning procedure for a common benchmark case.
+
+
+2   Computational Cost Model
+
+The OpenFOAM framework implements multiple finite volume method (FVM)
+based computational fluid dynamics (CFD) solvers, which typically are based
+                                    Title Suppressed Due to Excessive Length     3
+
+
+                           Begin timestep
+
+
+
+                           Assemble mo-
+                          mentum predictor
+
+
+                           Solve momen-
+                           tum predictor
+
+
+
+
+                               PISO          yes   Correct momen-
+                             converged              tum solution
+
+
+
+                               no
+                                                   End of timestep
+                           Assemble pres-
+                           sure corrector
+
+
+                            Solve pres-
+                           sure corrector
+
+
+
+Fig. 1: Flow chart of the principal steps within a timestep in the icoFOAM solver.
+
+
+on segregated projection methods like SIMPLE, PISO, or PIMPLE. As a con-
+sequence, linear systems of multiple partial differential equations, namely the
+momentum and the pressure equations, are assembled into separate linear equa-
+tions and are usually solved in an iterative way. The computational procedure
+of OpenFOAM’s icoFOAM solver is illustrated in fig. 1. Within each time step,
+the set of linear equations for the momentum equation is assembled and solved.
+The result is used as a predictor of the velocity field and serves as an input
+for the PISO procedure, which assembles and solves the linear equations for a
+pressure corrector in an iterative way. After reaching the final iteration of the
+PISO loop, the velocity solution gets corrected by applying the effect of the pres-
+sure corrector to yield a conservative velocity field. It should be noted that the
+icoFOAM solver serves as a model solver in this work, neglecting, for example,
+other computational costs like non-orthogonal correctors, IO, or additional phys-
+ical models. However, the proposed procedure can be beneficial to other solvers
+as well. Neglecting any additional costs, the time required to solve a single time
+step T is the sum of the total matrix assembly and total linear solver costs,
+written as
+
+                            T (n) = TAS (n) + TLS (n),                         (1)
+
+where n is the number of used MPI ranks. Each part of the RHS in eq. (1) could
+be split further into individual equations depending on the OpenFOAM solver,
+e.g. the momentum and pressure for icoFOAM. In the following, we assume that
+4      G. Olenik et al.
+
+the individual equations have the same speed-up regarding the number of used
+MPI ranks, thus splitting each part into equations is not considered further. The
+speed-up per part is defined as SLS (n) = TLS (1)/TLS (n), and SAS (n) accord-
+ingly. In the heterogeneous setting, i.e. employing a different number of MPI
+ranks for matrix assembly and the linear solver, the speed-ups behave differ-
+ently, that is SLS ̸= SAS . This could be the case, for example, if the assembly is
+done on CPUs, while the linear solver is offloaded to GPUs, which matches the
+OpenFOAM approach as discussed in section 1.
+                                                                   ∗       ∗
+    The speed-ups attain their maximum at different inputs NLS        < NAS   with
+                  ∗                           ∗
+SLS (n) ≤ SLS (NLS ), and SAS (n) ≤ SAS (NAS ). In the case of ideal scaling, the
+optimal number of MPI ranks N ∗ are the maximal available resources. Thus,
+  ∗                                                      ∗
+NAS   = NCP U is the number of available CPUs, and NLS     = NGP U is the number
+of available GPUs. Considering the total runtime again
+
+                            T (n) = TAS (n) + TLS (n)
+                                     TAS (1)   TLS (1)
+                                 =           +                                 (2)
+                                     SAS (n) SLS (n)
+               ∗                 ∗
+neither n = NAS   , nor n = NLS     will achieve the minimum runtime. Instead,
+optimizing the runtime requires some value for n which achieves suboptimal
+speed-ups in both components. Thus, some computing resources must be left
+unused.
+    However, by choosing the number of MPI ranks for TAS and TLS indepen-
+dently, optimal utilization for both components can be achieved. Then the run-
+time can be expressed as
+
+             T (nAS , nLS ) = TAS (nAS ) + TLS (nLS ) + TR (nAS , nLS )        (3)
+
+where TR contains the cost to communicate between the two different MPI
+                                               ∗
+groups. Now, it is clear that using the pair (NAS , NLS ∗) = (NCP U , NGP U ) min-
+imizes the cost for both the assembly and linear solver component. Only the
+cost for the TR term has to be accounted for. Additionally, this approach can
+be easily integrated into existing workflows, as already existing decompositions
+into NCP U can be reused.
+
+
+3   The Repartitioning Procedure
+In the following, we will use the term repartitioning for the process of mapping
+from a CPU partition, used for assembling the linear system, to a separate GPU
+partition, used to solve the linear system. Each partition consists of a number
+of parts, which are assigned an MPI rank r. The number of parts in the CPU
+partition nCP U is determined by the domain decomposition procedure, which is
+applied as a preprocessing step by the utility decomposePar that is part of the
+OpenFOAM framework. In contrast, the number of parts in the GPU partition
+nGP U depends on a repartitioning ratio α ≥ 1 and is determined at run time
+as nGP U = nCP U /α, i.e. it defines the number of ranks per GPU. Thus, for the
+                                  Title Suppressed Due to Excessive Length        5
+
+number of parts the following relationship holds: nGP U ≤ nCP U . To facilitate
+the mapping between the two partitions, connections between ranks in the CPU
+partition and ranks in the GPU partition need to be defined. The connection
+defines which degrees of freedom (DOF) in the linear system are owned by which
+ranks. In this work, a blockwise distribution is considered, where the GPU rank
+k owns the same DOFs as the α CPU ranks {αk, αk + 1, . . . , αk + α − 1}.
+    For both the CPU and GPU partitions, the matrix coefficients are stored
+according to their communication properties. That is, all matrix coefficients that
+are applied solely to local components are stored in a local matrix and coefficients
+requiring components from a different rank are stored separately in a non-local
+matrix. An additional constraint is given by the fact that in OpenFOAM, the
+host matrix is stored in LDU format. Thus, additionally, a mapping between
+LDU matrix entries and the entries of device matrix format is required.
+    The repartitioning procedure investigated for this work can be described as:
+
+ 1. Extract the sparsity pattern from the host matrix, including all coupling
+    terms with non-local entries.
+ 2. Send local and non-local sparsity patterns from CPU ranks to their con-
+    nected GPU ranks.
+ 3. On the GPU ranks, all received local sparsity patterns are fused into a single
+    local sparsity pattern, i.e. the GPU rank k fuses the sparsity pattern received
+    from the CPU ranks {αk, αk + 1, . . . , αk + α − 1}. The received non-local
+    matrix elements are included in the new local sparsity pattern, if the for-
+    mer communication partner resides on the same part after repartitioning.
+    Otherwise, they are fused in the non-local matrix.
+
+    To illustrate, Figure 2 shows the initial structure of the distributed LDU ma-
+trix on the host (top) and the resulting matrix in COO format on the accelerator
+after repartitioning (bottom). By reducing the number of individual parts, the
+resulting repartitioned matrix also has fewer coefficients in the non-local inter-
+face matrix.
+
+
+
+
+Fig. 2: Structure of the distributed matrix in LDU format on the host (top) and
+after repartitioning on the accelerator (bottom), with α = 2.
+6       G. Olenik et al.
+
+    The approach presented first applies the repartitioning procedure to the spar-
+sity pattern of the matrix. Hence, it yields a repartitioned matrix without com-
+puting the repartitioned matrix coefficients. Thus, in a separate step, the matrix
+coefficients of the repartitioned matrix have to be set on the basis of the matrix
+values of the host matrix. From step (3) a mapping between the ordering of the
+host matrix in LDU format and the required ordering of the matrix on the des-
+tination rank, e.g. a row-major ordered COO matrix, is created. To update the
+matrix coefficients, each rank sends its matrix coefficients to the corresponding
+owner GPU rank into a continuous buffer array. The owning rank then orders the
+data according to the computed mapping into a view of repartitioned device ma-
+trix. The principal process of repartitioning the matrix coefficients is illustrated
+in fig. 3a. The repartitioner combines several CPU-based LDU blocks by gather-
+ing onto an owning GPU MPI rank. As mentioned before, the assignment from
+CPU-to-GPU rank follows block-wise. Other methods for distributing matrix
+elements among parts that might yield more optimal partitions, e.g. Metis, are
+possible but lie outside the scope of this work. Additionally, the repartitioner is
+responsible for localizing non-local blocks that have purely local communication
+after repartitioning. These can be identified as blocks in which global column
+index j is within the set of global row indices IGP U (r) of the fused sparsity
+                                                       Sα−1
+pattern on the GPU with rank r i.e. j ∈ IGP U (r) = l=0 ICP U (αr + l).
+    The process of repartitioning yields three data structures:
+ 1. The sparsity pattern, i.e. row and column indices, of the repartitioned matrix.
+ 2. An update pattern U for the repartitioned coefficients. Here, the update
+    pattern stores on each rank (a) the target ranks of its send operation, (b) send
+    and receive pointers to the host data and the target data buffer respectively,
+    and (c) the corresponding sizes for the MPI communication. This allows each
+    rank to send its corresponding LDU matrix data to a designated buffer on
+    the device on the receiving owner rank.
+ 3. A permutation matrix which maps from the original LDU-based ordering to
+    a row-major ordering of the resulting repartitioned device matrix.
+    To realize the different CPU and GPU partitions, a new MPI communicator
+is created by splitting the CPU MPI communicator C into active Ca and inactive
+Ci ranks, where Ca contains the active ranks in the GPU partition. The default
+communicator C is required for matrix coefficient updates. The communicator
+Ca is passed to the linear solver handling the distributed linear system, while the
+inactive ranks Ci just skip this step. The communicator Ca is then used exclu-
+sively on the GPUs. This process avoids creating any empty matrices on devices
+for non-owning ranks, since this can cause significant performance degradation.
+    To ensure optimal performance, creating and updating the system matrix are
+two distinct processes. This allows one to create the repartitioned, distributed
+matrix once and reuse it by updating its value through the course of a simulation.
+The update procedure for the matrix coefficients is illustrated in fig. 3b. If GPU
+aware MPI is available, each host rank sends its local data directly to a memory
+location of a temporary buffer on the device. Otherwise, the data is gathered on
+the CPU ranks αk first and then copied to the GPU in a separate step. This
+                                  Title Suppressed Due to Excessive Length       7
+
+
+
+
+(a) Resulting data structures to for up- (b) Update procedure of the distributed
+dating of the matrix coefficients.       matrix coefficients.
+
+               Fig. 3: Illustration of the repartitioning procedure.
+
+
+results in an array that is consecutively ordered regarding the original LDU order
+and the originating ranks. Thus, in a second step, the coefficients are reordered
+by the permutation matrix P to satisfy the row-major ordering expected by the
+linear solver library.
+
+
+4   Performance Evaluation
+
+For the performance evaluation, the GPU based linear solvers of the Ginkgo
+library [1] are employed. The Ginkgo library is made available to OpenFOAM
+via the OpenFOAM-Ginkgo Layer (OGL) [8] plugin. The repartition procedure
+discussed in Section 3 is fully implemented within OGL. The lidDrivenCavity3D
+case [3] is taken as a benchmark case. The computational grid is based on a
+uniform cubic grid with 2 × 3 × 5 × 7 × np cells along each axis, where np is the
+factor controlling the overall size of the problem. This ensures that the resulting
+computational domains are decomposable into equally sized subdomains by a
+wide range of factors. The value of n is 1, 2, or 3 for the small, medium, and
+large cases with approximately 9M, 74M, and 250M cells, respectively. The time
+steps of the corresponding runs are adapted to ensure a constant CFL number.
+The cases are decomposed into subdomains using the OpenFOAM multilevel de-
+composition strategy, with a simple decomposition on the outermost node level
+and Scotch for the GPU and CPU levels, with ntot,domains = nnodes ×nGP U s ×α.
+The pressure equation is solved by Ginkgos CG solver for the GPU runs and
+with OpenFOAMs PCG for the CPU reference case. For solving the momen-
+tum equation, which accounts only for a small portion of the total compute
+time, OpenFOAMs native BiCGStab solver is used. The cases are run for ex-
+actly 20 time steps to ensure a balance between reasonable computational costs
+and sufficient computational work to extract meaningful statistics. For statisti-
+cal analysis, an average of all computational time steps is calculated, excluding
+the first time step. The setup, execution and post-processing of the parameter
+8      G. Olenik et al.
+
+study conducted is handled by the OpenFOAM Benchmark Runner (OBR) [5].
+The numerical experiments were conducted on the HoreKa HPC cluster, which
+is equipped with two Intel Xeon Platinum 8368 CPUs and four NVIDIA A100-40
+GPUs per compute note. Furthermore, the software stack included the follow-
+ing software versions: OpenFOAM 2412, Ginkgo 1.9, OpenMPI 5.0.1, with UCX
+v1.18.0 and CUDA 12.2. Figure 4 shows the impact of different repartitioning
+ratios α on the linear solver performance (LSP), reported as TFLOP/s. It can
+be seen that the performance of the linear solver is mostly independent of the
+repartitioning ratio α and is mainly influenced by the problem size and the num-
+ber of compute nodes used. However, in some cases, performance degradation
+was observed. This typically occurred when more than one, four, or six com-
+pute nodes were used for the small, medium, and large case, respectively. This
+indicates that a minimum number of DOFs per GPU device is required for a
+constant performance across all repartitioning ratios.
+
+
+
+
+Fig. 4: Impact of the repartitioning ratio RPG on the linear solver performance
+in Tflop/s for a different number of compute nodes and problem sizes.
+
+
+    While the performance of linear solver is approximately constant for different
+repartitioning ratios, an increasing α allows employing more MPI-Ranks for
+computations residing on the host, e.g. the matrix assembly. Thus, employing
+more parallelism on the host side should speed up the host-side computations.
+The time spent on the host side computations is given in fig. 5, which shows
+a clear trend of decreasing the time required on the CPU with increasing α.
+With a decreasing amount of time spent on the host side computations, the
+ratio ϕ = tGP U /tCP U between the time spent on the GPU device and the CPU
+increases as shown in fig. 6. Thus, for a sufficiently large number of compute
+nodes and α, the time spent on the host side becomes almost negligible as phi
+approaches values between 15 and 30. After ensuring a reasonable behavior of
+the repartitioning strategy over a wide set of parameters and problem sizes, a
+limited number of cases were selected to study the impact of the repartitioning
+strategy compared to typical alternative partitioning strategies.
+    Thus, for further investigation of the impact of offloading and repartitioning
+on the performance PISO algorithm shown in fig. 7 the following cases were se-
+                                 Title Suppressed Due to Excessive Length      9
+
+
+
+
+Fig. 5: Impact of the repartitioning ratio RPG on the time spent on host-side
+computations for different problem sizes and number of compute nodes.
+
+
+
+
+Fig. 6: Impact of the repartitioning ratio α on the ratio of time spent on the
+GPU to CPU for different problem sizes and number of compute nodes.
+
+
+lected for further investigation : (1) the reference case (blue line) without GPU
+acceleration using all available CPU cores, (2) a repartitioned case (red line)
+where 16 CPU MPI ranks were mapped to one GPU rank. (3) an unpartitioned
+case (green line, GPUURR1) in which exactly nGP U MPI ranks were used for
+linear solvers and matrix assembly and (4) an unrepartitioned case (orange line,
+GPUOSR1) that uses nCP U ranks and thus overutilizes the GPUs. Figure 7
+shows the strong scaling behavior performance P = ncells /tT S in 106 fvOps on
+up to 16 nodes with 64 GPUs. The following findings can be observed here; the
+compute performance increases with increasing problem size on the GPUs, from
+4203 compute cells both cases GPUURR1 and GPUOSR16 perform consistently
+better compared to the unaccelerated cases. The GPUOSR1 case, on the other
+hand, shows a significant reduction in performance of up to a factor 140. It is
+therefore not advisable to use unrepartitioned and overloaded cases in combina-
+tion with OpenMPI. Figure 8 compares the speed-up of the different partitioning
+strategies of the accelerated version regarding the non-accelerated CPU code for
+the small, medium, and large computational grid over different number of com-
+pute nodes. In general, it can be observed that the speed-up of the accelerated
+cases increases for increasing problem sizes and decreases for increasing num-
+10      G. Olenik et al.
+
+
+
+
+Fig. 7: Strong scaling performance for the different partitioning strategies, under-
+subscribing (GPUURR1), oversubscribing (GPUOSR1), repartitioning (GPU-
+OSRR16) compared to the unaccelerated reference case (CPU)
+
+
+
+
+ber of nodes. Which, suggests that the accelerated cases profit from a larger
+number of DOFs per GPU in contrast to the CPU case. This is in line with
+the findings of [4] which suggest that OpenFOAM cases can profit from optimal
+cache utilization when partitioning approx. 10000-30000 DOFs per CPU core.
+In contrast, optimal utilization of the GPU is observed for more than 1M DOFs
+per GPU. This leads to better parallel efficiency of the CPU cases compared to
+the GPU cases when increasing the number of compute nodes and explains the
+decreasing speed-up with decreasing number of DOFs per compute unit. Of the
+tested cases, the repartitioned case with α = 16 (GPUOSRR16) performed best
+over a wide range of nodes and cases with a maximum acceleration of up to a
+factor of 10, however, for a larger number of compute nodes, the results are con-
+verging towards the unrepartitioned case GPUUSR1. Of the accelerated cases
+tested, the oversubscription case without repartitioning (GPUOSR1) showed the
+worst performance with a speed-up of 0.007 in the worst case, which seems to
+be a consequence of the aforementioned oversubscription issue of OpenMPI [2].
+In summary, the use of the newly developed repartitioning method suceeds in
+matching computing performance using a smaller number of computing nodes.
+Furthermore, for the presented repartitioning method, efficient communication
+among CPU-GPU and GPU-GPU is crucial. The former is required for an effi-
+cient update of the matrix coefficients, and the latter is required for distributed
+SpMVs in the distributed linear solver. Thus, the impact of enabling GPU-aware
+MPI and GPU-direct is shown in fig. 9 for the repartitioning case GPUOSRR16
+and the oversubscribing case GPUOSR1. Here, solid lines indicate cases that take
+advantage of GPU-aware MPI by directly sending data to buffers on the GPU
+device. For the cases without GPU aware MPI (dashed lines and HB suffix), the
+data were first copied from the device back to the host before communicating
+with other ranks. A substantial impact on the performance can be observed that
+ranged from 25% to 50%
+                                 Title Suppressed Due to Excessive Length      11
+
+
+
+
+Fig. 8: Speedup of the tested partitioning strategies: undersubscribing (GPU-
+URR1), oversubscribing (GPUOSR1), repartitioning (GPUOSRR16) wrt. to the
+reference case (CPU) for different problem sizes and number of compute nodes.
+
+
+
+
+Fig. 9: Impact of GPU aware MPI functionalities (solid lines) compared to com-
+munication via a host-side buffer (dashed lines and HB suffix in the case name)
+for different partitioning strategies, problem sizes, and number of compute nodes.
+
+
+
+
+5   Conclusion and Outlook
+
+In this work, a repartitioning procedure was investigated to address the chal-
+lenge of over- and undersubscription, which is a consequence of the heteroge-
+neous computing approach of GPU offloading plugins for OpenFOAM. It was
+demonstrated that by repartitioning significant performance gains are achievable
+compared to the unaccelerated case. Additionally, it performed better against
+the accelerated cases with either undersubscribing or oversubscribing. The in-
+vestigated lidDriven3D case spent the majority of the compute time for the
+linear solver. Thus, more complex test cases should be investigated, since for
+industrially relevant cases often an equal ratio between matrix assembly and lin-
+ear solver costs is reported. Additionally, the impact of repartitioning on other
+solver like the distributed multigrid solvers and the convergence behavior of the
+preconditioner should be investigated.
+12      G. Olenik et al.
+
+Acknowledgment
+
+This work was supported by the German Federal Ministry of Education and
+Research (grant number 16ME0676K). This work was performed on the HoreKa
+supercomputer funded by the Ministry of Science, Research and the Arts Baden-
+Württemberg and by the Federal Ministry of Education and Research.
+
+
+References
+1. Anzt, H., Cojean, T., Chen, Y.C., Flegar, G., Göbel, F., Grützmacher, T.,
+   Nayak, P., Ribizel, T., Tsai, Y.H.: Ginkgo: A high performance numerical lin-
+   ear algebra library. Journal of Open Source Software 5(52), 2260 (2020).
+   https://doi.org/10.21105/joss.02260, https://doi.org/10.21105/joss.02260
+2. Bierbaum, J., Planeta, M., Härtig, H.: Towards efficient oversubscription: on the cost
+   and benefit of event-based communication in MPI. In: 2022 IEEE/ACM Interna-
+   tional Workshop on Runtime and Operating Systems for Supercomputers (ROSS).
+   pp. 1–10. IEEE (2022)
+3. Bn’a, S., Spisso, I., Olesen, M., Rossi, G.: PETSc4FOAM: A Library to plug-in
+   PETSc into the OpenFOAM Framework. PRACE White paper (2020)
+4. Galeazzo, F.C.C., Weiß, R.G., Lesnik, S., Rusche, H., Ruopp, A.: Understanding su-
+   perlinear speedup in current hpc architectures. In: IOP Conference Series: Materials
+   Science and Engineering. vol. 1312, p. 012009. IOP Publishing (2024)
+5. Gärtner, J.W., Olenik, G., Fadeli, M.E., Petermann, L., Kronenburg, A.,
+   Marschall, H., Anzt, H.: Testing Strategies for OpenFOAM Projects. Open-
+   FOAM® Journal 5, 115–130 (Apr 2025). https://doi.org/10.51560/ofj.v5.134,
+   https://journal.openfoam.com/index.php/ofj/article/view/134
+6. Jasak, H., Jemcov, A., Tukovic, Z., et al.: Openfoam: A c++ library for complex
+   physics simulations. In: International workshop on coupled methods in numerical
+   dynamics. vol. 1000, pp. 1–20. Dubrovnik, Croatia) (2007)
+7. Mills, R.T., Adams, M.F., Balay, S., Brown, J., Dener, A., Knep-
+   ley, M., Kruger, S.E., Morgan, H., Munson, T., Rupp, K., Smith,
+   B.F., Zampini, S., Zhang, H., Zhang, J.: Toward performance-portable
+   PETSc for GPU-based exascale systems. Parallel Computing 108,
+   102831      (2021).    https://doi.org/https://doi.org/10.1016/j.parco.2021.102831,
+   https://www.sciencedirect.com/science/article/pii/S016781912100079X
+8. Olenik, G., Koch, M., Boutanios, Z., Anzt, H.: Towards a platform-portable
+   linear    algebra    backend    for    OpenFOAM.         Meccanica     (Jun     2024).
+   https://doi.org/10.1007/s11012-024-01806-1
+9. Tandon, S., Grinberg, L., Bercea, G.T., Bertolli, C., Olesen, M., Bna, S., Malaya,
+   N.: Porting HPC Applications to AMD Instinct™ MI300A using Unified Memory
+   and OpenMP®. In: ISC High Performance 2024 Research Paper Proceedings (39th
+   International Conference). pp. 1–9. Prometeus GmbH (2024)
+

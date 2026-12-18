@@ -1,0 +1,1885 @@
+                                          A shared compilation stack for distributed-memory
+                                                     parallelism in stencil DSLs
+                                                    George Bisbas∗                          Anton Lydike∗                                   Emilien Bauer∗
+                                                 Imperial College London               The University of Edinburgh                   The University of Edinburgh
+                                                     United Kingdom                         United Kingdom                                United Kingdom
+                                                g.bisbas18@imperial.ac.uk                anton.lydike@ed.ac.uk                         emilien.bauer@ed.ac.uk
+
+                                                     Nick Brown∗                             Mathieu Fehr                                Lawrence Mitchell
+                                               The University of Edinburgh             The University of Edinburgh                          United Kingdom
+                                                     United Kingdom                         United Kingdom                                lawrence@wence.uk
+arXiv:2404.02218v2 [cs.DC] 7 Mar 2025
+
+
+
+
+                                                  nick.brown@ed.ac.uk                    mathieu.fehr@ed.ac.uk
+
+                                              Gabriel Rodriguez-Canal                     Maurice Jamieson                                  Paul H. J. Kelly
+                                               The University of Edinburgh             The University of Edinburgh                     Imperial College London
+                                                     United Kingdom                         United Kingdom                                 United Kingdom
+                                                gabriel.rodcanal@ed.ac.uk              maurice.jamieson@ed.ac.uk                        p.kelly@imperial.ac.uk
+
+                                                                        Michel Steuwer                           Tobias Grosser
+                                                                  Technische Universität Berlin              University of Cambridge
+                                                                            Germany                               United Kingdom
+                                                                  michel.steuwer@tu-berline.de             tobias.grosser@cst.cam.ac.uk
+
+                                        Abstract                                                       1    Introduction
+                                        Domain Specific Languages (DSLs) increase programmer           Most DSLs are purposefully designed for specific problem
+                                        productivity and provide high performance. Their targeted      domains, providing focused and specialized language con-
+                                        abstractions allow scientists to express problems at a high    structs tailored to those domains. They capture concepts for
+                                        level, providing rich details that optimizing compilers can    a specific domain, yet a large portion of their code base is
+                                        exploit to target current- and next-generation supercomput-    dedicated to reasoning about generic concepts in HPC. These
+                                        ers. The convenience and performance of DSLs come with         include the generation of directives for shared-memory par-
+                                        significant development and maintenance costs. The siloed      allelism, message-passing communications for distributed-
+                                        design of DSL compilers and the resulting inability to ben-    memory parallelism, vectorization, arithmetic (factorization,
+                                        efit from shared infrastructure cause uncertainties around     sub-expression elimination), and loop optimizations (block-
+                                        longevity and the adoption of DSLs at scale. By tailoring      ing, fusion, fission). These general-purpose optimizations
+                                        the broadly-adopted MLIR compiler framework to HPC, we         are often combined with domain-specific ones. After low-
+                                        bring the same synergies that the machine learning com-        ering away domain-specific knowledge, compiling an inter-
+                                        munity already exploits across their DSLs (e.g. Tensorflow,    mediate representation (IR) to executable code often requires
+                                        PyTorch) to the finite-difference stencil HPC community. We    the DSL library developers to implement standard compiler
+                                        introduce new HPC-specific abstractions for message pass-      passes. Sharing the developed technology between distinct
+                                        ing targeting distributed stencil computations. We demon-      projects is challenging due to integration issues with differ-
+                                        strate the sharing of common components across three dis-      ent programming languages, lack of standardization, and
+                                        tinct HPC stencil-DSL compilers: Devito, PSyclone, and the     maintenance support.
+                                        Open Earth Compiler, showing that our framework generates         MLIR [Lattner et al. 2021] has partially solved this interop-
+                                        high-performance executables based upon a shared compiler      erability problem, especially for deep-learning libraries, by
+                                        ecosystem.                                                     providing an extensible and community-driven unified IR.
+                                                                                                       However, efforts are still needed to bridge the gap between
+                                                                                                       HPC concepts and MLIR. This work aims to address this gap
+                                                                                                       ∗ The first four authors contributed equally.
+
+
+
+
+                                                                                                       This work is licensed under a Creative Commons Attribution 4.0 Interna-
+                                                                                                       tional License.
+                                                                                                                                                 Bisbas, Lydike, Bauer, Brown et al.
+
+
+
+                    evito                   Open Earth Compiler                                                       evito           Open Earth Compiler
+Apps                Medical
+                              Fluid                      Climate                       Climate
+          Seismic
+                            Dynamics
+DSL
+         Symbolic Math                                                      Fortran + Coding Conventions
+
+ IR
+         Stencil Expressions            Stencil IR                           Stencil Data Structures
+
+      Iteration/Expression Tree         Imperative IRs                       Fortran IR
+      (AST)
+                                           SCF       Arith   Memref   GPU        OpenMP         MPI
+         OpenMP       MPI     OpenACC
+
+
+
+Target
+         OpenMP       MPI     OpenACC                CUDA     ROCM            OpenMP      MPI     OpenACC
+
+
+
+(a) Devito, the Open Earth Compiler (OEC), and PSyclone indepen-                                            (b) We combine the optimization and code generation pipelines of
+dently maintain abstractions for stencils and use similar imperative                                        Devito, the Open Earth Compiler, and PSyclone. As a result, optimiza-
+constructs. However, HPC features such as parallelism with MPI (in                                          tion passes can be shared and advanced HPC features are available
+OEC) and GPUs (in PSyclone) are not universal.                                                              to all tools.
+
+Figure 1. Our work enables reuse of HPC and target-specific abstractions across DSL and compiler frameworks and consequently
+offers synergies across DSL communities, while maintaining the community-tailored interfaces of each DSL compiler.
+
+by introducing key HPC abstractions designed for interop-                                                    The paper is organized as follows: section 2 discusses our
+erability with existing MLIR dialects. We utilize xDSL [Fehr                                                 compiler-centric approach, section 3 introduces MLIR for
+et al. 2023], a Python-native clone of the MLIR toolchain to                                                 abstraction sharing, section 4 presents our SSA dialect ab-
+achieve this goal. In this work we focus on explicit finite-                                                 stractions that are the main contributions of this work, sec-
+difference (FD) stencil computations on structured grids.                                                    tion 5 presents a prototype implementation for the stencil
+While FD stencils serve as a meaningful and illustrative exam-                                               DSLs used in this work to validate our contributions, and
+ple to showcase the applicability of the proposed techniques,                                                section 6 evaluates the performance of our final software
+the intention is to contribute to the advancement of HPC                                                     stack. Sections 7 and 8 refer to related work and conclude
+practices more broadly, with the FD stencil computation act-                                                 with future directions.
+ing as a representative case study within a larger ecosystem
+of potential applications. This paper makes the following
+contributions:                                                                                               2     Stencil DSLs with Shared Abstractions
+                                                                                                             We propose a compiler-centric approach where stencil DSLs
+                                                                                                             maximize the sharing of their implementation (e.g. common
+         • A set of HPC-specific compilation components com-                                                 abstractions from their application domains or commonly
+           prising SSA dialects and lowerings between them:                                                  used HPC abstractions) while maintaining the community-
+            – An SSA dialect to facilitate automated domain de-                                              tailored interfaces and workflows that have proven critical
+               composition for distributed-memory execution of                                               to communicate effectively with their domain experts. By
+               stencil kernels via message-passing (section 4.2).                                            compiler-centric we mean that we build and contribute com-
+            – An SSA dialect for message passing as a set of mod-                                            piler infrastructure and leverage capabilities and optimiza-
+               ular operations in a standardized SSA-based IR                                                tions provided by compilation frameworks, such as trans-
+               (section 4.3);                                                                                formation passes, abstractions, performance optimizations,
+         • A prototype implementation of abstraction-sharing                                                 portability, and productivity.
+           compilation stack for two HPC stencil-DSL compilers,                                                 We focus on three DSLs targetting explicit FD stencils on
+           PSyclone and Devito, based on the concepts of SSA                                                 structured meshes, Devito [Luporini et al. 2020], the Open
+           and Region, utilizing the MLIR and xDSL compiler                                                  Earth Compiler [Gysi et al. 2021], and PSyclone [Adams et al.
+           frameworks and extending concepts from the Open                                                   2019].
+           Earth Compiler (section 5).                                                                          FD-stencils computation pattern is an iterative computa-
+         • A performance evaluation demonstrating that our ap-                                               tion update of an element in an 𝑛-dimensional spatial grid
+           proach offers competitive performance for a range                                                 at time 𝑡 as a function of neighboring grid elements (space
+           of FD stencil computations, compared to the exist-                                                dependencies) at previous timesteps 𝑡 − 1, . . . , 𝑡 − 𝑘 (time
+           ing domain-specific compiler stacks, for CPU shared-                                              dependencies). Figure 2 illustrates a 1D-3pt Jaocobi stencil
+           and distributed-memory parallelism, GPUs and FP-                                                  and its flow dependences. Each point is updated using values
+           GAs running at scale on the ARCHER2 and Cirrus                                                    from the previous timestep and the right and left neighbors.
+           supercomputers (section 6).                                                                       Arrows illustrate the flow dependencies. Halo points (grey)
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+are read-only and extend the computational domain by the                        stencil DSL compilers. Specifically, we demonstrate that all
+size of the stencil radius.                                                     three compilers can use a common stencil abstraction to
+                                                                                optimize and generate code for their stencil kernels. Starting
+               T                                                                from this stencil-level abstraction (which is generated from
+                                                                                disparate, domain-specific inputs), the shared infrastructure
+                                                                                translates the common stencil abstractions to stencil kernels
+                                                                                and leverages established SSA-based compiler IRs for loops,
+                                                                                arithmetic, and memory operations. For building a stencil-
+                                                     X
+                                                                                level abstraction we adopt the stencil and GPU IRs in the
+                                                                                form of MLIR dialects1 . These two dialects, introduced in Gysi
+Figure 2. A 1D-3pt Jacobi stencil. Point updates depend on
+                                                                                et al. [2021], are discussed in detail in section 4 where we
+neighbouring values of the previous timestep
+                                                                                expand their features to better support the stencil DSLs stud-
+                                                                                ied here. This was selected as a least-friction way to lower
+   All the prementioned DSLs and their compiler implemen-                       stencil-related concepts to MLIR and LLVM. The Open Earth
+tations are developed as siloed, standalone frameworks with                     Compiler [Gysi et al. 2021] has already successfully targeted
+zero code sharing (fig. 1a). However, despite this lack of code                 the lowering of stencil concepts to the MLIR framework. We
+sharing, all three stencil compilers use similar concepts and                   reuse and extend its infrastructure, and more specifically, its
+transformations for domain-specific and general-purpose                         Stencil IR (fig. 1a), used as the basis for the stencil dialect in
+HPC optimizations. To address this lack of code sharing, we                     this work (refer to section 4.1 for more details).
+propose a novel shared compilation stack for these three                           This lowering process involves a series of passes across
+frameworks (fig. 1b), where domain-specific optimizations                       SSA-based compiler IRs. Additionally, we introduce new IRs
+and HPC concepts are shared. User interfaces differ, but the                    based on the SSA+Regions abstraction (section 3) for lower-
+underlying computational abstractions reason about com-                         ing the stencil dialect IR to distributed memory parallelism
+mon concepts.                                                                   via the Message Passing Interface (MPI) standard. The result
+   Devito offers a DSL and compiler framework to automate                       is a comprehensive lowering stack that automatically gener-
+the FD method and is primarily used in seismic inversion                        ates shared- and distributed-memory and GPU-accelerated
+and medical imaging. The Open Earth Compiler was built                          computations for Devito, the Open Earth Compiler, and PSy-
+for weather and climate models using stencils. Finally, PSy-                    clone.
+clone is designed for weather, climate, and ocean models.
+Devito is an embedded DSL and compiler framework written                        3    Sharing Abstractions through IRs
+in Python. The Open Earth compiler is a domain-specific                         The abstractions transformed by compilers must concretely
+compiler offering a frontend at the stencil specification level,                be realized in code as some IR. IRs that maintain SSA form
+and PSyclone uses Fortran, augmented with specific coding                       [Cytron et al. 1991] have proven particularly useful as their
+conventions to connect with the HPC community.                                  direct encoding of a program’s data flow allows transfor-
+   Nevertheless, all three frameworks eventually arrive at                      mations without requiring complex analyses. Recently, the
+the domain-specific concept of stencil computations. Stencil                    MLIR project [Lattner et al. 2021] demonstrated that adding
+kernels (and sequences thereof) are optimized and translated                    hierarchical structure to SSA-based IRs via nested regions
+into imperative code that runs on HPC machines. Hence,                          facilitates the modeling of higher-level domain-specific con-
+both the domain-specific optimization at the stencil level and                  structs, enabling development of compilers in deep learning
+the code generation for an HPC machine are conceptually                         [Abadi et al. 2015, 2016; Paszke et al. 2019], fully-homomorphic
+similar.                                                                        encryption [Govindarajan and Moses 2020], and hardware
+   We show that these similarities can be exploited to reuse                    design [Eldridge et al. 2021; Majumder and Bondhugula 2024].
+and share the lower-level compilation flow across the three                     This SSA+Regions concept provides a principled way to in-
+frameworks. The key to enabling such reuse is to share ab-                      terface distinct domain-specific IRs, which we adopt as a
+stractions across the stencil DSL compilers. The compiler                       foundational principle in our compiler stack.
+community has embraced the concepts of static single as-                           In our SSA-based IRs, the primary constructs are opera-
+signment (SSA) and nested control flow regions as recom-                        tions, chained by the values they define and use. Each op-
+mended program expression and transformation approaches.                        eration in an SSA-based IR has a name, a list of values it
+The MLIR project [Lattner et al. 2021] has recently demon-                      uses called operands, and may define zero or more values
+strated that these concepts can be instantiated for different                   called results. All values have a name, and following the SSA
+domains (see section 3) and used to provide a principled                        property, each name can be assigned at most once at any
+way to exchange information through different stages of the
+compilation pipeline. We embrace these concepts to design
+a shared compilation flow (fig. 1b) that connects these three                   1 https://mlir.llvm.org/docs/Dialects/
+                                                                                                              Bisbas, Lydike, Bauer, Brown et al.
+
+
+    program location. We model SSA-based IRs using MLIR syn-          clone of MLIR that provides an embedding of SSA and re-
+    tax, both for familiarity and to simplify interoperability with   gions into Python facilitating interoperability with Python-
+    the existing MLIR ecosystem. For example, an addition oper-       based DSLs. Similar to MLIR, xDSL is open-source and pub-
+    ation (arith.add) naturally takes two operands and returns        licly available on GitHub2 . Both frameworks are built on
+    one value. Operations may also carry attributes that encode       the previously introduced concepts of SSA and Region and
+    static information on the operation directly. For instance, the   share the same textual representation to share infrastructure
+    arith.constant operation carries a value attribute, corre-        without tight coupling of code. Users may introduce their
+    sponding to the constant value it returns. Here is an example     own abstractions by defining new dialects specific to their
+    in MLIR syntax (producing the integer value 84 in %res):          application domain. Since most DSLs we are targeting are
+                                                                      written in Python, we start our compilation pipeline from
+1   %0 = "arith.constant"() {value = 42: i32} : () -> (i32)           xDSL and define our custom abstractions there. We develop
+2   %res = "arith.add"(%0, %0) : (i32, i32) -> (i32)                  dialect-specific lowerings from xDSL to existing MLIR di-
+                                                                      alects and then hand off to the MLIR toolchain where we
+       Each value has an associated type, such as the 32-bit inte-    apply further lowerings to target particular hardware.
+    ger type i32 used in the example. For readability, we some-
+    times shorten the syntax of operations by omitting the paren-     4    SSA Compiler Abstractions for HPC
+    theses, the attribute names, or the redundant types. This re-     The memory requirements of computational science prob-
+    sults in the shortened syntax %0 = arith.constant 42: i32         lems in HPC often exceed the capacity of DRAM on a single
+    for the constant operation.                                       platform. Fortunately, many HPC problems lend themselves
+       To represent control flow and to model higher-level ab-        to spatial domain decomposition, allowing for the distribu-
+    stractions, operations can be nested in regions, which are        tion of computational tasks across multiple compute nodes
+    themselves attached to operations. A region contains a control-   within a cluster. Thus, domain decomposition and message-
+    flow graph of blocks, each containing both a list of values       passing abstractions are considered integral parts of HPC.
+    (the block arguments) and a list of operations. Since the ab-        While MLIR provides several dialects that also benefit HPC
+    stractions we introduce in this paper only use regions with a     users, such as omp for OpenMP shared-memory parallelism
+    single block, we will omit the notion of blocks for the rest of   (SMP), gpu for generic GPU programming across NVIDIA
+    the paper, and will use the term region arguments to refer to     and AMD GPUs, and vector for vectorizing computations,
+    the region arguments of the first (single) block in a region.     it does not provide a means to control distributed memory
+    As an example of the structure that regions capture, a for        parallelism (DMP).
+    loop can be expressed as                                             We extend the capabilities of the stencil dialect intro-
+                                                                      duced in Gysi et al. [2021] to target multi-node HPC clusters
+1   scf.for(%lo, %hi, %stride)                                        through a novel, extended version of this dialect (section 4.1).
+2   {                                                                 This dialect captures the geometric decomposition pattern
+3     ^(%i: index):                                                   of where the domain is decomposed into rank-local domains.
+4       ...
+                                                                      The rank-local domains communicate at predefined points
+5   }
+                                                                      in the computation. One of the uses of the dmp dialect is
+                                                                      in the developed lowerings from the existing stencil dialect.
+    This loop iterates from %lo to %hi with a stride of %stride.      While the stencil dialect contains the mathematical abstract
+    Its body is represented as a nested region that takes the loop    representation of the problem, the dmp carries a more con-
+    induction variable %i as a region argument and then contains      crete realization. Although still at a fairly high level from a
+    a list of operations in the block’s body.                         parallelism perspective, we consequently lower to the mpi
+       Sets of operations, types, and attributes related to a com-    dialect, an even lower-level realization of the parallelism and
+    mon abstraction are organized into distinct units called di-      decomposition.
+    alects. For example, the add and constant operations are             Frameworks can represent their stencil computations us-
+    part of the arith dialect that covers arithmetic operations.      ing the stencil dialect, benefiting from common IR and se-
+    On the other hand, integer attributes (42 : i32) and integer      mantics. The dmp dialect is an abstraction for distributed-
+    types (i32) are part of the builtin dialect.                      memory parallel (DMP) operations, such as data exchanges
+       While various compiler frameworks use SSA-based IRs,           through message passing (section 4.2). Through the dmp
+    the introduction and use of regions is more recent and cen-       dialect, frameworks that have expressed their IR in stencil
+    tral in MLIR and xDSL. MLIR is an LLVM subproject that            benefit from automatically decomposing and distributing
+    supports SSA and regions in a performance-focused C++             the computational domain to the MPI ranks that are used
+    compiler framework. It comes with pre-defined abstractions        for the computation. We refer to the data owned by an MPI
+    for arithmetic, structured control flow, memory references,
+    GPUs, and many more. The xDSL project is a Python-native          2 https://github.com/xdslproject/xdsl
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+rank as “rank-local” data. Finally, we introduce an MPI-based                       • stencil.access is an operation that accesses a value
+dialect (section 4.3) that mirrors MPI’s point-to-point and                           from a stencil.temp given the specified offset rela-
+collective communications and serves as a lowering target                             tive to the current position.
+for the dmp dialect. Communications are expressed using                             • stencil.store is an operation that writes values to
+this novel dialect, facilitating the development of codes lever-                      a field on a user-defined range.
+aging message passing. The implementation of stencil, dmp,                          • stencil.load is an operation that takes a field and
+and mpi dialects is open-source and available online.                                 returns its values.
+                                                                                    • stencil.apply is an operation that accepts a sten-
+4.1    A Stencil Dialect                                                              cil function plus parameters and applies this stencil
+The initial implementation of the stencil dialect was intro-                          function to those parameters, generating an output
+duced as part of the Open Earth compiler [Gysi et al. 2021],                          stencil.temp field.
+to represent stencil computations and their sequences by                            • stencil.return is an operation that terminates the
+capturing essential information, including iteration space                            stencil.apply stencil function and writes the results
+bounds and stencil update patterns. This dialect acts as an                           of the stencil operator to the temporary values re-
+intermediate step, helping to close the semantic gap between                          turned by the stencil.apply operation.
+the scientist’s problem description and the concrete imple-                     Listing 1 provides an example of the stencil dialect to com-
+mentation on CPUs and GPUs.                                                     pute a 1-dimensional 3-point Jacobi calculation (see fig. 2).
+   A major benefit of the stencil dialect is that it is problem,                The stencil.load operation loads the values held in a buffer
+domain, and hardware independent, in contrast, for instance,                    (the !field type) into a !temp type, which can be operated
+to other approaches such as Essadki et al. [2023] and Li                        upon, whilst stencil.store stores the resulting values back
+et al. [2024]. For example, Essadki et al. [2023] introduced a                  to a buffer. It was found in Gysi et al. [2021] that working
+cfd MLIR dialect for stencils associated with Computational                     with value semantics enables powerful optimization across
+Fluid Dynamics (CFD) problems, with operations and trans-                       stencil operators, and whilst those are not demonstrated in
+formations focused on this specific problem. Consequently,                      this work, we purposefully keep this design to ease their
+their dialect is tied to one class of DSL rather than provid-                   integration in further work. The stencil.apply operation
+ing the ability to generalize across domains. By contrast, the                  defines the Jacobi stencil computation, which is applied to
+work described in Li et al. [2024] targets the porting of stencil               values passed as operands. Its region represents the com-
+applications to the Sunway SW26010 heterogeneous many-                          putation of individual outputs and runs across the entire
+core processor, with the dialect containing operations influ-                   field, where stencil.access accesses input values with a
+enced by the target machine architecture. Instead, when us-                     relative offset to the current index. For instance, in listing 1,
+ing the stencil dialect from Gysi et al. [2021], a programmer’s                 the direct grid neighbors and the value itself are accessed.
+code is lowered to a general-purpose description of a stencil                   The stencil.return operation then returns the result for
+computation independent of the hardware architectures. A                        the current grid cell.
+major contribution of Gysi et al. [2021] was to demonstrate                        Working with authors of the stencil dialect, we have made
+that this general description of a stencil computation con-                     various enhancements. For instance, in the original dialect,
+tains enough information for subsequent transformations to                      bounds information was encoded as attributes of MLIR oper-
+effectively operate upon when generating optimized HPC                          ations. However, this required additional analysis and trans-
+target executables.                                                             formations in lowering from the logical coordinates of the
+   In this work, we integrated the stencil dialect into the xDSL
+framework and extended the dialect to enable integration                  1       %source = stencil.load(%114) : (!field<[0,128]xf64>)
+with our DMP and MPI abstractions, facilitating support for               2                                    -> !temp<?xf64>
+various lowering targets, including CPUs, GPUs, and FPGAs.                3       %out = stencil.apply(%arg = %source : !temp<?xf64>)
+Due to its general purpose nature, the stencil dialect contains           4                         -> !temp<?xf64> {
+                                                                          5         %l = stencil.access %arg[-1] : f64
+11 operations in total, compared, for instance, to Essadki et al.
+                                                                          6         %c = stencil.access %arg[0] : f64
+[2023], which only contains two. The following list briefly               7         %r = stencil.access %arg[1] : f64
+highlights the most important operations and types in the                 8         // %v = %l + %r - 2.0 * %c
+stencil dialect.                                                          9         stencil.return %v : f64
+                                                                         10       }
+      • stencil.field is a type that represents the memory 11
+        buffer from which stencil input values will be loaded, 12                 stencil.store %out to %target([1]:[127])
+        or to which stencil output values will be stored       13                      : !temp<?xf64> to !field<[0,128]xf64>
+      • stencil.temp is a type which represents stencil val-
+        ues and which the stencil.apply operation operates                      Listing 1. Example MLIR for 1-dimensional 3-point Jacobi
+        over                                                                    stencil.
+                                                                                                    Bisbas, Lydike, Bauer, Brown et al.
+
+
+stencil representation to zero-based memory operation in-           4.2 dmp dialect: An IR for Domain Decomposition
+dexing. To avoid these complexities, we modified the dialect        This section introduces a novel dialect for distributed mem-
+to associate domain bounds information with the values              ory parallelism (DMP), the dmp dialect. dmp is used to ex-
+themselves through their types. This allows any operation           press parallel communication patterns as modular building
+using stencil-related types to access this information directly     blocks that lower computational dialects, such as stencil to
+through their operands. It not only simplifies the existing         an IR for DMP. dmp offers a mechanism for describing the
+stencil transformations but enables independent lowering to         exchange of rectangular subsections of data among nodes.
+the DMP abstraction, decoupling this from stencil-specific          Additionally, we introduce a pass to convert a stencil kernel
+operations that define logical coordinates.                         into an IR for distributed computations. This pass allows for
+   Previously, the stencil dialect was only capable of repre-       optimizing intra- and inter-node performance gains using
+senting 3D stencils and we have also enhanced the dialect           the dmp dialect for targeting large-scale runs.
+so that it can be used with stencils of any number of dimen-           The contributed dmp dialect expresses this communica-
+sions. Not only does this enable us to run simpler, 1D and          tion pattern using the dmp.swap operation (listing 2), which
+2D problems, but furthermore provides flexibility for more          takes a memref as an argument and has attributes that specify
+complicated future domains. The original dialect was specif-        which subsections should be exchanged with which ranks.
+ically tailored to target GPUs and-so we have enhanced the          The swap is configured using two parameters, the number
+stencil transformations by providing an additional lowering
+pipeline which is better suited for shared memory parallelism 1     dmp.swap(%data)
+by leveraging loop tiling to improve data locality.             2   {
+   By incorporating these enhancements, we improved the 3             "grid" = #dmp.grid<2x2>,
+stencil dialect’s compatibility with other MLIR dialects, and 4       "swaps" = [
+                                                                5       #dmp.exchange<at [4, 0] size [100, 4]
+specifically based upon requirements from other contributed 6                         source offset [0, 4] to [0, -1]>,
+dialects in this section. For instance, it is possible for sub- 7       #dmp.exchange<at [4, 104] size [100, 4]
+sequent transforms to determine the minimal halo shape 8                              source offset [0, -4] to [0, 1]>
+and size that is required for distributed memory by scanning 9        ]
+the stencil.access offsets which operate used on inputs 10          } : (memref<108x108xf32>) -> ()
+of a stencil.apply. Such information can then be used as
+a basis for automatically distributing the computation on           Listing 2. A high-level declarative expression of a data sub-
+multiple nodes.                                                     section exchange from some buffer.
+
+                                                                    and the cartesian topology of the ranks participating in the
+                                                                    swap (using the dmp.grid attribute) and a list of exchanges
+                                                                    that are to be carried out (using the dmp.exchange attribute).
+   Limitations. The main functional limitation of the stencil       As illustrated in fig. 3, each exchange marks two rectangular
+dialect is the requirement for compile-time known bounds.           subsections of the memory region to exchange (one to send
+Whilst this requires recompilation of code when the problem         from, one to receive into) and the relative offset of the rank
+sizes changes, the performance benefits delivered by having         with which these regions are to be exchanged.
+this information statically available during compilation are           While dmp operations could be inserted by the frontend
+significant. For example, known bounds enable constant-             framework as desired, we offer a shared pass that automat-
+folding of most of the memory access address computations           ically prepares stencil programs for distributed execution.
+and thus reduce register pressure which is critical to increas-     This pass is parameterized by information on the topology
+ing parallelism on GPUs. Due to the nature of DSL compilers,        of MPI ranks in the computation, along with a decomposition
+propagating bounds from the call site to the stencil expres-        strategy. This strategy describes how the data should be dis-
+sion is usually not difficult in practice, while the existence of   tributed among nodes. Given this information, we equally
+compile-time known bounds greatly aids in implementing              decompose the domain represented in stencil to a “local”
+more complex compiler analysis and optimization passes.             data domain, to the available ranks. The stencil dialect is
+   Another limitation is the absence of a high-level represen-      also responsible for adding the necessary halos to local do-
+tation for modeling boundary conditions, and this feature is        mains. Subsequently, dmp.swap operations are inserted be-
+scheduled for future work. The current version of the dialect       fore each load, ensuring that neighboring ranks hold the
+is flexible enough to manually encode boundary conditions           updated data before proceeding to the following stencil com-
+as conditionals over the memory accesses. However, express-         putation. While this may generate redundant data exchanges,
+ing these at a higher level could lead to more opportunities        a subsequent pass eliminates them via a further pass analyz-
+for optimizing code generation and enhancing the supported          ing the SSA data flow. Figure 4 illustrates the lowering of
+use cases for the users.                                            the IR and the resulting stencil domain.
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+        memref<108x108xi32>               #dmp.grid<2x2>                        4.3 mpi dialect: An IR for Message Passing
+                                                                                Our final contribution to the MLIR ecosystem is the MPI
+                                                                                dialect, designed to mirror MPI’s point-to-point and collec-
+                                                                                tive communications. The mpi dialect has already been up-
+                                                                                streamed to the MLIR compiler toolchain3 . This dialect serves
+                                                                                as a target for our dmp dialect and is lowered to MPI library
+                                                                                function calls.
+ #dmp.exchange<at [4, 0] size [100,4] source offset [0, 4] to [0, -1]>             Our work here comprises the dialect itself, containing the
+                                                                                abstract operations and types. The operations correspond to
+Figure 3. The exchange declaration defines a rectangular                        the MPI calls, while the types represent MPI types such as
+region of size 100 by 4, starting at (4, 0) inside a memref                     request handles, communicators, and data types. Addition-
+that needs to be updated with data from the neighbor at the                     ally, we have introduced operations to reduce the friction
+relative position (0, -1). In exchange for receiving this data,                 between the MPI and the MLIR ecosystems. These operations
+a rectangular region of the same size, but offset by (0, 4) will                enable the expression of common MPI concepts outside of
+be sent to the neighbor. This allows us to effectively model                    the library calls, such as request object lists and interactions
+halo exchanges in a declarative way.                                            with memory references. Because MLIR and the LLVM back-
+                                                                                ends lack an intrinsic notion of MPI, we have also developed
+                                                                                a lowering that will convert the MPI dialect into the underly-
+                                                                                ing function calls and associated memory allocations using
+                                                                                the low-level llvm and func MLIR dialects. The contributed
+                                                                                mpi dialect currently supports the following subset of the
+   Internally, a decomposition strategy is represented by a                     MPI 1.0 standard operations:
+class that exposes an interface that allows a rewrite pass                           • Blocking and Non-blocking Point-to-Point
+to calculate the local domain from the global domain. It                               communications: MPI_Send, MPI_Recv, MPI_Isend,
+also provides the rank layout (the dmp.grid attribute) and                             MPI_Irecv
+generates the halo exchange declarations (the dmp.exchange                           • Nonblocking request operations: MPI_Test,
+attributes) from the stencil access patterns. This extensible                          MPI_Wait and MPI_Waitall
+design allows adopters to supplement our default slicing                             • Blocking reductions: MPI_Reduce and
+strategy with their own optimized versions if they require                             MPI_Allreduce
+more exotic exchange patterns. We provide a standard slicing                         • Broadcast and Gather collective: MPI_Bcast,
+strategy that supports 1D, 2D, and 3D decomposition.                                   MPI_Gather
+   The design of the dmp dialect is directly influenced by                           • Process Management: MPI_Init, MPI_Finalize,
+design choices made in the stencil dialect. The compile-time                           MPI_Comm_rank and MPI_Comm_size
+known bounds of the stencil expression greatly aided in
+reducing the complexity of the dmp operations and trans-                        While this subset of MPI operations provides the necessary
+formations, demonstrating that the simplicity of the stencil                    building blocks for the current needs of our MPI applications,
+dialect directly benefits the available compiler optimizations.                 the design allows for extensions. Additionally, we provide
+                                                                                operations that simplify targeting mpi from higher levels
+                                                                                of abstraction. Our compiler transformations and lowerings
+   Limitations. The dmp dialect is a prototype implemen-
+                                                                                leverage these operations to implement DMP.
+tation of domain decompositions for stencil computations.
+                                                                                   One of the lowerings we provide transforms dmp to mpi
+It is designed to operate on contiguous, hyper-rectangular
+                                                                                operations. Note that there is nothing MPI-specific in the
+subsections of the domain and, therefore, does not support
+                                                                                dmp dialect, allowing targeting other communication libraries
+operations on sparse or non-rectangular-shaped domains.
+                                                                                if desired. Lowering to mpi involves several steps, includ-
+Extending the dialect to cover more data layouts is projected
+                                                                                ing allocating temporary buffers, building the MPI exchange
+for future work.
+                                                                                mapping, packing/unpacking data to/from buffers, and is-
+   Another limitation arises due to the fact that one exchange
+                                                                                suing non-blocking send/receive calls. Figure 4 shows the
+operation corresponds to one halo exchange, making the
+                                                                                resulting transformation, with some details omitted for read-
+implementation of optimizations such as communication-
+                                                                                ability, such as setting skipped request objects to the null
+computation overlap and exchanging multiple halos simul-
+                                                                                request and temporary send/receive buffer allocations and
+taneously more complicated than it needs to be. Finding a
+suitable extension to the dmp dialect for more application
+domains and more efficient rewrites is also projected as an
+interesting direction for future work.                                          3 https://mlir.llvm.org/docs/Dialects/MPI/
+                                                                                                                                                      Bisbas, Lydike, Bauer, Brown et al.
+
+
+             Stencil level IR              Global to Local                   DMP level IR                             DMP to MPI                       MPI level IR
+
+                                                                                                                                   %rank = mpi.comm_rank : i32
+                                                             %ref = builtin.unrealized_conversion_cast %114 :                      // First swap communication calls
+%source = stencil.load(%114) : (!field<[0,128]xf64>)              !field<[0,64]xf64> to memref<64xf62>                             %dest = arith.add %rank, %minus_one : i32
+                                -> !temp<?xf64>              dmp.swap(%ref) {                                                      %is_in_bounds = arith.cmpi sge, %dest, %zero
+%out = stencil.apply(%arg = %source : !temp<?xf64>)            "grid" = #dmp.grid<2>,                                              scf.if %is_in_bounds {
+                  -> !temp<?xf64> {                            "swaps" = [                                                           %view = memref.subview %ref[0][1][1] : memref<64xf64>
+  %l = stencil.access %arg[-1] : f64                             #dmp.exchange<at [0] size [1]                                                                            to memref<1xf64>
+  %c = stencil.access %arg[0] : f64                                             source offset [1] to [-1]>,                          // copy data into send buffer and set up communication
+  %r = stencil.access %arg[1] : f64                              #dmp.exchange<at [64] size [1]                                      // (omitted for clarity)
+  // %v = %l + %r - 2.0 * %c                                                    source offset [-1] to [1]>                           mpi.isend %sptr, %count, %dtype, %dest, %tag, %send_req
+  stencil.return %v : f64                                      ]                                                                     mpi.irecv %rptr, %count, %dtype, %dest, %tag, %recv_req
+}                                                            } : (memref<64xf64>) -> ()            Exchanged                       }
+                                                             %source = stencil.load(%114) ...           area                       // Second swap
+stencil.store %out to %target([1]:[127])                     %out = stencil.apply(%source) ...                                     // ...
+                                                             stencil.store %out to %target([1]:[64])                               mpi.waitall %requests, %four // synchronization barrier
+                                                                                                                                   // First swap copy back
+                                                                                          Local domain                             scf.if %is_in_bounds {
+                                                                                                                                     %view = memref.subview %ref[1][1][1] : memref<64xf64>
+                                                                                                                                                                          to memref<1xf64>
+                                                                                                                                     memref.copy %recv_buffer_1 to %view
+ 1                                     127              0 1 2              62 63 64       0 1 2                  62 63 64
+                                                                                                                                   }
+               Global Domain                                     Local Domains with halo exchanges highlighted                     // Second swap copy back
+                                                                                                                                   // Lowered stencil comes here
+
+
+Figure 4. A global stencil being transformed to a local stencil + dmp, and then lowered to MPI. We highlight the data being
+operated on, shape and halo information, and communication-related information. This showcases how we can enrich the IR
+with relevant information to perform efficient rewrites at every level of abstraction.
+
+de-allocations. Since MPI communication often happens in- 1                                        %buff, %count, %dtype = mpi.unwrap_memref(%memref)
+                                                                                                     : (memref<64x2xf64>) -> (!llvm.ptr, i32, !mpi.datatype)
+side loops, any loop invariant calls are hoisted as part of this 2
+                                                                 3                                 mpi.send(%buff, %count, %dtype, %dest, %tag)
+transformation.                                                  4                                   : (!llvm.ptr, i32, !mpi.datatype, i32, i32) -> ()
+   As LLVM has no concept of MPI, we lower these opera-
+tions to regular function calls using the func dialect. Moti-                                      Listing 3. The mpi dialect makes it easy to target distributed
+vated by the distribution on our target platform (ARCHER2),                                        memory systems from higher levels of abstraction by provid-
+we support the mpich implementation of the MPI standard.                                           ing interfaces to work either with raw pointers or memrefs.
+To make use of MPI, it is usually required to include the                                          Here we show a basic MPI_Send call of an MLIR memref.
+implementations C header file, a notion not supported by
+MLIR. Instead, we extract magic values from our library’s
+                                                                                                   %buff = memref.extract_aligned_pointer_as_index(%ref)
+header file and substitute them for e.g. datatype constants 1
+                                                                 2                                   : (memref<64x2xf64>) -> index
+during the lowering process. This makes our provided MPI 3                                         %buff1 = arith.index_cast(%buff) : (index) -> i64
+lowering specific to the mpich library, but this strategy can 4                                    %buff2 = llvm.inttoptr %buff1 : i64 to !llvm.ptr
+be adapted to other MPI libraries like OpenMPI. Futhermore, 5                                      %count = arith.constant 128 : i32
+there is an ongoing effort to provide one standard MPI ABI, 6                                      %dtype = arith.constant 1275070475 : i32
+                                                                 7                                 %comm = arith.constant 1140850688 : i32
+greatly simplifying this problem [Hammond et al. 2023].
+                                                                 8                                 func.call @MPI_Send(%buff2, %count, %dtype, %dest, %tag,
+   Listing 3 illustrates the operation mpi.send for sending a 9                                              %comm) : (!llvm.ptr, i32, i32, i32, i32, i32)
+memref containing 128 double-precision floats. In line 1, an 10                                    // ...
+operation in the MPI dialect is employed to unwrap a mem- 11                                       func.func @MPI_Send(!llvm.ptr, i32, i32, i32, i32, i32)
+ref into an LLVM pointer to the underlying buffer %buff,
+the number of elements in the buffer %count, and the cor-                                          Listing 4. The mpi dialect provides a uniform layer for
+responding MPI datatype. IR similar to the one in listing 3                                        higher-level dialects to target, which are then lowered to
+is generated by our lowering pass from dmp to mpi, except                                          implementation-specific function calls and constants.
+using non-blocking communication.
+   As described, our mpi dialect must be lowered to func-
+tion calls that can be effectively compiled by LLVM. The                                           to the MPI library and was extracted from a C header file.
+lowered version of listing 3 is sketched in listing 4. In lines                                    It is worth noting that switching to a different underlying
+1–6 of listing 4, it can be seen that the mpi.unwrap_memref                                        MPI implementation would require a modification to this
+operation has been expanded to extract a pointer to a con-                                         part of the lowering process. The mpi.send is replaced with
+tiguous memory area. Furthermore, since the size of the                                            func.call, an operation in the standard func dialect that
+memref is compile-time known, the %count can be statically                                         issues a function call. In line 11, an external function defini-
+calculated as well. The MPI datatype constant here is specific                                     tion of the MPI_Send function, is appended to the end of the
+                                                                                                   MLIR module.
+    A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+    5     Lowering stencil DSLs to MLIR                                             allowing users to apply further tuning heuristically. On com-
+    This section briefly introduces the frameworks used and                         pletion of the compiler passes, high-performing C code for
+    then details the methodology to leverage the synergies ex-                      efficient PDE solvers is automatically generated.
+    ploited from the contributed shared infrastructure. Figure 1b                      The shared Devito-PSyclone approach to lowering stencil
+    schematically presented the shared infrastructure contributed                   IRs to xDSL is shown in fig. 6. The upper part of the fig. 6
+    by this work. Devito and PSyclone lower their IRs to the sten-                  illustrates an overview of lowering Devito’s stencil represen-
+    cil, dmp and mpi dialects, benefiting from the advantages                       tation to xDSL and, subsequently, MLIR and LLVM. Initially,
+    presented in section 4. Additionally, they leverage “out-of-                    Devito’s symbolic input undergoes lowering to a represen-
+    the-box” lowerings to other dialects optimized for HPC, such                    tation, which encapsulates the FD-stencil representation re-
+    as omp, gpu designed for parallel execution on CPUs and                         garding iteration spaces, memory accesses, mathematical
+    GPUs.                                                                           operations, and many more.
+                                                                                       The primary Devito object that contains the necessary
+    5.1   Devito                                                                    semantics in Devito is a group of expressions. Subsequently,
+    Devito [Louboutin et al. 2019; Luporini et al. 2020] is an open-                these are parsed and lowered to stencil expressions (fig. 5).
+    source Python DSL and compiler framework widely used in                         Building upon the example presented in listing 5, fig. 5 shows
+    academia and industry, aiming to ease the development of                        some of the IR that Devito is using to represent mathematical
+    HPC finite-difference PDE solvers. Devito’s symbolic DSL is                     equations. We parse info on read and write accesses from
+    based on Sympy [Meurer et al. 2017], facilitating expressing                    Devito’s IR, and use this information to construct expressions
+    and solving PDE simulations. Devito’s compiler framework                        using the stencil dialect, which will then be further lowered
+    automates the conversion into optimized FD kernels for ef-                      as described in fig. 4.
+    ficient execution on CPUs and GPUs. An example of the
+                                                                                    Expression Representation:                   Expression Accesses:
+    Devito DSL for modeling a 2D heat diffusion problem is
+                                                                                    (Eq(u[t1, x + 2],                             u => W : (t1, x + 2)
+    shown in listing 5.                                                                      u[t0, x + 1]                              R : (t0, x + 3)
+                                                                                       - 2.0*u[t0, x + 2]                                  (t0, x + 2)
+1   # Model the problem and automatically generate code                                    + u[t0, x + 3]),)                               (t0, x + 1)
+2   grid = Grid(shape=(126,))
+3   u = TimeFunction(name='u', grid=grid, space_order=2)
+                                                                                          u[t0]
+4   eqn = Eq(u.dt, 0.5 * u.laplace)
+5   op = Operator(Eq(u.forward, solve(eqn, u.forward)))
+6   # JIT-compile the code and run                                                        u[t1]
+7   op(t=timesteps)
+                                                                                                  1                                             127
+                                                                                                                 Grid(shape=(126,))
+    Listing 5. The high-level symbolic code to model 1-
+    dimensional heat diffusion in Devito DSL. Users can only                        Figure 5. Extracting Devito’s IR lets us generate stencil di-
+    focus on modelling, all machinery for optimized HPC code                        alect expressions. Devito provides info on read and write
+    generation is abstracted away.                                                  accesses (refer to fig. 4).
+
+       Devito’s separation of concerns is benefiting interdisci-                       While a number of dialects are used when lowering Devito
+    plinary research and development by reducing time-consuming                     to the xDSL representation (refer to fig. 6), some of the main
+    and error-prone practices widely encountered in stencil codes.                  corresponding matches involved while visiting Devito struc-
+    Devito uses a high-level symbolic mathematic-textbook-like                      tures are: the translation of mathematical expressions using
+    abstraction as input that is very close to what mathemati-                      operations from the func and arith, translation of Devito’s
+    cians, physicists and geoscientists are familiar with. It as-                   memory accesses to memref and stencil dialect, translation
+    sists interdisciplinary scientists with the rapid development                   of the problem dimensions to structured control flow using
+    of simulation codes for wave propagators or other PDE-                          the scf dialect and targetting specific backends using the mpi
+    dominated problems, as it facilitates the development of                        and gpu dialects. The integration with Devito happens at the
+    mathematically sophisticated PDE simulations, the imple-                        highest possible level of Devito’s compiler IRs to evaluate
+    mentation of stencil kernel adjoints, boundary conditions,                      the optimization capabilities MLIR offers compared to the
+    sparse non-aligned-to-the-structured-grid operations [Bis-                      main Devito optimization pipeline. This approach helps to
+    bas et al. 2021] and others. All the compiler optimizations                     compare pipelines that do not share any optimizations and
+    are abstracted away from the DSL user: arithmetic and loop                      start from the same level of abstraction.
+    performance optimizations (e.g., common sub-expression                             The contributed stencil dialect facilitates the lowering
+    elimination, loop tiling, factorization), and backend-specific                  from Devito to build the FD structured grid, the necessary
+    optimizations, such as SIMD vectorization, SMP and DMP,                         ghost-cell read-only region, the stencil coefficients, and mem-
+    and GPUs. Devito’s compiler automates optimization passes,                      ory accesses. Subsequently, we add the temporal and spatial
+                                                                                                                  Bisbas, Lydike, Bauer, Brown et al.
+
+
+
+                                                                                                     SMP
+                                                                                         arith
+                                                                                                                                 LLVM-IR
+                                                                                                                              mlir-opt
+         Devito                 Lower symbolic PDEs         Stencil-   Stencil
+         DSL                  To a stencil representation   level IR   Dialect           builtin     DMP          dmp
+                                                                                                                  mpi
+                                                                                                                                 LLVM-IR
+                                                                                                                              mlir-opt
+                                                                                          func
+                              Existing Devito tooling
+                                                                                          scf
+                                                                                                     GPU
+                                                                                                                  gpu            LLVM-IR
+                                                                                                                              mlir-opt
+                                                                                                    FPGA
+                                                                                                                   hls           LLVM-IR
+                              Parsing & API                                                                                   mlir-opt
+         PSyclone                                 xDSL                  FIR
+                                 specific                   PSy-IR
+         DSL                 transformations
+                                                 backend               Dialect                                                   LLVM-IR
+                                                                                                                              flang
+
+                             Existing PSyclone tooling                             xDSL common ecosystem
+
+
+Figure 6. An overview of the Devito and PSyclone xDSL integration. The existing Devito IR (green) is lowered to xDSL’s stencil
+dialect, whereas an xDSL backend for PSyclone has been written and integrated into the existing tooling, which generates a
+bespoke PSy-IR matching PSyclone’s own IR. Irrespective, both progressively lower to xDSL’s cloned MLIR dialects, plus the
+novel-contributed ones (dmp, mpi, hls) following the same shared path. Finally, the LLVM-IR code is generated.
+
+loops, including time-buffering. We benefit from applying                        intermediate representation based in a Directed Acyclical
+transformation and optimization passes from the shared in-                       Graph (DAG) form. This IR is then operated upon by trans-
+frastructure available from the MLIR community4 such as                          formations bespoke to the PSyclone compiler before the IR is
+cse, loop-invariant-code-motion, fold-memref-alias-ops and                       transformed into either Fortran or C. Domain-specific APIs
+convert-scf-to-openmp. Finally, HPC code leveraging SMP,                         enhance the core functionality of PSyclone, where an API
+DMP for CPUs, and GPUS is generated for several targets                          contains a specialized set of transformations that target in-
+and then compiled and executed. We evaluate these variants                       dividual codes or scientific areas. For the results discussed
+against standalone Devito in section 6.                                          in this work we leverage the NEMO API which has been
+                                                                                 developed to enable PSyclone to target the NEMO ocean
+5.2    PSyclone                                                                  model [Porter et al. 2018].
+PSyclone [Adams et al. 2019] is a DSL for Fortran codes, en-
+                                                                                 5.2.1 Lowering PSyclone to xDSL/MLIR/LLVM. Fig-
+abling scientists to write their kernels in Fortran, a language
+                                                                                 ure 6 illustrates the shared Devito-PSyclone approach for
+that they are already familiar with, and then leverage a trans-
+                                                                                 lowering abstractions to xDSL, then building upon the shared
+lation layer that abstracts the mechanics of the computation
+                                                                                 transformations, existing MLIR dialects and new HPC di-
+and parallelism. PSyclone is popular with weather and cli-
+                                                                                 alects presented in this paper. Consequently, the PSyclone
+mate, for instance, the Met Office’s next-generation weather
+                                                                                 DSL is now a thin abstraction layer a-top a common shared
+model, LFric [Melvin et al. 2017], is using this technology
+                                                                                 ecosystem which is also used by Devito as described in sec-
+and they are also involved in several other activities around
+                                                                                 tion 5.1. We still use the lexing and parsing of PSyclone
+PSyclone such as the NEMO ocean model port [Porter et al.
+                                                                                 to build the PSyclone IR. This is then passed directly to our
+2018]. The major design feature of PSyclone is to enable a
+                                                                                 PSyclone xDSL backend to generate our own PSy IR, an xDSL-
+separation of concerns, where scientists develop the algo-
+                                                                                 based IR that closely resembles PSyclone’s own IR. Whilst
+rithm and kernel layers, both representing the mathematics
+                                                                                 this is still heavily PSyclone dependent, as it is in DAG form,
+of their problem and directing the sequence of maths op-
+                                                                                 there is a rich structure to the representation that appropri-
+erations that should be run, with the tool then generating
+                                                                                 ate transformations can exploit and a one-to-one mapping
+the PSy layer. This PSy layer connects the algorithm and
+                                                                                 between PSyclone’s existing IR and our xDSL PSy-IR.
+kernel and layers together, for instance, applying distributed
+                                                                                    An example of such a transformation that can be applied at
+memory parallelism. Furthermore, the PSyclone compiler
+                                                                                 this stage by the PSyclone xDSL backend is the identification
+will analyze the scientist’s provided code and undertake op-
+                                                                                 of stencils from Fortran loops. Any identified stencils are
+timizations and transformations, such as applying OpenMP
+                                                                                 represented in the PSy-IR dialect which is then lowered to
+or OpenACC at the loop level for threaded parallelism and
+                                                                                 SSA form. Once in SSA form the flow is within the common
+GPU acceleration respectively.
+                                                                                 xDSL ecosystem and there are two main dialects that PSy-
+   However, the compilation stack of PSyclone is siloed with
+                                                                                 IR is lowered to. The stencil dialect, with the flow exactly
+a bespoke translation layer that has been written in Python
+                                                                                 as described for Devito in section 5.1; and the FIR dialect,
+and, after parsing the Fortran source code, builds an internal
+                                                                                 used by Flang to represent Fortran. Lowering the non-stencil
+4 https://mlir.llvm.org/docs/Passes/                                             aspects into this standard Fortran dialect not only means that
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+we preserve the semantics of the surrounding code but also                      for 3D. The isotropic acoustic wave equation uses a 2nd order
+the escape hatch of PSyclone which is the ability to handle                     accurate approximation in time, resulting in more points
+all Fortran that is not transformed by PSyclone itself.                         being read at the time dimension. On ARCHER2, the problem
+   Whilst a mix of dialects is natural when working with                        size is 163842 for the 2D and 10243 for the 3D case. On Cirrus,
+MLIR, this raises a challenge with the LLVM tooling because                     the problem size is 81922 for the 2D and 5123 for the 3D case.
+the FIR dialect is separated from other dialects. Flang, which                  The simulation time in timesteps is 1024 for the 2D and
+defines the FIR dialect, is only capable of working with that                   512 for the 3D case. For the strong scaling experiments, we
+dialect and a very small subset of standard dialects such as                    focus on the 3D problems with a bigger working set. For all
+arith and func. Likewise, mlir-opt, which is used to operate                    benchmarks, we use a 32-bit single-precision floating point
+on the standard dialects is unaware of FIR. These different                     numbers.
+standard dialects are crucial; for instance, the gpu dialect is
+required for launching on the GPU and the memref dialect                                      T/put
+                                                                                              (GPts/s)            Devito                      xDSL
+for handling memory within stencils, but Flang is not able                                           1.2x 1.3x
+                                                                                                               1.5x
+to process this.                                                                              20
+   As shown in fig. 6, the FIR and stencil aspects are kept                                                          0.8x
+                                                                                                                                        0.6x
+separate, with Flang used to build the LLVM-IR from the FIR                                   10                                                 0.6x
+dialect and mlir-opt the lowered dialects from transforma-
+                                                                                               0
+tions on the stencil dialect which are wrapped in functions
+
+
+
+
+                                                                                                                 pt
+
+
+                                                                                                                 pt
+
+
+                                                                                                                  t
+
+                                                                                                                 pt
+
+
+                                                                                                                  t
+
+
+                                                                                                                  t
+                                                                                                               3p
+
+
+
+
+                                                                                                               3p
+
+
+                                                                                                               9p
+                                                                                                             -5
+
+
+                                                                                                             -9
+
+
+
+
+                                                                                                               7
+                                                                                                            -1
+
+
+                                                                                                             -
+
+                                                                                                            -1
+
+
+                                                                                                            -1
+for each stencil. Ultimately, this generated LLVM-IR is passed
+
+
+
+
+                                                                                                   2d
+
+
+                                                                                                          2d
+
+
+
+
+                                                                                                          3d
+                                                                                                         2d
+
+
+
+
+                                                                                                         3d
+
+
+                                                                                                         3d
+                                                                                                 at
+
+
+                                                                                                        at
+
+
+
+
+                                                                                                        at
+                                                                                                       at
+
+
+
+
+                                                                                                       at
+
+
+                                                                                                       at
+                                                                                               he
+
+
+                                                                                                      he
+
+
+
+
+                                                                                                      he
+to the corresponding LLVM backend for the target architec-
+
+
+
+
+                                                                                                     he
+
+
+
+
+                                                                                                     he
+
+
+                                                                                                     he
+ture, and compiled into object files that are linked together
+to form the target executable where FIR can then call into                                           (a) Heat diffusion kernels
+                                                                                              T/put
+the stencil dialect components by issuing the appropriate                                     (GPts/s)            Devito      xDSL
+
+function calls.                                                                                      1.2x 1.2x 1.4x
+                                                                                              15
+                                                                                                                     0.8x
+                                                                                              10                          0.7x
+6     Evaluation                                                                                                                0.6x
+                                                                                               5
+This section presents the experimental evaluation of this                                      0
+paper’s contributions versus the standalone Devito and PSy-
+                                                                                                        pt
+
+
+                                                                                                               pt
+
+
+                                                                                                                            t
+
+                                                                                                                                pt
+
+
+                                                                                                                                             t
+
+
+                                                                                                                                                      t
+                                                                                                                       3p
+
+
+
+
+                                                                                                                                        3p
+
+
+                                                                                                                                                 9p
+                                                                                                     -5
+
+
+                                                                                                               -9
+
+
+
+
+                                                                                                                                -7
+                                                                                                                       -1
+
+
+
+
+                                                                                                                                        -1
+
+
+                                                                                                                                                 -1
+                                                                                                      d
+
+
+                                                                                                              d
+
+
+
+
+                                                                                                                               d
+clone compiler stacks. The systems used for the experiments
+                                                                                                   e2
+
+
+                                                                                                           e2
+
+
+                                                                                                                       d
+
+                                                                                                                            e3
+
+
+                                                                                                                                        d
+
+
+                                                                                                                                                d
+                                                                                                                    e2
+
+
+
+
+                                                                                                                                     e3
+
+
+                                                                                                                                             e3
+                                                                                                av
+
+
+                                                                                                          av
+
+
+
+
+                                                                                                                           av
+                                                                                                                  av
+
+
+
+
+                                                                                                                                   av
+
+
+                                                                                                                                            av
+                                                                                               w
+
+
+                                                                                                      w
+
+
+
+
+were: (a) ARCHER2 HPE Cray EX Supercomputer nodes                                                                      w
+                                                                                                               w
+
+
+
+
+                                                                                                                                w
+
+
+                                                                                                                                        w
+comprising a dual AMD EPYC 7742 64-core 2.25GHz proces-
+sor with 128 cores. Each node has 8 NUMA regions and 16                                              (b) Acoustic wave kernels
+cores per NUMA region, 32kB of L1, 512kB of L2 cache per
+core, 16MB L3 cache for every 4 cores and supports AVX2                         Figure 7. xDSL-Devito does well on lower AI kernels, mostly
+vectorization. It has an HPE Slingshot interconnect with 200                    dominated by memory bandwidth, but does not reach per-
+Gb/s bandwidth, dragonfly topology, and nodes are orga-                         formance parity with Devito for high-AI problem instances.
+nized into groups of 128. CCE’s Cray Clang 11.0.4 was used.
+(b) Cirrus GPU compute nodes consisting of four NVIDIA                             Figure 7 evaluates xDSL-Devito versus the native Devito.
+Tesla V100-SXM2-16GB (Volta) GPU accelerators. On Cirrus,                       This experiment uses 8 MPI ranks and 16 OpenMP threads
+we used version Cray Clang 11.4.100, nvc 22.11 from NVIDIA                      per rank on an AMD EPYC 7742 node of ARCHER2, to better
+HPC SDK 22.11, and CUDA 11.6.
+                                                                                suit the NUMA architecture of the underlying architecture.
+   We use modified versions of xDSL, PSyclone, and Devito.
+                                                                                The Devito benchmark was optimized using the full suite
+Experiments were executed with the Devito code available                        of flop reduction, DMP, SMP, and SIMD vectorization opti-
+here [xdslproject/devito] and xDSL code available here [xd-                     mizations [Bisbas et al. 2023; Luporini et al. 2020]. Devito’s
+slproject/xdsl]. For the performance evaluation of the stencil                  solvers are highly efficient, as established on roofline plots in
+kernels we use GPts/s (a.k.a GCells/s) for throughput.                          related work [Bisbas et al. 2021; Luporini et al. 2020], ensur-
+                                                                                ing we compare against a highly competitive baseline. xDSL-
+6.1   Devito                                                                    Devito’s performance outperforms Devito for low arithmetic
+We use two benchmarks from CFD and seismic imaging:                             intensity (AI) kernels. However, Devito’s flop reduction op-
+(i) heat diffusion, a Jacobi-like stencil, and (ii) the isotropic               timizations pay off for higher AI. One reason for this is the
+acoustic wave equation. We benchmark both problems in 2D                        limited vectorization performance of our current lowered
+and 3D for varying space discretization orders (SDO) of 2, 4,                   LLVM IR, which is essential for stencil kernels [Henretty
+and 8, resulting in 5-, 9-, 13-pt for 2D and 7-, 13-, 19pt stencils             et al. 2011].
+                                                                                                                  Bisbas, Lydike, Bauer, Brown et al.
+
+
+                                                                                    T/put
+                                    Linear    xDSL                                  (GPts/s)     OpenACC-Devito                        xDSL
+                Throughput
+                (GPts/s)            Devito                                                 1.0x 1.1x
+                                                                                    75                1.1x 1.7x
+                2048                                                                                                            1.7x
+                                                                                    50                                                   1.5x
+                1024
+                 512                                                                25
+                 256
+                                                                                     0
+                 128
+
+
+
+
+                                                                                                    pt
+
+
+                                                                                                    pt
+
+
+                                                                                                     t
+
+                                                                                                    pt
+
+
+                                                                                                     t
+
+
+                                                                                                     t
+                                                                                                  3p
+
+
+
+
+                                                                                                  3p
+
+
+                                                                                                  9p
+                                                                                                 -5
+
+
+                                                                                                 -9
+
+
+
+
+                                                                                                   7
+                  64
+
+
+
+
+                                                                                                -1
+
+
+                                                                                                 -
+
+                                                                                                -1
+
+
+                                                                                                -1
+                                                                                               2d
+
+
+                                                                                               2d
+
+
+
+
+                                                                                               3d
+                                                                                              2d
+
+
+
+
+                                                                                              3d
+
+
+                                                                                              3d
+                                                                                             at
+
+
+                                                                                             at
+
+
+
+
+                                                                                             at
+                  32
+
+
+
+
+                                                                                            at
+
+
+
+
+                                                                                            at
+
+
+                                                                                            at
+                                                                                     he
+
+
+                                                                                              he
+
+
+
+
+                                                                                          he
+                                                                                         he
+
+
+
+
+                                                                                         he
+
+
+                                                                                         he
+                  16
+                   8
+                   4                                                                       (a) Heat diffusion kernels
+                        1    2    4 8 16 32 64 128
+                                 Number of nodes                                    T/put
+                                                                                    (GPts/s)     OpenACC-Devito                     xDSL
+
+                                                                                           1.1x 1.1x
+                                                                                    60                1.2x 1.5x
+                   (a) so4 Heat diffusion kernel                                                                                1.5x
+                                                                                    40                                                   1.4x
+                Throughput          Linear    xDSL
+                (GPts/s)            Devito                                          20
+
+                2048                                                                 0
+
+
+
+
+                                                                                              t
+
+
+                                                                                                       t
+
+                                                                                                             pt
+
+
+                                                                                                                       t
+
+                                                                                                                                 pt
+
+
+                                                                                                                                          pt
+                1024
+
+
+
+
+                                                                                            5p
+
+
+                                                                                                   9p
+
+
+
+
+                                                                                                                      7p
+                                                                                                            13
+
+
+
+
+                                                                                                                            13
+
+
+                                                                                                                                        19
+                                                                                           d-
+
+
+                                                                                                   d-
+
+
+
+
+                                                                                                                      d-
+                                                                                                            d-
+
+
+
+
+                                                                                                                            d-
+
+
+                                                                                                                                       d-
+                 512
+
+
+
+
+                                                                                         e2
+
+
+                                                                                                  e2
+
+
+
+
+                                                                                                                  e3
+                                                                                                        e2
+
+
+
+
+                                                                                                                           e3
+
+
+                                                                                                                                    e3
+                                                                                      av
+
+
+                                                                                              av
+
+
+
+
+                                                                                                                 av
+                                                                                                       av
+
+
+
+
+                                                                                                                       av
+
+
+                                                                                                                                 av
+                 256
+
+
+
+
+                                                                                     w
+
+
+                                                                                              w
+
+
+
+
+                                                                                                             w
+                                                                                                   w
+
+
+
+
+                                                                                                                      w
+
+
+                                                                                                                                w
+                 128
+                  64                                                                      (b) Acoustic wave kernels
+                  32
+                  16
+                    8
+                                                                   Figure 9. xDSL’s lowerings through CUDA outperform De-
+                    4                                              vito’s tiled OpenACC kernels for more than 1.5x when it
+                        1    2    4 8 16 32 64 128
+                                 Number of nodes                   comes for 3D kernels on an NVIDIA V100
+
+                   (b) so4 Acoustic wave kernel
+                                                                   an out of the box CUDA backend. Evaluation shows, as ex-
+Figure 8. xDSL-Devito’s strong scaling follows the trend of        pected, that Devito/xDSL CUDA kernels outperform Devito’s
+Devito, but Devito still outperforms xDSL with its advanced        OpenACC for the higher-intensity wave kernels while being
+communication techniques.                                          mostly on par with the rest of them. Profiling using nsys6 ,
+                                                                   we observe that the main reason is superfluous synchroniza-
+                                                                   tion overhead on each kernel launch, which is amortized in
+   Figures 8a and 8b show the strong scaling of the heat dif-
+                                                                   the larger kernels by the kernel runtime itself. The MLIR
+fusion and acoustic wave stencil kernel, respectively. We
+                                                                   version used does not yet offer a built-in solution for this.
+benchmark both kernels for a 3D problem and SDO of 4.
+We use a whole ARCHER2 group of 128 nodes scaling up               6.2   PSyclone
+to 1024 MPI ranks, totaling 16384 cores. We observe that
+                                                                   We have selected two benchmarks to explore performance
+xDSL-Devito exhibits strong scaling that may not match De-
+                                                                   for our approach with PSyclone, the first is the Piacsek and
+vito’s performance but still maintains the scaling trend. This
+                                                                   Williams advection scheme [Piacsek and Williams 1970],
+regression is expected, as Devito supports more advanced
+                                                                   commonly used by Met Office codes such as the MONC high-
+communication techniques, consisting of 3D diagonal ex-
+                                                                   resolution atmospheric model [Brown et al. 2015], for calcu-
+changes leading to more robust and efficient scaling. More
+                                                                   lating the movement of quantities through the atmosphere
+details on the domain decomposition techniques employed
+                                                                   due to kinetic effects (e.g. wind). The second benchmark is
+by Devito can be found in Bisbas et al. [2023]. Extending
+                                                                   the tracer advection kernel from the NEMO ocean model
+computation/communication patterns in the dmp dialect is
+                                                                   and part of the PSyclone benchmark suite [Science and Tech-
+planned for future work. There is definitely space for more
+                                                                   nology Facilities Council (STFC) 2021]. Both these schemes
+improvements on xDSL’s end, which is discussed in section 8.
+                                                                   are extracted from production codes and the benchmarks are
+   Figure 9 presents the GPU evaluation. We run on a V100,
+                                                                   different in a couple of crucial ways. Firstly, PW advection
+using OpenACC GPU offloading for Devito5 , reporting the
+                                                                   contains three separate stencil computations across three
+best performance among using collapse(2), collapse(3) or
+                                                                   fields, whereas tracer advection comprises 24 stencil compu-
+tile(32,4,8) for the spatial loops of the stencil. xDSL-Devito’s
+                                                                   tations across six fields. Each stencil computation involves
+kernels use MLIR lowerings to CUDA [Gysi et al. 2021] and
+                                                                   many individual calculations, and for tracer advection, there
+use tiled execution. These lowerings allow us to benefit from
+5 DevitoPRO’s license would be needed to compare against CUDA      6 https://developer.nvidia.com/nsight-systems
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+are many more computations than fields due to dependen-                         Table 1. xDSL-PSyclone supports execution on an Alveo
+cies between computations generating intermediate results.                      U280 FPGA, which is not supported by PSyclone and can un-
+Furthermore, the tracer advection benchmark contains an                         dertake auto-tuning of the kernel to a dataflow architecture
+outer loop where the entire stencil calculation is executed                     delivering significant performance improvements compared
+for 100 iterations.                                                             to the initial version.
+
+                     T/put                       Cray       GNU                                   Throughput (GPts/s)       Performance
+                     (GPts/s)                    xDSL                            Benchmark
+                                                                                                   Initial Optimized        improvement
+                     3
+                                                                                 pw-8m           1.0 × 10−3   1.0 × 10−1         100x
+                     2
+                                                                                 pw-33           8.5 × 10−3   1.4 × 10−1         165x
+                                                                                 pw-134m         8.6 × 10−3   1.5 × 10−1         175x
+                     1                                                           traadv-4m       4.5 × 10−4   5.1 × 10−2         113x
+                                                                                 traadv-32m      3.6 × 10−4   7.7 × 10−2         214x
+                     0
+                           m
+
+                                     2m
+
+                                                     8m
+
+
+                                                       m
+
+                                                      6m
+
+                                                     8m
+                         34
+
+
+
+
+                                                    -4
+                                   07
+
+                                                  28
+
+
+
+
+                                                   -1
+
+                                                   12
+
+
+
+
+                                                                                sizes xDSL is considerably slower than PSyclone with both
+                                                 dv
+                         -1
+
+
+
+
+                                                dv
+                               -1
+
+                                      -4
+
+
+
+
+                                                v-
+                                              aa
+                  pw
+
+
+
+
+                                             aa
+
+                                             ad
+                              pw
+
+                                    pw
+
+                                            tr
+
+
+
+
+                                                                                the Cray and GNU compilers, although the performance gap
+                                          tr
+
+                                          tr
+
+
+
+
+                                                                                narrows for larger problems. The reason for this is the num-
+                               (a) Single CPU node                              ber of individual stencils, where for the PW advection bench-
+                 T/put
+                 (GPts/s)                 PSyclone       xDSL                   mark the three stencil computations are fused into one single
+                          x24.14                                                stencil region by xDSL, but with tracer advection there are 18
+                 8             x14.60x11.01                                     individual stencil regions due to dependencies. Limitations
+                 6
+                                                                                in the lowering from scf.parallel to the OpenMP dialect result
+                                                                                in each stencil region being lowered by MLIR into a separate
+                 4
+                                                                                parallel region. Consequently, the kmp_wait_template func-
+                 2
+                                                 x0.62 x0.83 x0.95
+                                                                                tion, which spins on a barrier waiting for parallel worker
+                 0
+                                                                                threads to complete, was the most runtime-intensive func-
+                                                                                tion when profiling smaller domain sizes. At larger problem
+                         m
+
+                               3m
+
+
+                                                       m
+
+                                                      4m
+
+
+                                                     2m
+
+
+                                                       m
+                     -8
+
+
+
+
+                                                    34
+
+
+
+
+                                                    28
+                              -3
+
+
+
+
+                                                    -
+
+                                                   -3
+                                                  dv
+                 pw
+
+
+
+
+                                                                                sizes this issue, whilst still present, is ameliorated.
+                                     -1
+
+
+
+
+                                                 -1
+                                                dv
+                          pw
+
+
+
+
+                                               aa
+
+
+
+
+                                               dv
+                                    pw
+
+
+
+
+                                              aa
+                                          tr
+
+
+
+
+                                            aa
+
+
+
+
+                                                                                   We then explored performance on a NVIDIA V100 GPU
+                                           tr
+
+                                         tr
+
+
+
+
+                                                                                accelerator which is reported in fig. 10b. On the GPU xDSL
+                              (b) V100 NVIDIA GPU                               considerably outperforms PSyclone with the NVIDIA com-
+                                                                                piler for the PW advection benchmark and this is due to
+Figure 10. xDSL-PSyclone single node CPU (ARCHER2) and                          how data allocation is handled. PSyclone uses the managed
+GPU (Cirrus) throughput, where tracer advection benchmark                       memory option, whereas the xDSL GPU lowering detects
+performance is limited by the MLIR scf parallel lowering                        that explicit memory allocation on the device will be more
+transformations.                                                                performant and handles this directly. Consequently, when
+                                                                                the PSyclone compiled PW advection benchmarks were ex-
+   Figure 10a provides a performance comparison of using                        ecuted we found that there were a large number of unified
+our approach, xDSL-PSyclone, against PSyclone where the tar-                    memory GPU page faults which do not occur with xDSL.
+get code is compiled with the Cray compiler, Cray-PSyclone                         The performance pattern for tracer advection on GPUs
+and the GNU compiler GNU-PSyclone. We report throughput                         demonstrated in fig. 10b is similar to that of a single node
+across our benchmarks (pw for PW advection and traadv for                       illustrated in fig. 10a, where xDSL lags PSyclone, especially
+tracer advection) at different problem sizes. It can be seen                    for smaller problem sizes. This is also because of limitations
+that for the PW advection benchmarks the performance de-                        in MLIR lowerings, this time from scf.parallel to the GPU
+livered by xDSL slightly exceeds that of PSyclone with the                      dialect, where MLIR invokes a synchronous kernel execution
+Cray compilers, whereas PSyclone with the GNU compiler                          for each parallel loop and thus execution across the CPU and
+is performing considerably worse. This demonstrates that                        GPU blocks at the end of each kernel.
+the Cray compiler is undertaking numerous HPC optimiza-                            Table 1 reports performance for both benchmarks on an
+tions over and above the GNU compiler, and given that xDSL                      Alveo U280 FPGA. We support FPGAs by the development
+is slightly outperforming the Cray compiler our stack can                       of an MLIR HLS dialect and transformations [Rodriguez-
+undertake similar levels of optimizations.                                      Canal et al. 2023b] which lower from this to LLVM-IR and
+   However, in fig. 10a it can be seen that the performance                     others which lower to the HLS dialect from the stencil di-
+is different for tracer advection, where for smaller problem                    alect. LLVM-IR is then provided to the AMD Xilinx HLS
+                                                                                                         Bisbas, Lydike, Bauer, Brown et al.
+
+
+LLVM backend which synthesizes the corresponding kernel                         Throughput
+                                                                                (GPts/s)               Linear       xDSL
+[Rodriguez-Canal et al. 2023a]. The Initial version represents
+                                                                                512
+the algorithm running on the FPGA unchanged from it’s Von                       256
+Neumann based CPU design, whereas the optimized version                         128
+                                                                                  64
+has been transformed by the compiler into a form tuned                            32
+for dataflow architectures. This transformation has involved                      16
+                                                                                   8
+breaking the constituent components of the algorithm into                          4
+separate dataflow regions and the use of a 3D shift buffer                         2
+                                                                                   1
+[Brown 2021] which is a bespoke cache that, when filled,                         0.5
+enables all the current grid cell’s stencil values to be pro-
+                                                                                       1     2     4   8 16 32 64 128
+vided to the calculation each cycle but one value needs to be                                    Number of nodes
+read from DDR external memory per cycle. Ultimately, this
+means that calculation loops are able to be pipelined and run                               (a) PW advection
+without stalling, computing a grid cell each cycle.                             Throughput
+                                                                                (GPts/s)               Linear       xDSL
+   These performance numbers demonstrate two important
+benefits of our flow, firstly that we provide the ability to                     64
+
+target FPGAs from a single Fortran source code, adding a                         32
+                                                                                 16
+new capability to PSyclone. Secondly, as can be seen by the
+                                                                                  8
+performance improvement between optimized and initial
+                                                                                  4
+versions in table 1, working with a high-level stencil descrip-
+                                                                                  2
+tion of the problem enables transformations to undertake
+                                                                                  1
+automatic tuning to a dataflow architecture. Manual FPGA
+                                                                                0.5
+tuning is a very time-consuming step that requires consider-
+                                                                                       1     2    4    8 16 32 64 128
+able expertise [Brown 2020], and so the ability for xDSL to                                      Number of nodes
+automatically undertake this provides an important capabil-
+ity that has the potential to enhance vendor tools. Whilst the                             (b) Tracer advection
+FPGA numbers reported in table 1 fall short of the NVIDIA
+V100 GPU performance, these are not only in agreement with        Figure 11. Multi-node strong scaling CPU throughput for
+the performance of tuned PW advection manually optimized          xDSL-PSyclone for PW advection [256, 256, 128] (a) and
+for FPGAs [Brown 2021], but it should also be highlighted         tracer advection [512, 512, 128] (b) on ARCHER2 (higher is
+that the MLIR GPU and CPU pipelines that we leverage are of       better)
+production quality maturity and optimized by vendor teams.
+   Figure 11a reports the throughput for strong scaling of
+the PW advection benchmark on ARCHER2 up to 128 nodes             share maintenance support and interoperability with other
+(16384 cores). Unlike Devito, the PSyclone NEMO API we            community-driven IRs. High-level approaches to problem
+are using does not provide distributed memory capabilities,       modeling using symbolic notation include the Python-based
+therefore, only xDSL-PSyclone results are presented here.         OpenSBLI [Jacobs et al. 2017], using Einstein notation and
+The code was compiled with xDSL-PSyclone, and lowered             the C/C++-based OPS library [Reguly et al. 2018] under-
+using the stencil, dmp and mpi dialects, leveraging a 2D dmp      neath for automated parallelism. ExaStencils [Kuckuk and
+decomposition strategy, which is commonplace in these types       Köstler 2016; Lengauer et al. 2020] has a multi-layered high-
+of model due to tight coupling in the vertical dimension.         level symbolic DSL for FDs, targetting multi-CPU and multi-
+xDSL-PSyclone provides good strong scaling to eight nodes         GPU. STELLA [Gysi et al. 2015] (and susbequently GridTools
+but then suffers from strong scaling effects due to the small     [Afanasyev et al. 2021]) uses a concise discretized mathemat-
+global problem size. Likewise, fig. 11b reports throughput for    ical syntax and helped port the COSMO model [Thaler et al.
+the tracer advection benchmark where we observe similar           2019] to NVIDIA GPUs.
+behavior, with the 2D decomposition strategy limiting the            Using a notation closer to modeling loops and arithmetic
+strong scaling capability of xDSL-PSyclone.                       expressions, notable code-generation frameworks include Pa-
+                                                                  tus [Christen et al. 2011], the Pochoir stencil compiler [Tang
+                                                                  et al. 2011], Physis [Maruyama et al. 2011] with C-based em-
+7   Related Work                                                  bedded DSL and Mint [Unat et al. 2011], a source-to-source
+Numerous DSLs and compiler frameworks for HPC stencil             translator for CUDA. MSC [Li et al. 2021] facilitates halo
+computations exist. In contrast to building a siloed language     exchanges for DMP targeting many-core processor systems
+and compiler infrastructure, our work differs from many           such as Sunway and Matrix. SDSLc [Rawat et al. 2015] targets
+previous attempts: we leverage the MLIR infrastructure to         CPUs and GPUs, Shift Calculus [Liao et al. 2015] differs by
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+using an ontology language. Lift [Steuwer et al. 2015], based                   stencil-DSL operating in an ahead-of-time non-embedded
+upon semantic-preserving rewrite rules to optimize sten-                        fashion.
+cils, StencilGen [Rawat et al. 2018] targets GPUs with more                        Describing and optimizing communication patterns for
+exotic optimizations, such as overlapped temporal block-                        DMP/MPI scientific software is a focus of many libraries and
+ing, and Artemis [Rawat et al. 2019] primarily targets GPUs.                    compilers [Castillo et al. 2019; Wang and Chandramowlish-
+Other efforts to benefit from MLIR include domain-specific                      waran 2020; Zhao et al. 2021, 2018]. Halide [Denniston et al.
+code generators using tensor-level abstractions [Essadki et al.                 2016], Exaslang [Kuckuk and Köstler 2016] and PETSc [Zhang
+2023].                                                                          et al. 2022] facilitate large-scale computational science with
+   Targetting diverse problem domains in science other than                     libraries supporting efficient execution at all parallelism lev-
+FD stencils, for unstructured meshes, we encounter OP2                          els (SIMD, SMP, DMP). Finally, ParallelStencil.jl [Omlin et al.
+[Mudalige et al. 2019; Reguly et al. 2016], Liszt [DeVito et al.                2022] is a high-level Julia approach using bindings for MPI
+2011], Paralab/Finch [Heisler et al. 2023], Firedrake [Ham                      MPI.jl [Byrne et al. 2021].
+et al. 2023], UFL [Alnæs 2012] and FEniCS [Logg et al. 2012].
+SPIRAL [Puschel et al. 2005] targets Digital Signal Processing
+and Tensor Contraction Engine [Auer et al. 2006] for molec-
+ular physics. On the medical applications side, MOD2IR                          8   Conclusions and Future Work
+[Mitenkov et al. 2023] focuses on neuronal simulations, lever-                  By merging the backend compilation stacks of two stencil-
+aging the LLVM toolchain to facilitate the optimization of                      DSLs focusing on FD stencils, PSyclone and Devito, we
+NMODL [Hines and Carnevale 2000]. limpetMLIR [Thanga-                           presented a prototype to support these important domain-
+mani et al. 2023] uses MLIR and targets electrophysiology                       specific abstractions and their optimizations that can be
+models, and Stride [Cueto et al. 2022], built on top of Devito,                 shared across DSLs. As a result, their developer commu-
+focuses on ultra-sound tomography imaging. For tensor al-                       nities can benefit from delivering peak performance for key
+gebra, TACO [Kjolstad et al. 2017] offers a high-level DSL                      applications reasoning about FD stencils, such as seismic
+targeting a range of hardware accelerators. On the image                        and medical imaging and weather modeling, targeting CPUs,
+processing side, Halide [Denniston et al. 2016; Ragan-Kelley                    GPUs, and clusters thereof. To enable broad sharing of ab-
+et al. 2013] is a toolkit for generating HPC codes from func-                   stractions, we expressed fundamental HPC abstractions such
+tional specifications in image processing using programmer-                     as message passing and halo exchanges as SSA-based IRs
+specified scheduling transformations, the polyhedral-based                      for the MLIR compiler ecosystem. We demonstrated that
+PolyMage [Mullapudi et al. 2015] offers a high-level Python                     these abstractions enable the generation of code employing
+DSL and optimizing code generator and Forma [Ravishankar                        shared and distributed parallelism exhibiting competitive
+et al. 2015] also targetting GPUs and claims to provide an                      single-node and strong scaling performance to state-of-the-
+easier-to-handle DSL interface.                                                 art supercomputers. The MPI abstractions are generic and
+   Focusing more on libraries and frameworks optimizing                         independent of the specific application domain, while the
+loop-dominated codes, Python-based Loo.py [Klöckner 2014],                      DMP abstractions are focused on halo exchanges specific
+generates code for OpenCL/CUDA, Chill [Chen et al. 2008]                        to FD stencil computations. Both enable the sharing of opti-
+guides high-level loop transformations, YASK [Yount et al.                      mizations and code generation strategies for message pass-
+2016] specializing in data layout transformations to optimize                   ing across stencil computations that target supercomputers.
+for high-bandwidth Intel architectures. Numba [Lam et al.                       Our evaluation across stencil kernel workloads from De-
+2015] uses decorators for runtime-acceleration of Python                        vito and PSyclone shows competitive and even improved
+code using LLVM as a backend. Notable annotation-based                          performance while broadening the set of targets.
+approaches include Tai-Chi [Hu et al. 2019] and DaCe [Zio-                         We hope that this work on HPC abstractions for MPI and
+gas et al. 2021].                                                               distributed-memory code generation transcends the specific
+   Regarding frameworks to assist DSL developers in build-                      application domains of our DSLs and motivates further re-
+ing DSLs for HPC code, AnyDSL [Leißa et al. 2018] provides                      search on exploiting synergies enabled by collaborations
+composable DSL development using partial evaluation. Julia                      across DSL and compiler frameworks in HPC. We aim to
+[Bezanson et al. 2017] combines dynamic types with the abil-                    establish a cohesive ecosystem of HPC-oriented IRs within
+ity to generate HPC code. Python-based projects like Codon                      the compiler landscape, facilitating reasoning and HPC code
+[Shajii et al. 2023], features static typing and compilation                    generation. These IRs promote modularity and interoperabil-
+via LLVM, showcasing notable speedups compared to native                        ity by abstracting away from domain-specific considerations,
+Python routines and Mojo [Modular [n. d.]] as a Pythonic                        aiming to enable code generation for efficient and scalable
+frontend for MLIR, displays a significant performance boost                     codes across DSLs targeting problems other than stencils.
+over state-of-the-art tools. Finally, the MSF’s [Coullon et al.                    A limitation identified by our benchmarking has been
+2019] approach differs in addressing the sharing of com-                        in the existing MLIR lowerings from the scf dialect to the
+mon abstractions between stencil frameworks, providing a                        OpenMP and GPU dialects. Further work optimizing these
+                                                                                                                         Bisbas, Lydike, Bauer, Brown et al.
+
+
+would be beneficial, potentially requiring developing be-                       Alexander A. Auer, Gerald Baumgartner, David E. Bernholdt, Alina Bibireata,
+spoke lowerings which are able to consider the wider con-                          Venkatesh Choppella, Daniel Cociorva, Xiaoyang Gao, Robert Har-
+text that an scf.parallel operation sits within. The ability to                     rison, Sriram Krishnamoorthy, Sandhya Krishnan, Chi-Chung Lam,
+                                                                                    Qingda Lu, Marcel Nooijen, Russell Pitzer, J. Ramanujam, P. Sadayap-
+support one parallel region across all scf.parallel loops in                        pan, and Alexander Sibiryakov. 2006. Automatic code generation for
+OpenMP and finer-grained control over the synchronization                           many-body electronic structure methods: the tensor contraction en-
+of GPU kernels are important aspects that would likely de-                          gine. Molecular Physics 104, 2 (2006), 211–228. https://doi.org/10.1080/
+liver significant performance improvements for codes like                           00268970500275780
+the tracer advection benchmark. Further work includes en-                       Jeff Bezanson, Alan Edelman, Stefan Karpinski, and Viral B. Shah. 2017.
+                                                                                    Julia: A fresh approach to numerical computing. SIAM Rev. 59, 1 (Sept.
+hancing the decomposition techniques to support advanced                            2017), 65–98. https://doi.org/10.1137/141000671
+exchange schemes and DMP/MPI optimizations, such as di-                         George Bisbas, Fabio Luporini, Mathias Louboutin, Rhodri Nelson, Gerard J.
+agonal communications in the cartesian grid topology and                            Gorman, and Paul H. J. Kelly. 2021. Temporal blocking of finite-difference
+communication/computation overlap. The abstractions pre-                            stencil operators with sparse “off-the-grid” sources. In 2021 IEEE Interna-
+sented in this paper aim to be modular and extensible build-                        tional Parallel and Distributed Processing Symposium (IPDPS). 497–506.
+                                                                                    https://doi.org/10.1109/IPDPS49936.2021.00058
+ing blocks to facilitate these future developments.                             George Bisbas, Rhodri Nelson, Mathias Louboutin, Paul H. J. Kelly, Fabio
+                                                                                    Luporini, and Gerard Gorman. 2023. Automated MPI code generation
+Acknowledgments                                                                     for scalable finite-difference solvers. arXiv:2312.13094 [cs.DC]
+                                                                                Nick Brown. 2020. Exploring the acceleration of Nekbone on reconfigurable
+This work was supported by the Engineering and Physical                             architectures. In 2020 IEEE/ACM International Workshop on Heterogeneous
+Sciences Research Council (EPSRC) grants EP/W007789/1                               High-performance Reconfigurable Computing (H2RC). 19–28. https://doi.
+and EP/W007940/1. The authors would like to thank the                               org/10.1109/H2RC51942.2020.00008
+shepherd and the reviewers for their comments and allocated                     Nick Brown. 2021. Accelerating advection for atmospheric modelling on
+time towards improving this work. The authors thank the                            Xilinx and Intel FPGAs. In 2021 IEEE International Conference on Cluster
+                                                                                    Computing (CLUSTER). 767–774. https://doi.org/10.1109/Cluster48925.
+xDSL, Devito, and PsyClone communities for their comments                           2021.00113
+and discussions.                                                                Nick Brown, Michele Weiland, Adrian Hill, Ben Shipway, Chris Maynard,
+                                                                                   Thomas Allen, and Mike Rezny. 2015. A highly scalable Met Office NERC
+References                                                                          Cloud model. In Proceedings of the 3rd International Conference on Exas-
+                                                                                    cale Applications and Software (Edinburgh, UK) (EASC ’15). University of
+Martín Abadi, Ashish Agarwal, Paul Barham, Eugene Brevdo, Zhifeng                   Edinburgh, GBR, 132–137.
+    Chen, Craig Citro, Greg S. Corrado, Andy Davis, Jeffrey Dean, Matthieu      Simon Byrne, Lucas C. Wilcox, and Valentin Churavy. 2021. MPI.jl: Julia
+    Devin, Sanjay Ghemawat, Ian Goodfellow, Andrew Harp, Geoffrey Irv-              bindings for the Message Passing Interface. Proceedings of the JuliaCon
+    ing, Michael Isard, Yangqing Jia, Rafal Jozefowicz, Lukasz Kaiser, Manju-       Conferences 1, 1 (2021), 68. https://doi.org/10.21105/jcon.00068
+    nath Kudlur, Josh Levenberg, Dandelion Mané, Rajat Monga, Sherry            Emilio Castillo, Nikhil Jain, Marc Casas, Miquel Moreto, Martin Schulz,
+    Moore, Derek Murray, Chris Olah, Mike Schuster, Jonathon Shlens,                Ramon Beivide, Mateo Valero, and Abhinav Bhatele. 2019. Optimizing
+    Benoit Steiner, Ilya Sutskever, Kunal Talwar, Paul Tucker, Vincent Van-         Computation-Communication Overlap in Asynchronous Task-Based
+    houcke, Vijay Vasudevan, Fernanda Viégas, Oriol Vinyals, Pete Warden,           Programs. In Proceedings of the ACM International Conference on Super-
+    Martin Wattenberg, Martin Wicke, Yuan Yu, and Xiaoqiang Zheng. 2015.            computing (Phoenix, Arizona) (ICS ’19). Association for Computing Ma-
+    TensorFlow: Large-Scale Machine Learning on Heterogeneous Systems.              chinery, New York, NY, USA, 380–391. https://doi.org/10.1145/3330345.
+    https://www.tensorflow.org/ Software available from tensorflow.org.             3330379
+Martín Abadi, Paul Barham, Jianmin Chen, Zhifeng Chen, Andy Davis, Jef-
+                                                                                Chun Chen, Jacqueline Chame, and Mary Hall. 2008. CHiLL: A framework for
+    frey Dean, Matthieu Devin, Sanjay Ghemawat, Geoffrey Irving, Michael            composing high-level loop transformations. Technical Report 08-897. Uni-
+    Isard, Manjunath Kudlur, Josh Levenberg, Rajat Monga, Sherry Moore,            versity of Southern California. https://citeseerx.ist.psu.edu/document?
+    Derek G. Murray, Benoit Steiner, Paul Tucker, Vijay Vasudevan, Pete             doi=6a4620589f63f3385707d2d590f7b7dc8ee4d74f
+    Warden, Martin Wicke, Yuan Yu, and Xiaoqiang Zheng. 2016. Tensor-           Matthias Christen, Olaf Schenk, and Helmar Burkhart. 2011. PATUS: a Code
+    Flow: a system for large-scale machine learning. In Proceedings of the          Generation and Autotuning Framework for Parallel Iterative Stencil
+    12th USENIX Conference on Operating Systems Design and Implementa-              Computations on Modern Microarchitectures. In Proceedings of the 2011
+    tion (Savannah, GA, USA) (OSDI’16). USENIX Association, USA, 265–283.           IEEE International Parallel & Distributed Processing Symposium (IPDPS
+    https://dl.acm.org/doi/10.5555/3026877.3026899                                 ’11). IEEE Computer Society, Washington, DC, USA, 676–687. https:
+S. V. Adams, R. W. Ford, M. Hambley, J. M. Hobson, I. Kavčič, C. M. Maynard,       //doi.org/10.1109/IPDPS.2011.70
+    T. Melvin, E. H. Müller, S. Mullerworth, A. R. Porter, M. Rezny, B. J.      Hélène Coullon, Julien Bigot, and Christian Pérez. 2019. Extensibility and
+    Shipway, and R. Wong. 2019. LFRic: Meeting the challenges of scalability        composability of a multi-stencil domain specific framework. International
+    and performance portability in Weather and Climate models. J. Parallel          Journal of Parallel Programming 47 (2019), 1046–1085. https://doi.org/
+    and Distrib. Comput. 132 (2019), 383–396. https://doi.org/10.1016/j.jpdc.      10.1007/s10766-017-0539-5
+    2019.02.007                                                                 Carlos Cueto, Oscar Bates, George Strong, Javier Cudeiro, Fabio Luporini,
+Anton Afanasyev, Mauro Bianco, Lukas Mosimann, Carlos Osuna, Felix                  Òscar Calderón Agudo, Gerard Gorman, Lluis Guasch, and Meng-Xing
+    Thaler, Hannes Vogt, Oliver Fuhrer, Joost VandeVondele, and Thomas C.          Tang. 2022. Stride: A flexible software platform for high-performance
+    Schulthess. 2021. GridTools: a framework for portable weather and               ultrasound computed tomography. Computer Methods and Programs
+    climate applications. SoftwareX 15 (2021), 100707. https://doi.org/10.          in Biomedicine 221 (2022), 106855. https://doi.org/10.1016/j.cmpb.2022.
+    1016/j.softx.2021.100707                                                       106855
+Martin Sandve Alnæs. 2012. UFL: a finite element form language. Springer        Ron Cytron, Jeanne Ferrante, Barry K. Rosen, Mark N. Wegman, and F. Ken-
+    Berlin Heidelberg, Berlin, Heidelberg, 303–338. https://doi.org/10.1007/        neth Zadeck. 1991. Efficiently computing static single assignment form
+    978-3-642-23099-8_17
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+    and the control dependence graph. ACM Trans. Program. Lang. Syst. 13,        Eric Heisler, Aadesh Deshmukh, Sandip Mazumder, Ponnuswamy Sadayap-
+   4 (oct 1991), 451–490. https://doi.org/10.1145/115372.115320                     pan, and Hari Sundar. 2023. Multi-discretization domain specific lan-
+Tyler Denniston, Shoaib Kamil, and Saman Amarasinghe. 2016. Distributed             guage and code generation for differential equations. Journal of Com-
+    Halide. In Proceedings of the 21st ACM SIGPLAN Symposium on Princi-             putational Science 68 (2023), 101981. https://doi.org/10.1016/j.jocs.2023.
+    ples and Practice of Parallel Programming (Barcelona, Spain) (PPoPP ’16).       101981
+   Association for Computing Machinery, New York, NY, USA, Article 5,            Tom Henretty, Kevin Stock, Louis-Noël Pouchet, Franz Franchetti, J. Ra-
+   12 pages. https://doi.org/10.1145/2851141.2851157                                manujam, and P. Sadayappan. 2011. Data Layout Transformation for
+Zachary DeVito, Niels Joubert, Francisco Palacios, Stephen Oakley, Montser-         Stencil Computations on Short-Vector SIMD Architectures. In Compiler
+    rat Medina, Mike Barrientos, Erich Elsen, Frank Ham, Alex Aiken,                Construction, Jens Knoop (Ed.). Springer Berlin Heidelberg, Berlin, Hei-
+    Karthik Duraisamy, Eric Darve, Juan Alonso, and Pat Hanrahan. 2011.             delberg, 225–245. https://doi.org/10.1007/978-3-642-19861-8_13
+    Liszt: A domain specific language for building portable mesh-based           M. L. Hines and N. T. Carnevale. 2000. Expanding NEURON’s Repertoire of
+    PDE solvers. In SC ’11: Proceedings of 2011 International Conference for        Mechanisms with NMODL. Neural Computation 12, 5 (05 2000), 995–1007.
+    High Performance Computing, Networking, Storage and Analysis. 1–12.             https://doi.org/10.1162/089976600300015475
+    https://doi.org/10.1145/2063384.2063396                                      Yuanming Hu, Tzu-Mao Li, Luke Anderson, Jonathan Ragan-Kelley, and
+Schuyler Eldridge, Prithayan Barua, Aliaksei Chapyzhenka, Adam Izraele-             Frédo Durand. 2019. Taichi: A Language for High-Performance Com-
+   vitz, Jack Koenig, Chris Lattner, Andrew Lenharth, George Leontiev,              putation on Spatially Sparse Data Structures. ACM Trans. Graph. 38, 6,
+    Fabian Schuiki, Ram Sunder, Andrew Young, and Richard Xia. 2021.                Article 201 (2019), 16 pages. https://doi.org/10.1145/3355089.3356506
+    MLIR as hardware compiler infrastructure. In Workshop on Open-Source         Christian T. Jacobs, Satya P. Jammy, and Neil D. Sandham. 2017. OpenSBLI:
+    EDA Technology (WOSET). https://woset-workshop.github.io/PDFs/                  A framework for the automated derivation and parallel execution of
+    2021/a06.pdf                                                                    finite difference solvers on a range of computer architectures. Journal of
+Mohamed Essadki, Bertrand Michel, Bruno Maugars, Oleksandr Zinenko,                 Computational Science 18 (2017), 12–23. https://doi.org/10.1016/j.jocs.
+    Nicolas Vasilache, and Albert Cohen. 2023. Code Generation for In-Place         2016.11.001
+    Stencils. In Proceedings of the 21st ACM/IEEE International Symposium        Fredrik Kjolstad, Shoaib Kamil, Stephen Chou, David Lugato, and Saman
+    on Code Generation and Optimization (Montréal, QC, Canada) (CGO                 Amarasinghe. 2017. The tensor algebra compiler. Proc. ACM Program.
+    2023). Association for Computing Machinery, New York, NY, USA, 2–13.            Lang. 1, OOPSLA, Article 77 (2017), 29 pages. https://doi.org/10.1145/
+    https://doi.org/10.1145/3579990.3580006                                         3133901
+Mathieu Fehr, Michel Weber, Christian Ulmann, Alexandre Lopoukhine,              Andreas Klöckner. 2014. Loo.py: transformation-based code generation for
+    Martin Lücke, Théo Degioanni, Michel Steuwer, and Tobias Grosser. 2023.         GPUs and CPUs. In Proceedings of ACM SIGPLAN International Workshop
+    Sidekick compilation with xDSL. arXiv:2311.07422 [cs.PL]                        on Libraries, Languages, and Compilers for Array Programming (Edin-
+Sanath Govindarajan and William S. Moses. 2020. SyFER-MLIR: Integrat-               burgh, United Kingdom) (ARRAY’14). Association for Computing Machin-
+    ing Fully Homomorphic Encryption Into the MLIR Compiler Frame-                  ery, New York, NY, USA, 82–87. https://doi.org/10.1145/2627373.2627387
+   work. https://math.mit.edu/research/highschool/primes/materials/              Sebastian Kuckuk and Harald Köstler. 2016. Automatic Generation of
+    2020/Govindarajan-Moses.pdf                                                     Massively Parallel Codes from ExaSlang. Computation 4, 3 (2016).
+Tobias Gysi, Christoph Müller, Oleksandr Zinenko, Stephan Herhut, Eddie             https://doi.org/10.3390/computation4030027
+    Davis, Tobias Wicky, Oliver Fuhrer, Torsten Hoefler, and Tobias Grosser.     Siu Kwan Lam, Antoine Pitrou, and Stanley Seibert. 2015. Numba: a LLVM-
+    2021. Domain-Specific Multi-Level IR Rewriting for GPU: The Open                based Python JIT compiler. In Proceedings of the Second Workshop on
+    Earth Compiler for GPU-accelerated Climate Simulation. ACM Trans.               the LLVM Compiler Infrastructure in HPC (Austin, Texas) (LLVM ’15).
+    Archit. Code Optim. 18, 4 (2021), 51:1–51:23. https://doi.org/10.1145/          Association for Computing Machinery, New York, NY, USA, Article 7,
+    3469030                                                                         6 pages. https://doi.org/10.1145/2833157.2833162
+Tobias Gysi, Carlos Osuna, Oliver Fuhrer, Mauro Bianco, and Thomas C.            Chris Lattner, Mehdi Amini, Uday Bondhugula, Albert Cohen, Andy Davis,
+    Schulthess. 2015. STELLA: a domain-specific tool for structured grid            Jacques Pienaar, River Riddle, Tatiana Shpeisman, Nicolas Vasilache,
+    methods in weather and climate models. In Proceedings of the Interna-           and Oleksandr Zinenko. 2021. MLIR: Scaling Compiler Infrastruc-
+    tional Conference for High Performance Computing, Networking, Storage           ture for Domain Specific Computation. In 2021 IEEE/ACM International
+    and Analysis, SC 2015, Austin, TX, USA, November 15-20, 2015, Jackie            Symposium on Code Generation and Optimization (CGO). IEEE, 2–14.
+    Kern and Jeffrey S. Vetter (Eds.). ACM, New York, NY, USA, 41:1–41:12.          https://doi.org/10.1109/CGO51591.2021.9370308
+    https://doi.org/10.1145/2807591.2807627                                      Roland Leißa, Klaas Boesche, Sebastian Hack, Arsène Pérard-Gayot,
+David A. Ham, Paul H. J. Kelly, Lawrence Mitchell, Colin J. Cotter, Robert C.       Richard Membarth, Philipp Slusallek, André Müller, and Bertil Schmidt.
+    Kirby, Koki Sagiyama, Nacime Bouziani, Sophia Vorderwuelbecke,                  2018. AnyDSL: a partial evaluation framework for programming high-
+   Thomas J. Gregory, Jack Betteridge, Daniel R. Shapero, Reuben W. Nixon-          performance libraries. Proc. ACM Program. Lang. 2, OOPSLA (2018),
+    Hill, Connor J. Ward, Patrick E. Farrell, Pablo D. Brubeck, India Marsden,      119:1–119:30. https://doi.org/10.1145/3276489
+   Thomas H. Gibson, Miklós Homolya, Tianjiao Sun, Andrew T. T. McRae,           Christian Lengauer, Sven Apel, Matthias Bolten, Shigeru Chiba, Ulrich
+    Fabio Luporini, Alastair Gregory, Michael Lange, Simon W. Funke, Flo-           Rüde, Jürgen Teich, Armin Größlinger, Frank Hannig, Harald Köstler,
+    rian Rathgeber, Gheorghe-Teodor Bercea, and Graham R. Markall. 2023.            Lisa Claus, Alexander Grebhahn, Stefan Groth, Stefan Kronawitter, Se-
+    Firedrake User Manual (first ed.). Imperial College London and Uni-             bastian Kuckuk, Hannah Rittich, Christian Schmitt, and Jonas Schmitt.
+   versity of Oxford and Baylor University and University of Washington.            2020. ExaStencils: Advanced Multigrid Solver Generation. In Soft-
+    https://doi.org/10.25561/104839                                                 ware for Exascale Computing - SPPEXA 2016-2019, Hans-Joachim Bun-
+Jeff Hammond, Lisandro Dalcin, Erik Schnetter, Marc Pérache, Jean-                  gartz, Severin Reiz, Benjamin Uekermann, Philipp Neumann, and Wolf-
+    Baptiste Besnard, Jed Brown, Gonzalo Brito Gadeschi, Simon Byrne,               gang E. Nagel (Eds.). Springer International Publishing, Cham, 405–452.
+    Joseph Schuchart, and Hui Zhou. 2023. MPI Application Binary In-                https://doi.org/10.1007/978-3-030-47956-5_14
+    terface Standardization. In Proceedings of the 30th European MPI Users’      Mingzhen Li, Bangduo Chen, Hailong Yang, Zhongzhi Luan, and Depei
+    Group Meeting (<conf-loc>, <city>Bristol</city>, <country>United King-          Qian. 2024. Building a domain-specific compiler for emerging processors
+    dom</country>, </conf-loc>) (EuroMPI ’23). Association for Computing            with a reusable approach. In Science China Information Sciences, Vol. 67.
+    Machinery, New York, NY, USA, Article 1, 12 pages. https://doi.org/10.          https://doi.org/10.1007/s11432-022-3727-6
+   1145/3615318.3615319
+                                                                                                                          Bisbas, Lydike, Bauer, Brown et al.
+
+
+Mingzhen Li, Yi Liu, Hailong Yang, Yongmin Hu, Qingxiao Sun, Bang-                    Programming Languages and Operating Systems (Istanbul, Turkey) (ASP-
+   duo Chen, Xin You, Xiaoyan Liu, Zhongzhi Luan, and Depei Qian.                     LOS ’15). Association for Computing Machinery, New York, NY, USA,
+   2021. Automatic Code Generation and Optimization of Large-Scale                    429–443. https://doi.org/10.1145/2694344.2694364
+   Stencil Computation on Many-Core Processors. In Proceedings of the             Samuel Omlin, Ludovic Räss, and Ivan Utkin. 2022. Distributed Paralleliza-
+   50th International Conference on Parallel Processing (Lemont, IL, USA)             tion of xPU Stencil Computations in Julia. arXiv:2211.15716 [cs.DC]
+   (ICPP ’21). ACM, New York, NY, USA, Article 34, 12 pages. https:               Adam Paszke, Sam Gross, Francisco Massa, Adam Lerer, James Bradbury,
+   //doi.org/10.1145/3472456.3473517                                                  Gregory Chanan, Trevor Killeen, Zeming Lin, Natalia Gimelshein, Luca
+Chunhua Liao, Pei-Hung Lin, Daniel J. Quinlan, Yue Zhao, and Xipeng Shen.            Antiga, Alban Desmaison, Andreas Köpf, Edward Yang, Zach DeVito,
+   2015. Enhancing Domain Specific Language Implementations through                   Martin Raison, Alykhan Tejani, Sasank Chilamkurthy, Benoit Steiner, Lu
+   Ontology. In Proceedings of the 5th International Workshop on Domain-              Fang, Junjie Bai, and Soumith Chintala. 2019. PyTorch: an imperative
+   Specific Languages and High-Level Frameworks for High Performance                  style, high-performance deep learning library. In Proceedings of the
+   Computing (Austin, Texas) (WOLFHPC ’15). ACM, New York, NY, USA,                   33rd International Conference on Neural Information Processing Systems.
+   Article 3, 9 pages. https://doi.org/10.1145/2830018.2830022                        Curran Associates Inc., Red Hook, NY, USA. https://dl.acm.org/doi/10.
+A. Logg, K.A. Mardal, and G. Wells (Eds.). 2012. Automated Solution of                5555/3454287.3455008
+   Differential Equations by the Finite Element Method: The FEniCS Book.          Steve A Piacsek and Gareth P Williams. 1970. Conservation properties of
+   Springer Berlin Heidelberg. https://doi.org/10.1007/978-3-642-23099-8              convection difference schemes. J. Comput. Phys. 6, 3 (1970), 392–405.
+M. Louboutin, M. Lange, F. Luporini, N. Kukreja, P. A. Witte, F. J. Her-              https://doi.org/10.1016/0021-9991(70)90038-0
+   rmann, P. Velesko, and G. J. Gorman. 2019. Devito (v3.1.0): an em-             A. R. Porter, J. Appleyard, M. Ashworth, R. W. Ford, J. Holt, H. Liu, and
+   bedded domain-specific language for finite differences and geophysical             G. D. Riley. 2018. Portable multi- and many-core performance for finite-
+   exploration. Geoscientific Model Development 12, 3 (2019), 1165–1187.              difference or finite-element codes – application to the free-surface com-
+   https://doi.org/10.5194/gmd-12-1165-2019                                           ponent of NEMO (NEMOLite2D 1.0). Geoscientific Model Development
+Fabio Luporini, Mathias Louboutin, Michael Lange, Navjot Kukreja, Philipp             11, 8 (2018), 3447–3464. https://doi.org/10.5194/gmd-11-3447-2018
+   Witte, Jan Hückelheim, Charles Yount, Paul H. J. Kelly, Felix J. Herrmann,     M. Puschel, J. M. F. Moura, J. R. Johnson, D. Padua, M. M. Veloso, B. W.
+   and Gerard J. Gorman. 2020. Architecture and Performance of Devito, a              Singer, Jianxin Xiong, F. Franchetti, A. Gacic, Y. Voronenko, K. Chen,
+   System for Automated Stencil Computation. ACM Trans. Math. Softw.                  R. W. Johnson, and N. Rizzolo. 2005. SPIRAL: Code Generation for DSP
+   46, 1, Article 6 (apr 2020), 28 pages. https://doi.org/10.1145/3374916            Transforms. Proc. IEEE 93, 2 (2005), 232–275. https://doi.org/10.1109/
+Kingshuk Majumder and Uday Bondhugula. 2024. HIR: An MLIR-based                       JPROC.2004.840306
+   Intermediate Representation for Hardware Accelerator Description. ,            Jonathan Ragan-Kelley, Connelly Barnes, Andrew Adams, Sylvain Paris,
+   13 pages. https://doi.org/10.1145/3623278.3624767                                  Frédo Durand, and Saman P. Amarasinghe. 2013. Halide: a language and
+Naoya Maruyama, Tatsuo Nomura, Kento Sato, and Satoshi Matsuoka. 2011.                compiler for optimizing parallelism, locality, and recomputation in im-
+   Physis: An Implicitly Parallel Programming Model for Stencil Computa-              age processing pipelines. In ACM SIGPLAN Conference on Programming
+   tions on Large-Scale GPU-Accelerated Supercomputers. In Proceedings of             Language Design and Implementation, PLDI ’13, Seattle, WA, USA, June
+   2011 International Conference for High Performance Computing, Network-             16-19, 2013, Hans-Juergen Boehm and Cormac Flanagan (Eds.). ACM,
+   ing, Storage and Analysis (Seattle, Washington) (SC ’11). ACM, New York,           New York, NY, USA, 519–530. https://doi.org/10.1145/2491956.2462176
+   NY, USA, Article 11, 12 pages. https://doi.org/10.1145/2063384.2063398         Mahesh Ravishankar, Justin Holewinski, and Vinod Grover. 2015. Forma:
+Thomas Melvin, Steve Mullerworth, Rupert Ford, Chris Maynard, and Mike               A DSL for Image Processing Applications to Target GPUs and Multi-
+   Hobson. 2017. LFRic: Building a new Unified Model. In EGU General                  Core CPUs. In Proceedings of the 8th Workshop on General Purpose
+   Assembly Conference Abstracts. 13021.                                              Processing Using GPUs (San Francisco, CA, USA) (GPGPU-8). Associ-
+Aaron Meurer, Christopher P. Smith, Mateusz Paprocki, Ondřej Čertík,                  ation for Computing Machinery, New York, NY, USA, 109–120. https:
+   Sergey B. Kirpichev, Matthew Rocklin, Amit Kumar, Sergiu Ivanov, Ja-              //doi.org/10.1145/2716282.2716290
+   son K. Moore, Sartaj Singh, Thilina Rathnayake, Sean Vig, Brian E.             Prashant Rawat, Martin Kong, Tom Henretty, Justin Holewinski, Kevin
+   Granger, Richard P. Muller, Francesco Bonazzi, Harsh Gupta, Shivam                 Stock, Louis-Noël Pouchet, J. Ramanujam, Atanas Rountev, and P. Sa-
+   Vats, Fredrik Johansson, Fabian Pedregosa, Matthew J. Curry, Andy R.               dayappan. 2015. SDSLc: A Multi-Target Domain-Specific Compiler for
+   Terrel, Štěpán Roučka, Ashutosh Saboo, Isuru Fernando, Sumith Ku-                  Stencil Computations. In Proceedings of the 5th International Workshop
+   lal, Robert Cimrman, and Anthony Scopatz. 2017. SymPy: symbolic                    on Domain-Specific Languages and High-Level Frameworks for High Per-
+   computing in Python. PeerJ Computer Science 3 (Jan. 2017), e103.                   formance Computing (Austin, Texas) (WOLFHPC ’15). ACM, New York,
+   https://doi.org/10.7717/peerj-cs.103                                               NY, USA, Article 6, 10 pages. https://doi.org/10.1145/2830018.2830025
+George Mitenkov, Ioannis Magkanaris, Omar Awile, Pramod Kumbhar,                  Prashant Singh Rawat, Miheer Vaidya, Aravind Sukumaran-Rajam, Mahesh
+   Felix Schürmann, and Alastair F. Donaldson. 2023. MOD2IR: High-                    Ravishankar, Vinod Grover, Atanas Rountev, Louis Noel Pouchet, and
+   Performance Code Generation for a Biophysically Detailed Neuronal                  P. Sadayappan. 2018. Domain-Specific Optimization and Generation of
+   Simulation DSL. In Proceedings of the 32nd ACM SIGPLAN International               High-Performance GPU Code for Stencil Computations. Proc. IEEE 106,
+   Conference on Compiler Construction (Montréal, QC, Canada) (CC 2023).              11 (2018), 1902–1920. https://doi.org/10.1109/JPROC.2018.2862896
+   ACM, New York, NY, USA, 203–215. https://doi.org/10.1145/3578360.              Prashant Singh Rawat, Miheer Vaidya, Aravind Sukumaran-Rajam, Atanas
+   3580268                                                                            Rountev, Louis-Noël Pouchet, and P. Sadayappan. 2019. On Opti-
+Modular. [n. d.]. Mojo: Programming language for all of AI. https://www.              mizing Complex Stencils on GPUs. In 2019 IEEE International Parallel
+   modular.com/mojo                                                                   and Distributed Processing Symposium (IPDPS). IEEE, 641–652. https:
+G. R. Mudalige, I. Z. Reguly, S. P. Jammy, C. T. Jacobs, M. B. Giles, and N. D.      //doi.org/10.1109/IPDPS.2019.00073
+   Sandham. 2019. Large-scale performance of a DSL-based multi-block              István Z. Reguly, Gihan R. Mudalige, Carlo Bertolli, Michael B. Giles, Adam
+   structured-mesh application for Direct Numerical Simulation. J. Parallel           Betts, Paul H. J. Kelly, and David Radford. 2016. Acceleration of a Full-
+   and Distrib. Comput. 131 (2019), 130–146. https://doi.org/10.1016/j.jpdc.          Scale Industrial CFD Application with OP2. IEEE Transactions on Parallel
+   2019.04.019                                                                        and Distributed Systems 27, 5 (2016), 1265–1278. https://doi.org/10.1109/
+Ravi Teja Mullapudi, Vinay Vasista, and Uday Bondhugula. 2015. PolyMage:             TPDS.2015.2453972
+   Automatic Optimization for Image Processing Pipelines. In Proceedings          István Z. Reguly, Gihan R. Mudalige, and Michael B. Giles. 2018. Loop Tiling
+   of the Twentieth International Conference on Architectural Support for             in Large-Scale Stencil Codes at Run-Time with OPS. IEEE Trans. Parallel
+A shared compilation stack for distributed-memory parallelism in stencil DSLs
+
+
+   Distributed Syst. 29, 4 (2018), 873–886. https://doi.org/10.1109/TPDS.       Junchao Zhang, Jed Brown, Satish Balay, Jacob Faibussowitsch, Matthew
+   2017.2778161                                                                    Knepley, Oana Marin, Richard Tran Mills, Todd Munson, Barry F. Smith,
+G. Rodriguez-Canal, N. Brown, T. Dykes, J. Jones, and U. Haus. 2023a. Fortran      and Stefano Zampini. 2022. The PetscSF Scalable Communication Layer.
+   High-Level Synthesis: Reducing the Barriers to Accelerating HPC Codes           IEEE Transactions on Parallel and Distributed Systems 33, 4 (2022), 842–853.
+   on FPGAs. In 2023 33rd International Conference on Field-Programmable           https://doi.org/10.1109/TPDS.2021.3084070
+   Logic and Applications (FPL). IEEE Computer Society, Los Alamitos, CA,       Tuowen Zhao, Mary Hall, Hans Johansen, and Samuel Williams. 2021. Im-
+   USA, 10–18. https://doi.org/10.1109/FPL60245.2023.00010                         proving Communication by Optimizing On-Node Data Movement with
+Gabriel Rodriguez-Canal, Nick Brown, Maurice Jamieson, Emilien Bauer,              Data Layout. In Proceedings of the 26th ACM SIGPLAN Symposium on
+   Anton Lydike, and Tobias Grosser. 2023b. Stencil-HMLS: A multi-layered          Principles and Practice of Parallel Programming (Virtual Event, Republic
+   approach to the automatic optimisation of stencil codes on FPGA. In             of Korea) (PPoPP ’21). Association for Computing Machinery, New York,
+   Proceedings of the SC ’23 Workshops of The International Conference on          NY, USA, 304–317. https://doi.org/10.1145/3437801.3441598
+   High Performance Computing, Network, Storage, and Analysis (<conf-loc>,      Tuowen Zhao, Samuel Williams, Mary Hall, and Hans Johansen. 2018.
+   <city>Denver</city>, <state>CO</state>, <country>USA</country>,                 Delivering Performance-Portable Stencil Computations on CPUs and
+   </conf-loc>) (SC-W ’23). Association for Computing Machinery, New               GPUs Using Bricks. In 2018 IEEE/ACM International Workshop on Per-
+   York, NY, USA, 556–565. https://doi.org/10.1145/3624062.3624543                 formance, Portability and Productivity in HPC (P3HPC). 59–70. https:
+Science and Technology Facilities Council (STFC). 2021. PSycloneBench:             //doi.org/10.1109/P3HPC.2018.00009
+   small benchmarks used to inform the development of the PSyclone              Alexandros Nikolaos Ziogas, Timo Schneider, Tal Ben-Nun, Alexandru
+   Domain-Specific Compiler. https://github.com/stfc/PSycloneBench                 Calotoiu, Tiziano De Matteis, Johannes de Fine Licht, Luca Lavarini,
+   Accessed 2023-04-24.                                                            and Torsten Hoefler. 2021. Productivity, Portability, Performance: Data-
+Ariya Shajii, Gabriel Ramirez, Haris Smajlović, Jessica Ray, Bonnie Berger,        Centric Python. In Proceedings of the International Conference for High
+   Saman Amarasinghe, and Ibrahim Numanagić. 2023. Codon: A Compiler               Performance Computing, Networking, Storage and Analysis (St. Louis,
+   for High-Performance Pythonic Applications and DSLs. In Proceedings             Missouri) (SC ’21). Association for Computing Machinery, New York, NY,
+   of the 32nd ACM SIGPLAN International Conference on Compiler Con-               USA, Article 95, 13 pages. https://doi.org/10.1145/3458817.3476176
+   struction (Montréal, QC, Canada) (CC 2023). ACM, New York, NY, USA,
+   191–202. https://doi.org/10.1145/3578360.3580275
+Michel Steuwer, Christian Fensch, Sam Lindley, and Christophe Dubach.
+   2015. Generating Performance Portable Code Using Rewrite Rules: From
+   High-Level Functional Expressions to High-Performance OpenCL Code.
+   SIGPLAN Not. 50, 9 (aug 2015), 205–217. https://doi.org/10.1145/2858949.
+   2784754
+Yuan Tang, Rezaul Alam Chowdhury, Bradley C. Kuszmaul, Chi-Keung
+   Luk, and Charles E. Leiserson. 2011. The Pochoir Stencil Compiler. In
+   Proceedings of the Twenty-third Annual ACM Symposium on Parallelism in
+   Algorithms and Architectures (San Jose, California, USA) (SPAA ’11). ACM,
+   New York, NY, USA, 117–128. https://doi.org/10.1145/1989493.1989508
+Felix Thaler, Stefan Moosbrugger, Carlos Osuna, Mauro Bianco, Hannes
+   Vogt, Anton Afanasyev, Lukas Mosimann, Oliver Fuhrer, Thomas C.
+   Schulthess, and Torsten Hoefler. 2019. Porting the COSMO Weather
+   Model to Manycore CPUs. In Proceedings of the Platform for Advanced
+   Scientific Computing Conference (Zurich, Switzerland) (PASC ’19). As-
+   sociation for Computing Machinery, New York, NY, USA, Article 13,
+   11 pages. https://doi.org/10.1145/3324989.3325723
+Arun Thangamani, Tiago Trevisan, Vincent Loechner, Stéphane Genaud,
+   and Bérenger Bramas. 2023. Lifting Code Generation of Cardiac Phys-
+   iology Simulation to Novel Compiler Technology. In 21st ACM/IEEE
+   International Symposium on Code Generation and Optimization (CGO’23).
+   ACM, ACM, New York, NY, USA, 68–80. https://doi.org/10.1145/3579990.
+   3580008
+Didem Unat, Xing Cai, and Scott B. Baden. 2011. Mint: Realizing CUDA
+   Performance in 3D Stencil Methods with Annotated C. In Proceedings of
+   the International Conference on Supercomputing (Tucson, Arizona, USA)
+   (ICS ’11). ACM, New York, NY, USA, 214–224. https://doi.org/10.1145/
+   1995896.1995932
+Hengjie Wang and Aparna Chandramowlishwaran. 2020. Pencil: A Pipelined
+   Algorithm for Distributed Stencils. In SC20: International Conference for
+   High Performance Computing, Networking, Storage and Analysis. 1–16.
+   https://doi.org/10.1109/SC41405.2020.00089
+Charles Yount, Josh Tobin, Alexander Breuer, and Alejandro Duran. 2016.
+   YASK - Yet Another Stencil Kernel: A Framework for HPC Stencil Code-
+   Generation and Tuning. In Sixth International Workshop on Domain-
+   Specific Languages and High-Level Frameworks for High Performance
+   Computing, WOLFHPC@SC 2016, Salt Lake, UT, USA, November 14, 2016.
+   IEEE Computer Society, 30–39. https://doi.org/10.1109/WOLFHPC.2016.
+   08
+

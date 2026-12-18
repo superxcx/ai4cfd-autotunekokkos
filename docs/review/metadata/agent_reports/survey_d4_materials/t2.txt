@@ -1,0 +1,1580 @@
+Received: Added at production
+
+Revised: Added at production
+
+Accepted: Added at production
+
+DOI: xxx/xxxx
+
+ARTICLE TYPE
+
+Scaled ILU Smoothers for Navier-Stokes Pressure Projection
+Stephen Thomas*1 | Arielle K. Carr2 | Paul Mullowney3 | Katarzyna Świrydowicz4 | Marcus S. Day5
+
+arXiv:2111.09512v7 [math.NA] 27 Nov 2023
+
+1 National Renewable Energy Laboratory,
+
+Golden, CO, USA, Email:
+Stephen.Thomas@nrel.gov
+2 Department of Computer Science and
+Engineering, Lehigh University, Bethlehem,
+PA, USA, Email: arg318@lehigh.edu
+3 AMD, Boulder, CO, USA, Email:
+Paul.Mullowney@amd.com
+4 Pacific Northwest National Laboratory,
+Richland, WA, USA, Email:
+kasia.swirydowicz@gmail.com
+5 National Renewable Energy Laboratory,
+Golden, CO, USA, Email:
+Marcus.Day@nrel.gov
+
+Summary
+
+Correspondence
+*Corresponding author
+
+Scaling is performed locally for a diagonal block of the global matrix because it is
+
+Incomplete LU (ILU) smoothers are effective in the algebraic multigrid (AMG) 𝑉 cycle for reducing high-frequency components of the error. However, the requisite
+direct triangular solves are comparatively slow on GPUs. Previous work has demonstrated the advantages of Jacobi iteration as an alternative to direct solution of these
+systems. Depending on the threshold and fill-level parameters chosen, the factors
+can be highly non-normal and Jacobi is unlikely to converge in a low number of
+iterations. We demonstrate that row scaling can reduce the departure from normality, allowing us to replace the inherently sequential solve with a rapidly converging
+Richardson iteration. There are several advantages beyond the lower compute time.
+applied directly to the factor. Further, an ILUT Schur complement smoother maintains a constant GMRES iteration count as the number of MPI ranks increases, and
+thus parallel strong-scaling is improved. Our algorithms have been incorporated into
+hypre, and we demonstrate improved time to solution for linear systems arising in the
+Nalu-Wind and PeleLM pressure solvers. For large problem sizes, GMRES+AMG
+executes at least five times faster when using iterative triangular solves compared
+with direct solves on massively-parallel GPUs.
+KEYWORDS:
+iterative triangular solvers, GPU acceleration, ILU smoother, algebraic multigrid
+
+1
+
+INTRODUCTION
+
+We consider an incomplete LU (e.g., ILU(𝑘), ILUTP) 1 factorization used within the Algebraic Multigrid (AMG) method for
+the low Mach Navier-Stokes pressure solvers, PeleLM 2 and Nalu-Wind 3 . Analogous geometric multigrid methods (GMG) are
+employed in the NekRS 4, 5 and ExaDG 6 pressure solvers. GMG operates on a hierarchy of nested grids with different resolutions
+and is effective for structured grid problems where the underlying mesh has a well-defined geometric structure. Our applications
+employ unstructured grids for which AMG is the appropriate choice. When employing ILU as smoothers within AMG, fast and
+accurate solvers for the resulting triangular systems are essential to achieve a low backward error. However, directly solving the
+triangular systems in the AMG solve phase may result in a significant performance bottleneck on massively parallel architectures.
+Iterative methods, like Richardson, offer an efficient alternative for approximating the sparse triangular solution 7, 8 , but these
+methods may fail to converge in a sufficiently small number of iterations when the 𝐿 or 𝑈 factor exhibit a high degree of
+non-normality. This can occur when factorizing ill-conditioned coefficient matrices 9 and is the case with the two applications
+considered. When the triangular factors are close to normal, it becomes possible to use the significantly faster sparse matrixvector (SpMV) products appearing in the Richardson iteration on GPU architectures. Thus, effective iterative methods avoid
+
+2
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+a large departure from normality, dep(𝑈 ) or dep(𝐿), of the triangular factors. The large departure from normality and high
+condition number 𝜅(𝐵) are mitigated by applying row scaling to the triangular factors. Substantial acceleration is thus achieved
+in the AMG solve phase for matrices of dimension larger than 10M exported from PeleLM 2 and Nalu-Wind 3 compared with
+direct solves and iterative solves without scaling.
+Linear systems of the form 𝐴𝑥 = 𝑏, where 𝐴 is a sparse symmetric 𝑛 × 𝑛 matrix, arise in “projection” methods for evolving
+variable-density incompressible and reacting flows in the low Mach flow regime. 𝐴 is highly ill-conditioned when using cutcell approaches to complex geometries, where non-covered cells that are cut by the domain boundary can have arbitrarily small
+volumes and areas 2 . For instance, the matrices from the PeleLM combustion model in section 6.1 have singular values spanning
+sixteen orders of magnitude. Re-ordering the unknowns into blocks is one technique for handling non-normal factors 8 . However,
+a reordering algorithm such as the reverse Cuthill-McKee algorithm (RCM) can increase the computational cost.
+Equilibration (i.e., scaling) techniques are generally designed to reduce the condition number of 𝐴 10, 11 and can therefore
+improve the accuracy of the solution to the linear system, particularly when using direct techniques1 . However, equilibration
+has received considerably less attention when used in conjunction with AMG. Even when equilibration is not performed, the 𝐿
+and 𝑈 factors can be highly non-normal 9 . Indeed, equilibration of ill-conditioned 𝐴 itself can also lead to highly non-normal
+factors 𝐿 and 𝑈 when subsequently computing the ILU factorization of 𝐴. In either case, when employing ILU smoothers that
+result in triangular factors with a large departure from normality, the use of Richardson iterative methods is rendered ineffective
+for approximately solving the triangular systems in the AMG solve phase. In these cases where we cannot reasonably avoid a
+high departure from normality a priori, and instead seek to reduce the departure from normality after the ILU factorization but
+prior to the triangular solve. We propose a technique to scale highly non-normal 𝑈 factors using row scaling, 𝐴 ≈ 𝐿𝐷𝑈 , where
+𝐷 is a diagonal matrix extracted from 𝑈 by row scaling.2 dep(𝐿) and 𝜅(𝐿) remain modest, and thus we scale only the 𝑈 factor.
+However, our approach extends to scaling both factors if necessary. Scaling leads to a significant reduction in both the condition
+number and departure from normality of the 𝑈 factor 13 .
+We also consider an ILUT Schur complement smoother and demonstrate that this maintains a constant Krylov solver iteration
+count as the number of MPI ranks increases. The Schur complement system represents the interface degrees of freedom at
+subdomain boundaries and are associated with the column indices corresponding to row indices owned by other MPI ranks in the
+hypre ParCSR block partitioning of the global matrix 14 . A single GMRES iteration is employed to solve the Schur complement
+system for the interface variables, followed by back-substitution for the internal variables using iterative triangular solves. A key
+observation is that the explicit residual computation 𝑟(𝑘) = 𝑏 − 𝐴𝑥(𝑘) is not needed for this single GMRES iteration, resulting in
+additional and significant computational cost saving. A hierarchical basis formulation of AMG based on the C-F block matrix
+partitioning and the Schur complement has been considered previously 15 , but can become expensive as the number of nonzeros
+in the coefficient matrix increases. A similar increase in cost is observed in our experiments, along with an increase in dep(𝑈 )
+and ‖𝑈𝑠 ‖2 . In our approach, these are mitigated by limiting the fill-in and with row scaling and the Richardson iteration can again
+be effectively applied, resulting in the comparatively inexpensive solution of the triangular systems for the internal variables on
+the GPU. This paper is organized as follows. Section 2 presents the low Mach Navier-Stokes equations for the PeleLM and NaluWind models. The AMG method is reviewed in section 3, along with smoothing techniques. Departure from normality and row
+scaling are also discussed. Equilibration of the triangular factors for the ILU smoother is presented in section 5. Implementation
+of AMG within the hypre 14 solver library is described in section 6, where a performance model is provided, and results are
+presented for linear systems from the PeleLM 2 and Nalu-Wind 16 pressure solvers. Conclusions are provided in section section 7,
+Contributions. To our knowledge, scaling of the 𝐿 or 𝑈 factors to reduce the condition number of the factors and thus mitigate
+high non-normality is a novel approach when applied within an ILU smoother for AMG. Incorporating our scaling strategy,
+along with the ILUT Schur complement smoother, into the AMG method applied to linear systems extracted from the PeleLM
+nodal pressure projection solver 2 and the Nalu-Wind pressure continuity solver 3 facilitates a GMRES+AMG execution time of
+at least five times faster when using iterative triangular solves on massively parallel GPUs. Scaling, in particular, reduces the
+condition number of 𝑈 and dep(𝑈 ) significantly, facilitating the use of a truncated Neumann series (Richardson) iteration to
+solve the triangular system. For the applications considered, scaling 𝐿 was found to be unnecessary, but our approach can be
+easily extended to cases when scaling is needed for both triangular factors. Our algorithms were incorporated into hypre 14 . We
+demonstrate the effectiveness and efficiency of our approach for important problems arising in low Mach Navier-Stokes pressure
+solvers solved using AMG.
+
+1 The instability of the solution to a linear system with an ill-conditioned coefficient matrix is well-known; see 12 Chapter 4.2
+2 Note that 𝐷 can also be factored out from 𝐿.
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+2
+2.1
+
+3
+
+LOW MACH INCOMPRESSIBLE NAVIER-STOKES
+PeleLM Combustion Model
+
+PeleLM is an adaptive mesh low Mach number combustion code developed and supported under DOE’s Exascale Computing
+Project. PeleLM features a variable-density projection scheme to ensure that the velocity field used to advect the state satisfies an
+elliptic divergence constraint. Physically, this constraint enforces a consistently evolving flow with a spatially uniform thermodynamic pressure across the domain. A key feature of the model is that the discretization is based on a conservative embedded
+boundary approach to represent complex boundary shapes. Intersections of domain boundaries with the underlying Cartesian
+grid can lead to arbitrarily small cell faces and volumes, which in turn can lead to highly ill-conditioned matrices representing
+the elliptic projection operator.
+The low Mach number flow equations represent the reacting Navier-Stokes flow equations in the low Mach number regime,
+where the characteristic fluid velocity is small compared to the sound speed, and the effect of acoustic wave propagation is
+unimportant to the overall dynamics of the system. Accordingly, acoustic wave propagation can be mathematically removed from
+the equations of motion, allowing for a numerical time step based on an advective CFL condition. This leads to an increase in the
+allowable time step of order 1∕𝑀 over an explicit, fully compressible method, where 𝑀 is the Mach number. In this mathematical
+framework, the total pressure is decomposed into the sum of a spatially constant (ambient) thermodynamic pressure and a
+perturbational pressure, 𝜋(𝑥, 𝑡), that drives the flow. The set of conservation equations specialized to the low Mach number
+regime is a system of partial differential equations with advection, diffusion, and reaction (ADR) processes that are constrained
+to evolve on the manifold of a spatially constant 𝑃0 (𝑡). Under suitable conditions, 𝜋(𝑥, 𝑡)∕𝑃0 (𝑡) = (𝑀 2 ).
+𝜕(𝜌𝒖)
++ ∇ ⋅ (𝜌𝒖 ⊗ 𝒖 + 𝜏) = −∇𝜋 + 𝜌𝑭 ,
+𝜕𝑡
+(
+)
+𝜕(𝜌𝑌𝑚 )
++ ∇ ⋅ 𝜌𝑌𝑚 𝒖 +  𝑚 = 𝜌𝜔̇ 𝑚 ,
+𝜕𝑡
+𝜕(𝜌ℎ)
++ ∇ ⋅ (𝜌ℎ𝒖 + ) = 0,
+𝜕𝑡
+𝜌 is the density, 𝒖 is the velocity, is the mass-weighted enthalpy, 𝑇 is temperature, 𝑌𝑚 is the mass fraction of species, and 𝜔̇ 𝑚 is the
+molar production rate for species 𝑚. Additionally, 𝜏 is the stress tensor,  is the heat flux and  𝑚 are the species diffusion fluxes.
+These transport fluxes require the evaluation of transport coefficients (e.g., the viscosity 𝜇, the conductivity, and the diffusivity
+matrix 𝐷, all of which are computed using the library EGLIB 17 ). The momentum source, 𝑭 , is an external forcing term. These
+evolution equations are supplemented by an equation of state for the thermodynamic pressure. For example, the ideal gas law,
+∑ 𝑌𝑚
+𝜌𝑇
+𝑃0 (𝜌, 𝑌𝑚 , 𝑇 ) =
+= 𝜌𝑇
+,
+𝑊
+𝑊𝑚
+𝑚
+can be used, where 𝑊𝑚 and 𝑊 are the species and mean molecular weights, respectively. To close the system we also require a
+relationship between enthalpy, species, and temperature. We adopt the definition used in the CHEMKIN 18 standard, and have
+∑
+ℎ = 𝑚 𝑌𝑚 ℎ𝑚 (𝑇 ), where ℎ𝑚 is the species enthalpy. Note that expressions for ℎ𝑚 (𝑇 ) incorporate the heat of formation for each
+∑
+∑
+species. Neither species diffusion nor reaction redistribute the total mass, hence 𝑚  𝑚 = 0 and 𝑚 𝜔̇ 𝑚 = 0. Thus, summing
+∑
+the species equations and using the definition 𝑚 𝑌𝑚 = 1, we obtain the continuity equation:
+𝜕𝜌
++ ∇ ⋅ 𝜌𝒖 = 0
+𝜕𝑡
+This, together with the conservation equations form a differential-algebraic equation (DAE) system that describes an evolution
+equation subject to the constraint of spatially constant thermodynamic pressure. A standard approach to attacking such a system
+computationally is to differentiate the constraint until it can be recast as an initial value problem. Following this procedure, set
+the thermodynamic pressure constant in the frame of the fluid, 𝐷𝑃0 ∕𝐷𝑡 = 0 and observe that if the initial conditions satisfy the
+constraint, this expression will enforce that it continues to satisfy the constraint over all time. Expanding this expression via the
+chain rule and continuity:
+∑ 1 𝐷𝑌𝑚
+1 𝐷𝑇
+∇⋅𝒖=
++𝑊
+= 𝑆.
+𝑇 𝐷𝑡
+𝑊𝑚 𝐷𝑡
+𝑚
+Thus the constraint here takes the form of a condition on the divergence of the flow. Note that the actual expressions will depend
+upon the chosen models for evaluating the transport fluxes.
+
+4
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+There are three different types of linear solves required to advance the velocity field. The first is the marker-and-cell (MAC)
+solve in order to obtain face-centered velocities used to compute advective fluxes. The second is the multi-component cellcentered solver that is used to obtain the provisional new-time velocities. Finally, a nodal solver is used to project these in order
+that they satisfy the constraint. We project the new-time velocity by solving the elliptic equation,
+[
+]
+𝛿𝑡
+𝑛+1,∗
+𝑛−1∕2
+𝐿𝜙=𝐷 𝒖
++ 𝑛+1∕2 𝐺 𝜋
+− 𝑆̂ 𝑛+1
+(1)
+𝜌
+for nodal values of 𝜙 and time index 𝑛. Here, 𝐿 represents a Laplacian of nodal data, computed using the standard bilinear
+finite-element approximation to ∇ (1∕𝜌𝑛+1∕2 ) ∇. Also 𝐷 is a discrete second-order operator that approximates the divergence at
+nodes from cell-centered data and 𝐺 approximates a cell-centered gradient from nodal data. Nodal values for 𝑆̂ 𝑛+1 required for
+this equation are obtained by interpolating the cell-centered values. Finally, we determine the new-time cell-centered velocity
+field using
+𝛿𝑡
+𝒖𝑛+1 = 𝒖𝑛+1,∗ − 𝑛+1∕2 𝐺 ( 𝜙 − 𝜋 𝑛−1∕2 )
+(2)
+𝜌
+
+2.2
+
+ExaWind Wind-Turbine Model
+
+The ExaWind ECP project aims to simulate the atmospheric boundary layer air flow through an entire wind farm on nextgeneration exascale-class computers. The primary physics codes in the ExaWind simulation environment are Nalu-Wind and
+AMR-Wind. Nalu-Wind and AMR-Wind are finite-volume-based CFD codes for the incompressible-flow Navier-Stokes governing equations. Nalu-Wind is an unstructured-grid solver that resolves the complex geometry of wind turbine blades and thin
+blade boundary layers. AMR-Wind is a block-structured-grid solver with adaptive mesh refinement (AMR) capabilities that captures the background turbulent atmospheric flow and turbine wakes. Nalu-Wind and AMR-Wind models are coupled through
+overset meshes. The equations consist of the mass-continuity equation for pressure and Helmholtz-type equations for transport
+of momentum and other scalars (e.g. those for turbulence models). For Nalu-Wind, simulation times are dominated by linearsystem setup and solution of the continuity and momentum equations. Both PeleLM and AMR-Wind are built on the AMReX
+software stack 19 , with hierarchical block structured meshes, and employ geometric multigrid as the primary solver, however,
+they both have the option of using the hypre library 20 to access alternative solvers, such as algebraic multigrid.
+An implicit BDF time integrator was employed with an adaptive (variable) time-step that can increase towards a target
+Courant-Friedrichs-Lewy (CFL) number. The momentum and pressure solutions obtained during time stepping are calculated
+by an incremental approximate pressure projection algorithm. The momentum and pressure equations are segregated and solved
+sequentially with implicit advection/diffusion. To describe the approximate pressure projection algorithm, consider the block
+(indefinite, saddle-point) matrix form of the discrete equations
+[
+][ ] [ ]
+𝐹 𝐺
+𝑢
+𝑓
+=
+,
+(3)
+𝐷 0
+𝑝
+0
+where the matrix 𝐹 will depend on the predicted, current and earlier time-levels. 𝐹 contains discrete contributions to the momentum equations from the time derivative, diffusion, and linearized advection terms. 𝐹 = 𝐼∕Δ𝑡+𝜇𝐿+𝑁, where 𝐿 is the Laplacian
+and 𝑁 linearized advection. The discrete gradient and divergence matrices are 𝐺 and 𝐷 respectively. The vector 𝑓 contains the
+additional terms for the momentum equations, e.g., body force terms, lagged stress tensor terms, etc. The right-hand side contains the appropriate terms, e.g., for a non-solenoidal velocity field. For more details, see Thomas et al. 3 . In order to derive a
+projection scheme, consider the time-split system of equations,
+[
+] [ 𝑛+1 ] [
+][ ] [ ]
+𝐹 𝐺
+𝑢
+𝐼 𝐺
+0
+𝑓
+,
+(4)
+𝑛+1 +
+𝑛 =
+𝐷 0
+Δ𝑝
+𝐷 0
+𝑝
+0
+where Δ𝑝𝑛+1 = 𝑝𝑛+1 − 𝑝𝑛 . Consider the block factorization of the matrix
+[
+] [
+][
+]
+𝐹 𝐺
+𝐹
+0
+𝐼 𝐹 −1 𝐺
+=
+.
+𝐷 0
+𝐷 −𝐷𝐹 −1 𝐺
+0 𝐼
+
+(5)
+
+Inversion of 𝐹 to form the Schur complement matrix 𝑀 = −𝐷𝐹 −1 𝐺 would be costly. The splittings approximate the inverse with
+the diagonal matrix [diag(𝐹 )]−1 . Nalu-Wind employs an approximate projection scheme that introduces an auxiliary projection
+time-scale, determined by the factor 𝐵2 = (𝜏∕𝜌)𝐼. The factor 𝐵1 = −𝜏𝐿 defines the linear system for pressure and approximates
+𝑀. 𝐿 is the Laplacian matrix obtained from the discrete form of the Gauss divergence theorem
+
+5
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+These matrices are introduced into an approximate block factorization as follows
+[
+][
+] [ 𝑛+1 ] [
+][
+][ ] [ ]
+𝐹 0
+𝐼 𝐵2 𝐺
+𝑢
+𝐼
+0
+𝐼 𝐺
+0
+𝑓
++
+=
+.
+𝐷 𝐵1
+0 𝐼
+Δ𝑝𝑛+1
+𝐷𝐵2 −𝐵1
+0 𝐼
+𝑝𝑛
+0
+The time scale 𝜏 = Δ𝑡 is chosen for stabilization. The equations are solved for Δ𝑢̂ = 𝑢̂ − 𝑢𝑛 , and Δ𝑝𝑛+1 at each outer nonlinear
+iteration of the time step
+𝐹 Δ𝑢̂ = 𝑓 − 𝐺𝑝𝑛 − 𝐹 𝑢𝑛 ,
+𝑛+1
+
+𝑛
+
+(6)
+𝑛
+
+= 𝐷 ( 𝜌𝑢̂ + 𝜏 𝐺 𝑝 ) − 𝜏 𝐿 𝑝 ,
+(7)
+𝜏
+𝑛+1
+(8)
+𝑢
+= 𝑢̂ − 𝐺Δ𝑝 .
+𝜌
+The momentum (6), and pressure-continuity (7) equations are solved separately within a fixed-point iteration for the incompressible system of equations. An iteration predicts a velocity field that is not necessarily divergence free and then projects that
+field to a divergence free sub-space. The matrix 𝐹 and the right-hand side of the momentum equation are functions of the solution at time step 𝑛 + 1 due to the choice of an implicit BDF time integrator. At each iteration, a better estimate for the solution
+is computed at time step 𝑛 + 1 and hence a better estimate for 𝐹 .
+The pressure projection equations (1) and (7) are solved in discrete form with the GMRES+AMG iterative method described
+in the following sections. AMG is an optimal solver because the amount of computational work per degree of freedom in the
+resulting linear system remains constant as the problem size increases.
+𝜏 𝐿Δ𝑝
+
+𝑛+1
+
+3
+
+ALGEBRAIC MULTIGRID
+
+The AMG implementation to solve the linear system 𝐴𝑥 = 𝑏 consists of two steps: the setup and solve phases. In the setup phase,
+the method constructs prolongation and restriction operators to transfer field data between coarse and fine grids. The application
+of these transfer operators leads to a sequence, or hierarchy, of successively lower dimension matrices, denoted 𝐴𝑙 ∈ ℂ𝑚𝑙 ×𝑚𝑙 ,
+𝑙 = 0, 1, … 𝑚 where 𝐴𝑙 = 𝑅𝑙 𝐴𝑙−1 𝑃𝑙 , 𝑚𝑙 < 𝑚𝑙−1 , and 𝑚0 = 𝑛. In the Galerkin formulation of AMG, 𝑃𝑙 is a rectangular matrix
+with dimensions 𝑚𝑙−1 × 𝑚𝑙 also referred to as the interpolant and 𝑅𝑙 = 𝑃𝑙𝑇 . Once the transfer operators are determined, the
+coarse-matrix representations are computed through sparse triple-product matrix-matrix multiplication.
+In classical Ruge-Stüben AMG 21 , the strength of connection threshold determines whether points in the fine mesh are retained
+when creating a set of coarse points: The point 𝑗 strongly influences the point 𝑖 if and only if
+|𝑎𝑖𝑗 | ≥ 𝜃 max | 𝑎𝑖𝑘 | ,
+𝑘≠𝑖
+
+where 𝜃 is the strength of connection threshold, 0 < 𝜃 ≤ 1. The selected coarse points are retained at the next coarser level, and
+the remaining fine points are dropped. More information on the strong connection threshold to determine the set of coarse grid
+points as well as how to form the transfer operators are found in 21 . Let 𝐶𝑙 and 𝐹𝑙 be the coarse and fine points selected at level
+𝑙, and let 𝑚𝑙 be the number of grid points at level 𝑙. Then, 𝑚𝑙 = |𝐶𝑙 | + |𝐹𝑙 | and 𝑚𝑙+1 = |𝐶𝑙 |. Here, the coarsening is performed
+row-wise by interpolating between coarse and fine levels and generally attempts to fulfill two contradictory criteria. In order to
+ensure that a chosen interpolation scheme is well-defined and of good quality, some close neighborhood of each fine point must
+contain a sufficient amount of coarse points to interpolate from. Hence, the set of coarse points must be rich enough but should
+also be sufficiently small in order to achieve a reasonable coarsening rate. Because the size of the linear systems decreases on
+each coarser level, the interpolation should lead to a sufficient reduction in the number of non-zeros at each level of the hierarchy
+compared with the number of non-zeros in the coefficient matrix for the original linear system.3
+In the solve phase, the method employs the V-cycle, which is comprised of a relaxation (or smoothing) iteration coupled with
+a coarse grid correction.4 Beginning at the finest level, the method moves to the next coarser level by first performing a small
+number of pre-smoothing iterations to the solution of 𝐴𝑙 𝑥𝑙 = 𝑏𝑙 at the 𝑙𝑡ℎ level of the 𝑉 -cycle. It then computes the residual
+𝑟𝑙 = 𝑏𝑙 − 𝐴𝑙 𝑥𝑙 and applies the restriction operator as 𝑏𝑙+1 = 𝑅𝑙 𝑟𝑙 to move to the next coarser level. This process is repeated until
+the coarsest level is reached. The equations at the coarsest level are either solved using a direct solver, or using an iterative scheme
+if 𝐴𝑚 is singular. Here, the method interpolates the coarse solution as a correction to the solution on the next finer level using
+prolongation, 𝑥𝑙 = 𝑥𝑙 + 𝑃𝑘 𝑥𝑙+1 , followed by a small number of post-smoothing iterations. AMG methods are optimal for certain
+3 While the coarser matrices are technically more dense - as a ratio of non-zeros to the size of the matrix - these matrices have fewer rows and columns.
+4
+
+The V-cycle is the simplest complete AMG cycle. Other processes may be used in place of the V-cycle, such as the W- or F-cycles 21 .
+
+6
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+linear systems, (i.e., constant work per degree of freedom in 𝐴0 ) through complementary error reductions by the smoother and
+solution corrections propagated from coarser levels. Consult Algorithm 1 for a description of the multigrid 𝑉 -cycle.
+
+Algorithm 1 Multigrid single-cycle (𝑉 -cycle) algorithm for solving 𝐴𝑥 = 𝑏.
+//Solve 𝐴𝑥 = 𝑏
+Set 𝑥 = 0
+Set 𝜈 = 1 for 𝑉 -cycle
+call Multilevel(𝐴, 𝑏, 𝑥, 0, 𝜈)
+function M ULTILEVEL(𝐴𝑙 , 𝑏, 𝑥, 𝑙, 𝜈)
+// Solve 𝐴𝑙 𝑥 = 𝑏 (𝑙 is current grid level)
+// Pre smoothing step
+𝑥 = 𝑆𝑙1 (𝐴𝑙 , 𝑏, 𝑥)
+if (𝑘 ≠ 𝑚) then
+𝑟𝑙+1 = 𝑅𝑙 (𝑏 − 𝐴𝑙 𝑥)
+𝐴𝑙+1 = 𝑅𝑙 𝐴𝑙 𝑃𝑙
+𝑣=0
+for 𝑖 = 1 … 𝜈 do
+M ULTILEVEL(𝐴𝑙+1 , 𝑟𝑙+1 , 𝑣, 𝑙 + 1, 𝜈)
+end for
+𝑥 = 𝑥 + 𝑃𝑙 𝑣
+// Post smoothing step
+𝑥 = 𝑆𝑙2 (𝐴𝑙 , 𝑏, 𝑥)
+end if
+end function
+
+3.1
+
+Smoothing
+
+Smoothers, or relaxation schemes, are generally implemented as an inexpensive iterative method such as Gauss-Seidel, Jacobi,
+or incomplete factorization, and rapidly reduce high-frequency components of the error by approximately solving the system
+of equations. Given an approximate solution, 𝑥𝑙 , to the system 𝐴𝑙 𝑥𝑙 = 𝑏𝑙 at the 𝑙𝑡ℎ level of the 𝑉 -cycle, the general form of a
+residual smoothing technique can be expressed as 𝑥𝑘(𝑘+1) = 𝑥(𝑘)
++ 𝑆𝑟(𝑘)
+, where 𝑥(𝑘+1)
+is the updated solution after smoothing, 𝑆
+𝑙
+𝑙
+𝑙
+(𝑘)
+(𝑘)
+is the smoothing or damping factor, and 𝑟𝑙 = 𝑏𝑙 − 𝐴𝑥𝑙 is the residual. When the remaining low-frequency error is restricted it
+then becomes higher frequency on the next, coarser level. A smoothing technique is employed until reaching the coarsest level
+of the 𝑉 -cycle. Dropping the subscript 𝑙 for ease of notation, the general form of a relaxation scheme for 𝐴𝑥 = 𝑏 is given by
+𝑀𝑥(𝑘+1) = 𝑁𝑥(𝑘) + 𝑏
+
+(9)
+
+where 𝐴 = 𝑀 − 𝑁 is a matrix splitting, and 𝑥(𝑙+1) represents the approximate solution at step 𝑙 + 1 of the iterative method, and
+𝑟(𝑙) is the residual at the 𝑙𝑡ℎ step. For instance, the Gauss-Seidel iteration is based upon the splitting 𝑀 = 𝐷 + 𝐿, and 𝑁 = −𝑈 ,
+where 𝐿 is the strictly lower and 𝑈 the upper triangular part of the matrix 𝐴. The inverse of the matrix 𝑀 is not formed, but
+rather direct triangular solvers are typically employed. However, as is the focus of this paper, these are relatively slow on GPU
+architectures. Adopting the notation used in 7 , the Jacobi iteration, is often written in the compact form
+𝑥(𝑘+1) = 𝐺 𝑥(𝑘) + 𝐷−1 𝑏,
+
+(10)
+−1
+
+5
+
+with the regular splitting 𝐴 = 𝑀 − 𝑁, 𝑀 = 𝐷 and 𝑁 = 𝐷 − 𝐴, and 𝐺 = 𝐼 − 𝐷 𝐴.
+
+5 Note that here we are referring to Jacobi in the context of AMG smoothers. Later, we will refer to it as an iterative solver for the 𝐿 and 𝑈 systems that result from
+employing the ILU smoother.
+
+7
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+Polynomial smoothers rely on fast computation of the SpMV products. A polynomial type smoother 16 is derived from the
+iterative solution of the triangular system for (𝐷 + 𝐿) in Gauss-Seidel relaxation and then used to solve the linear system,
+𝐴𝑥 = 𝑏, where 𝐷 is again the diagonal of 𝐴. An alternate formulation is to replace (𝐷 + 𝐿)−1 with (𝐼 + 𝐷−1 𝐿)−1 𝐷−1 in the
+preconditioned iteration, and replace the matrix inverse with a truncated Neumann series
+𝑥(𝑘+1) = 𝑥(𝑘) +
+
+𝑝
+∑
+(−𝐷−1 𝐿)𝑗 𝐷−1 𝑟(𝑘) ,
+𝑗=0
+
+for 𝑝 < 𝑛.
+An ILU smoother is well-suited to handle highly varying matrix coefficients or anisotropic problems and is a generalization
+of Gauss-Seidel, where the diagonal matrix 𝐷 represents row scaling of one (or both) of the triangular factors and 𝑀 = 𝐿𝐷𝑈 .
+Then we can write (9) as
+𝑥(𝑘+1) = 𝑥(𝑘) + 𝑀 −1 ( 𝑏 − 𝐴 𝑥(𝑘) )
+(11)
+An ILU factorization is particularly useful for sparse matrices, maintaining the sparsity pattern of the original matrix. It can
+be split into symbolic and numeric phases and if the sparsity pattern of the matrix 𝐴 does not change on the finest level, then
+the symbolic phase of the factorization is often reused. For example, the sparsity pattern of the pressure matrix in the PeleLM
+model does not change during the fluid integration step, but could change between time steps as a result of a mesh refinement or
+regridding operation. This permits re-use of factorizations in the numeric phase in order to save computational time and avoid
+releasing and re-allocating storage for the 𝐿 and 𝑈 factors. This optimization opportunity exists only for the finest level in the
+multigrid hierarchy because the data-dependent coarsening algorithm may change the sparsity pattern on other levels.
+An ILUT Schur complement smoother is also considered in 1 as part of a hierarchical basis formulation of AMG. Following
+Saad 1 , Xu 22 and Falgout et al. 23 , a Schur complement preconditioner can be derived for the partitioned linear system
+[ ] [ ]
+𝑥
+𝑓
+𝐴
+=
+.
+𝑦
+𝑔
+Consider the block 𝐴 = 𝐿𝑈 factorization of the coefficient matrix 𝐴
+[
+] [
+][
+]
+𝐵 𝐸
+𝐼 0
+𝐵 𝐸
+𝐴=
+=
+.
+𝐹 𝐶
+𝐹 𝐵 −1 𝐼
+0 𝑆
+The block matrix 𝐵 is associated with the diagonal block (sub-domain) of the global matrix distributed across MPI ranks. The
+Schur complement is 𝑆 = 𝐶 − 𝐹 𝐵 −1 𝐸, and the reduced system for the interface variables, 𝑦, is given by
+𝑆 𝑦 = 𝑔 − 𝐹 𝐵 −1 𝑓
+
+(12)
+
+Then the internal, or local, variables represented by 𝑥 are obtained by back-substitution according to the expression
+𝑥 = 𝐵 −1 ( 𝑓 − 𝐸 𝑦 )
+An ILUT Schur complement smoother for one level of the 𝑉 -cycle in hypre is implemented as a single iteration of a GMRES
+solver for the global interface system (12). The local systems involving 𝐵 −1 are then solved by computing an ILUT factorization
+of the matrix 𝐵 ≈ 𝐿𝐷𝑈 .
+We stress that the smoother employed on each level of the 𝑉 -cycle does not have to be of the same type. Considering the
+aforementioned optimization of the ILU smoother on the finest level, this provides motivation for a mixed 𝑉 -cycle with ILU
+smoothing only on the finest level for computational efficiency. However, even in the case of a mixed technique, when employing
+ILU smoothers on any level or all of them, care must be taken to ensure efficient solution of the resulting triangular systems.
+In Section 4 we provide background on bottlenecks imposed by ill-conditioning and non-normality in ILU factorizations when
+performing iterative triangular solves, and in Section 5 we propose our equilibration technique for mitigating these problematic
+characteristics, facilitating the use of fast iterative methods for solving the resulting triangular systems on GPUs.
+
+4
+
+ITERATIVE TRIANGULAR SOLVES
+
+A sparse triangular solver is a critical kernel in many scientific computing simulations, and significant efforts have been devoted
+to improving the performance of a general-purpose sparse triangular solver for GPUs 24 . For example, the traditional parallel
+algorithm is based upon level-set scheduling, derived from the sparsity structure of the triangular matrix. Independent computations proceed within each level of the elimination tree. Overall, the sparsity pattern of the matrix can result in an extremely
+
+8
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+deep and narrow tree, thereby limiting the amount of available parallelism for the solver to fully utilize many-core architectures, especially when compared to an SpMV sparse matrix-vector product. Multi-color reordering has been proposed as an
+alternative, however, this approach can adversely impact the convergence rate of the solver. In other words, there is little (or no)
+parallel work at most levels of the tree, and thus level scheduling does not provide significant speed-up, if any at all. Adopting
+an iterative approach leverages the speed of sparse matrix-vector products on GPUs. However, to facilitate fast convergence of
+the iterative triangular solves, we must address the concern of non-normality naturally introduced by the ILU factorization and
+exacerbated by poor choices in parameters.
+
+4.1
+
+Convergence and Non-Normality
+
+A normal matrix 𝐴 ∈ ℂ𝑛×𝑛 satisfies 𝐴∗ 𝐴 = 𝐴𝐴∗ , and this property is referred to as normality throughout this paper. Intuitively,
+a non-normal matrix can be defined in terms of the difference between 𝐴∗ 𝐴 and 𝐴𝐴∗ . In the current paper, Henrici’s definition
+of the departure from normality of a matrix is employed
+√
+dep(𝐴) = ‖𝐴‖2𝐹 − ‖Λ‖2𝐹 ,
+(13)
+where Λ ∈ ℂ𝑛×𝑛 is the diagonal matrix containing the eigenvalues of 𝐴 13 . Further information on metrics and bounds describing
+normality of matrices is found in 13, 25, 26 and references therein.
+In general, dep(𝐿) remains modest for the applications we consider in this paper, and the ILU factorization computes 𝐿 such
+that 𝐿 = 𝐼 + 𝐿𝑠 . Thus, scaling is not applied to 𝐿 for these applications. Again, we note that our methods easily extend to those
+applications that require scaling of both triangular factors. However, the same observations are not true for dep(𝑈 ). In particular,
+scaling is necessary to produce 𝑈 = 𝐼 + 𝑈𝑠 , with unit diagonal, where 𝑈𝑠 is strictly upper triangular. Going forward, we will
+focus our discussion and notation on 𝑈 .
+It follows directly from the definition of normality that an upper (or lower) triangular matrix cannot be normal unless it is a
+diagonal matrix (see 1 Lemma 1.13 for a proof). Therefore, some departure from normality is expected in the 𝐿 and 𝑈 . However,
+if the departure from normality is too great, the iterations may diverge 7, 27 . When the number of non-zeros in the factors is limited
+by larger drop tolerance and smaller fill-in levels in the incomplete factorization process, the number of non-zeros in 𝑈𝑠 will
+decrease, and thus ‖𝑈𝑠 ‖𝐹 will become smaller. At the extreme, when fill-in is not allowed beyond the diagonal, then 𝑈𝑠 = 0, and
+√
+√
+(14)
+dep(𝑈 ) = ‖𝐼 + 𝑈𝑠 ‖2𝐹 − 𝑛 = ‖𝐼‖2𝐹 − 𝑛 = 0.
+Thus, dramatically restricting the number of non-zeros in the factors is one approach for bounding dep(𝑈 ) a priori. However,
+imposing constraints that result in factors that are too sparse generally produces an ILU factorization that is also too inaccurate
+(e.g., ‖𝐴 − 𝐿𝑈 ‖𝐹 = 𝛾 ≫ 0) to be useful. In other words, if 𝐿𝑈 is a poor approximation to 𝐴, we cannot reasonably expect an
+iterative solver to converge in few enough iterations to justify its use as a smoother. More generally, tuning the ILU parameters
+results in conservative or small nnz(𝑈 ) (and thus conservative nnz(𝑈𝑠 )), dep(𝑈 ) cannot grow too large.
+
+4.2
+
+Effects of ILU Parameter Choice on (Non-)Normality
+
+While the existing literature on the choice of parameters for ILU smoothers is limited, the work in 9 provides a framework for
+studying the effect of parameter choices. Here, the relationship between these choices and the resulting sizes of dep(𝑈 ) is briefly
+examined, and subsequently the number of Jacobi iterations required. For a more in depth analysis of parameter choices, we refer
+the reader to 9, 28 . The potential inaccuracy when the 𝐿 and 𝑈 have high condition numbers is first examined. When employing
+a threshold parameter (or drop tolerance) to limit the number of non-zeros in a row (or column) of the factors, the factorization
+of a symmetric matrix could be highly nonsymmetric 9 . One observable indicator is the vertical striping in the sparsity pattern
+of 𝐿 + 𝑈 , which signifies orders of magnitude difference in the entries of a row (or column) of the coefficient matrix 𝐴 and is
+associated with ill-conditioning 9 .
+Figure 1 displays the sparsity pattern of 𝐿 + 𝑈 on the first four levels of AMG using the AMGToolbox 29 for matrix dimension
+𝑁 = 14186. Here, the drop tolerance is set to 1.e−15 and fill limit to 200 per row using the ILUTP implementation in 30 with
+pivoting turned off.6 A very small drop tolerance and large fill-in are unreasonable choices for an ILU factorization because
+
+6 The term pivoting refers to row or column exchanges employed when a small pivot, or divisor, is encountered in the factorization. With pivoting turned off, the pivot
+is always the diagonal element.
+
+9
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+they can substantially increase the cost associated with computing, applying and, storing the factors. The plots emphasize the
+resulting vertical striping associated with poorly chosen parameters, which is attributed to small pivots combined with large
+amounts of fill-in. The solution is to enforce a smaller fill level per row 9 . For a very ill-conditioned 𝐴, limiting the fill level per
+row may be insufficient to prevent ill-conditioned 𝐿 and 𝑈 . However, enforcing a fill level that is too conservative may result in
+a poor approximation of 𝐴. Figure 2 displays the non-zero pattern of 𝐿 + 𝑈 for the same matrices as in Figure 1, but with the fill
+level per row now set to 10. The dramatic striping pattern is no longer present, however some remains, indicating the potential
+for ill-conditioning despite restricting the amount of fill.
+An example demonstrating the effects of a conservative drop tolerance on the conditioning of 𝐴 is omitted here, however, by
+imposing a very small drop tolerance, the resulting triangular solves may be unstable. This is due to the fact that the off-diagonal
+elements are much larger than those along the diagonal 9 . In fact, the prescription given in 9 is to consider scaling to reduce
+𝜅(𝐴) with the warning that non-normal triangular factors may result. In Section 5.2, we demonstrate the effects of varying drop
+tolerances, combined with scaling of a judicious choice in drop tolerance followed by row/column scaling of factors results in
+very few iterations required to accurately solve the triangular systems.
+
+(a) First Level.
+𝜅2 (𝑈 ) = 1.29e13,
+𝜅2 (𝐿) = 1.95e8.
+
+(b) Second Level.
+𝜅2 (𝑈 ) = 1.25e13,
+𝜅2 (𝐿) = 1.27e8.
+
+(c) Third Level.
+𝜅2 (𝑈 ) = 1.01e14,
+𝜅2 (𝐿) = 1.20e8.
+
+(d) Fourth Level.
+𝜅2 (𝑈 ) = 6.53e16,
+𝜅2 (𝐿) = 2.80e7.
+
+FIGURE 1 Non-zero patterns of 𝐿 + 𝑈 for matrix size 𝑁 = 14186 for the first four levels using AMGToolbox. Drop tolerance
+is set to 1.e−15 and fill limit per row set to 200.
+
+(a) First Level.
+𝜅2 (𝑈 ) = 6.81e12,
+𝜅2 (𝐿) = 1.94e8.
+
+(b) Second Level.
+𝜅2 (𝑈 ) = 1.00e13,
+𝜅2 (𝐿) = 1.24e8.
+
+(c) Third Level.
+𝜅2 (𝑈 ) = 9.97e13,
+𝜅2 (𝐿) = 1.22e8.
+
+(d) Fourth Level.
+𝜅2 (𝑈 ) = 6.54e16,
+𝜅2 (𝐿) = 2.51e7.
+
+FIGURE 2 Non-zero patterns of 𝐿 + 𝑈 for matrix size 𝑁 = 14186 for the first four levels using AMGToolbox. PeleLM model.
+Drop tolerance is set to 1.e−15 and fill limit per row set to 10.
+
+10
+
+5
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+AN ILU SMOOTHER WITH SCALED FACTORS
+
+To mitigate the high degree of non-normality of 𝑈 , we propose row and column scaling, as well as row scaling alone, of the
+triangular factors within the smoothing step of AMG. We note again that in the applications considered, the 𝐿 factor generally
+did not display ill-conditioning or high degrees of non-normality, and so we focus our discussion on 𝑈 . By scaling 𝑈 , and
+subsequently reducing both 𝜅(𝑈 ) and dep(𝑈 ), we facilitate the use of the significantly faster SpMV products appearing in the
+Richardson iteration on GPU architectures to solve the triangular linear systems. We first introduce the general form of the scaled
+linear system and demonstrate the effects on 𝜅(𝑈 ) and dep(𝑈 ) for several applications; see Section 5.1. Then, we expand the
+Richardson iteration explicitly to derive the Neumann series, demonstrating how the series can be truncated to very few terms;
+see Section 5.2.
+
+5.1
+
+Equilibration to Reduce Non-Normality
+
+Row and column scaling is a common choice for reducing ill-conditioning, but also extends to non-normal matrices arising in
+the ILU factorization of a highly ill-conditioned matrix. In doing so, we can expect the weight of the off-diagonal elements to
+decrease, particularly in the case of diagonally dominant matrices. Diagonal matrices 𝐷𝑙 and 𝐷𝑟 typically employ row or column
+norms. Specifically, row and column scaling results in a linear system that has been equilibrated and now takes the form
+𝐿 𝐷𝑟 𝑈 𝐷𝑐 𝑥 = 𝑏.
+
+(15)
+
+The Richardson iterations are applied to the upper triangular matrix 𝐷𝑟 𝑈 𝐷𝑐 (in addition to the lower triangular factor 𝐿).
+Because 𝐷𝑟 𝑈 𝐷𝑐 has a unit diagonal, the iterations can be expressed in terms of a Neumann series, which is discussed next,
+in Section 5.2. When an 𝐿𝐷𝑈 or 𝐿𝐷𝐿𝑇 factorization is available, the diagonal matrix 𝐷 can represent row scaling for either
+the 𝐿 or 𝑈 matrix. For the applications considered, only the 𝑈 matrix is scaled, and thus row scaling is employed. Given an
+incomplete LU factorization, 𝐷 can be written as
+𝐷 = 𝑑𝑖𝑎𝑔(𝑈 ),
+(16)
+̃
+and the scaled 𝑈 is subsequently defined as
+̃ = 𝐷−1 𝑈
+𝑈
+(17)
+̃
+to obtain the incomplete 𝐿𝐷𝑈 factorization from the incomplete LU factorization.
+In Tables 1 and 2, the departure from normality and condition number of the factors, respectively, are given. We also compare
+𝜅(𝑈 ) and dep(𝑈 ) before and after scaling for matrices obtained from the SuiteSparse Matrix Collection 31 (first five rows).
+Results for three matrices exported from PeleLM (final three rows) are also provided. Note that dep(𝐿) is generally very modest,
+and never as large as dep(𝑈 ). To generate these results Matlab’s ilu was applied with setup type ‘nofill’ (i.e. ILU(0)).
+
+Matrix
+
+Dimension
+
+dep(𝐿)
+
+dep(𝑈 )
+
+af_0_0_k101
+af_shell1
+bundle_adj
+F1
+offshore
+PeleLM331
+PeleLM2110
+PeleLM14186
+
+503625
+504855
+513351
+343791
+259789
+331
+2110
+14186
+
+326.95
+386.66
+8.52e6
+335.52
+231.86
+8.37
+16.99
+1.45e4
+
+1.84e8
+1.52e8
+4.52e11
+4.89e8
+7.05e15
+1.50e6
+1.09e7
+1.00e6
+
+dep(𝐷−1 𝑈 )
+(row scaling)
+326.95
+386.66
+8.52e6
+335.52
+231.86
+8.37
+16.99
+1.45e4
+
+dep(𝐷𝑟 𝑈 𝐷𝑐 )
+(row/col scaling)
+320.89
+407.35
+438.70
+331.79
+222.71
+4.13
+9.33
+26.33
+
+TABLE 1 Departure form normality for the 𝐿 and 𝑈 factors when applying an ILU(0) factorization to several matrices, followed
+by the departure from normality after row scaling and row/col scaling are applied to the 𝑈 factor. The first five come from 31 ,
+and the last three are extracted from PeleLM. Matlab’s ilu with type ‘nofill’ was computed for all matrices.
+
+Our results demonstrate that the scaling strategies substantially reduce dep(𝑈 ), and that in many cases, the row/column
+scaling produces a larger reduction compared with row scaling alone. However, in some cases, row scaling results in a lower
+
+11
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+Matrix
+
+𝜅(𝐴)
+
+𝜅(𝐿)
+
+𝜅(𝑈 )
+
+af_0_0_k101
+af_shell1
+bundle_adj
+F1
+offshore
+PeleLM331
+PeleLM2110
+PeleLM14186
+
+3.60e8
+1.72e10
+6.10e15
+3.26e7
+2.32e13
+3.48e17
+3.21e17
+6.64e15
+
+156.54
+49.99
+4.59e12
+6.51e3
+96.79
+14.06
+13.39
+1.83e8
+
+1.02e3
+231.94
+3.53e14
+1.34e5
+7.56e10
+3.87e9
+4.41e9
+6.87e12
+
+𝜅(𝐷−1 𝑈 )
+(row scaling)
+75.78
+116.42
+2.93e12
+2.67e4
+148.35
+43.06
+34.02
+1.74e7
+
+𝜅(𝐷𝑟 𝑈 𝐷𝑐 )
+(Ruiz scaling)
+108.83
+171.30
+2.37e3
+1.54e4
+156.99
+18.72
+12.31
+9.51
+
+TABLE 2 Condition number for 𝐴, 𝐿, and 𝑈 when applying an ILU(0) factorization to several matrices, followed by the
+condition numbers after row scaling and Ruiz scaling are applied to the 𝑈 factor. The first five come from 31 , and the last three
+are extracted from PeleLM. Matlab’s ilu function with type ‘nofill’ was computed for all matrices.
+
+departure from normality. When row scaling results in a smaller dep(𝑈 ), both are nearly the same, or at least of the same order
+of magnitude. The ILU smoother with scaling is provided in Algorithm 2. To employ row scaling within Algorithm 2, formation
+̃ as in (17). Here, only the 𝑈 factor is scaled. The ILU factorization is assumed
+of 𝐷𝑈 , 𝐷 is constructed as in (16) and updated 𝑈
+to result in a lower triangular matrix with unit diagonal, e.g. 𝐿 = 𝐼 + 𝐿𝑠 7 , which also generates a finite Neumann sum. For
+the ILUT Schur complement smoother, we again mitigate high degrees of non-normality by limiting fill-in, and it is important
+to note the residual vector is not required for the Schur complement GMRES solver for a fixed number of iterations. The initial
+guess is set to 𝑥(0) = 0 and 𝑟(𝑙) = 𝑏, without a convergence check with the residual 𝑟(1) .
+
+Algorithm 2 ILU+Richardson smoother for AMG with row scaling of 𝑈 .
+Given 𝐴 ∈ ℂ𝑛×𝑛 , 𝑏 ∈ ℂ𝑛
+Define 𝑑𝑟𝑜𝑝𝑡𝑜𝑙 and 𝑓 𝑖𝑙𝑙
+Compute 𝐴 ≈ 𝐿𝑈 with 𝑑𝑟𝑜𝑝𝑡𝑜𝑙 and 𝑓 𝑖𝑙𝑙 imposed
+Define 𝑚𝐿 and 𝑚𝑢 , total number of iterations for solving 𝐿 and 𝑈
+Define 𝑦 = 0, 𝑣 = 𝑦
+//Richardson iteration to solve 𝐿𝑦 = 𝑏
+for 𝑘 = 1 ∶ 𝑚𝐿 do
+𝑦 = 𝑏 − 𝐿𝑠 𝑦
+end for
+̃ and 𝑦̃, and 𝐷𝑘
+Scale 𝑈 and 𝑦 to obtain scaled 𝑈
+̃
+Let 𝐷𝑈 = 𝑑𝑖𝑎𝑔(𝑈 )
+Define 𝐷 = 𝐷𝑈−1
+̃ 𝑣 = 𝑦̃
+//Richardson iteration to solve 𝑈
+for 𝑘 = 1 ∶ 𝑚𝑈 do
+̃𝑠 𝑣
+𝑣 = 𝐷 𝑦̃ − 𝑈
+end for
+//Update and unpermute the solution
+𝑣 = 𝐷𝑣
+𝑥 = 𝑃 −1 𝑣
+
+7 This is a reasonable assumption as many factorizations produce such a matrix; e.g. consider the ilu function in Matlab.
+
+12
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+5.2
+
+Neumann Series and the Richardson Iteration
+
+Our technique for scaling the triangular factors not only reduces the departure from normality, but also results in a finite Neumann
+series. First consider the Jacobi iteration for solving the linear system 𝐴𝑥 = 𝑏. Note that Jacobi has been discussed previously as
+a smoother, but it is a well known iterative solver for an arbitrary linear system (unrelated to AMG). Given the preconditioner
+𝑀 = 𝐷, the non-compact form of (10) is given by
+𝑥(𝑘+1) = 𝑥(𝑘) + 𝐷−1 ( 𝑏 − 𝐴 𝑥(𝑘) )
+
+(18)
+
+where 𝐷 is the diagonal part of 𝐴. For the triangular systems resulting from the ILU factorization 𝐴 ≈ 𝐿𝐷𝑈 (as opposed to the
+regular splitting 𝐴 = 𝐷 + 𝐿 + 𝑈 ), the iteration matrices are denoted 𝐺𝐿 and 𝐺𝑈 for the lower and upper triangular factors, 𝐿
+and 𝑈 , respectively. Let 𝐷𝐿 and 𝐷𝑈 be the diagonal parts of the 𝐿 and 𝑈 and let 𝐼 denote the identity matrix. Assume 𝐿 has a
+unit diagonal, then
+𝐺𝐿 = 𝐷𝐿−1 ( 𝐷𝐿 − 𝐿 ) = 𝐼 − 𝐿,
+
+(19)
+
+𝐺𝑈 = 𝐷𝑈−1 ( 𝐷𝑈 − 𝑈 ) = 𝐼 − 𝐷𝑈−1 𝑈 .
+
+(20)
+
+We next consider the effect of iterating with a scaled ILU factorization (e.g., ILU scaled with row/column scaling as in (15),
+or the row-scaled LDU using (17)). The iteration matrix (20) simplifies to 𝐺𝑈 = 𝑈𝑠 , where 𝑈𝑠 is a strictly upper triangular
+matrix. 8 To solve 𝑈 𝑥 = 𝑏 let 𝑏𝑠 = 𝐷𝑈−1 𝑏, and 𝑈 = 𝐼 + 𝑈𝑠 . Then replace (10) with a Richardson iteration
+𝑥(𝑘+1) = 𝑏𝑠 + ( 𝐼 − 𝑈 ) 𝑥(𝑘) = 𝑏𝑠 − 𝑈𝑠 𝑥(𝑘)
+
+(21)
+
+where the unit diagonal is removed. After expanding it follows that
+𝑥(𝑘+1) = 𝑏𝑠 − 𝑈𝑠 𝑏𝑠 + 𝑈𝑠2 𝑏𝑠 − ⋯ + (−1)𝑘 𝑈𝑠𝑘 𝑏𝑠
+= ( 𝐼 − 𝑈𝑠 + 𝑈𝑠2 − ⋯ + (−1)𝑘 𝑈𝑠𝑘 ) 𝑏𝑠
+−1
+
+= ( 𝐼 + 𝑈𝑠 )
+
+(22)
+
+𝑏𝑠 .
+
+Then, the inverse of 𝑈 is expressed as a Neumann series
+𝑈 −1 = ( 𝐼 + 𝑈𝑠 )−1 = 𝐼 − 𝑈𝑠 + 𝑈𝑠2 − ⋯ =
+
+𝑛
+∑
+
+(−1)𝑖 𝑈𝑠𝑖 ,
+
+(23)
+
+𝑖=0
+
+and with 𝑈𝑠 strictly upper triangular and nilpotent, the above sum is necessarily finite.
+The series in (23) converges when ‖𝑈𝑠 ‖2 < 1, and in practice, this is true for the ILU(0) and ILUT for certain drop tolerances,
+where a convergent Neumann series is guaranteed. Even in cases when ‖𝑈𝑠 ‖2 ≥ 1, it is observed that ‖𝑈𝑠𝑝 ‖2 < 1 for 𝑝 ≪ 𝑛,
+permitting truncation of the Neumann series - and thus the Richardson iteration - to a small number of terms. That ‖𝑈𝑠𝑝 ‖2
+eventually decreases is not unexpected because the number of possible non-zeros in 𝑈𝑠𝑝 necessarily grows smaller as 𝑝 grows
+larger when 𝑈𝑠 is dense. However, numerical nilpotence is observed for 𝑝 ≪ 𝑛 in many cases for sparse 𝑈𝑠 , and the size of
+𝑝 clearly depends on the number of non-zeros allowed in 𝑈 and consequently 𝑈𝑠 (either by imposition of small 𝑑𝑟𝑜𝑝𝑡𝑜𝑙 or
+conservative fill, or both). In other words, ‖𝑈𝑠𝑝 ‖2 is effectively zero much sooner than the theoretically guaranteed ‖𝑈𝑠𝑛 ‖2 .
+Figure 3 displays ‖𝑈𝑠𝑝 ‖2 when applying scaling to the ILU smoother employed at the finest level. Here, Matlab’s ilu is used
+with type ‘ilutp’, threshold 0 (i.e. no pivoting), and various drop tolerances. For larger drop tolerances (i.e. 𝑑𝑟𝑜𝑝𝑡𝑜𝑙 = 1.𝑒 − 2 for
+both row/column and row scaling), ‖𝑈𝑠𝑝 ‖ < 1 for 𝑝 = 1, giving convergence of the Neumann series. However, not for smaller
+drop tolerances. ‖𝑈𝑠𝑝 ‖2 actually increases for the first few values of 𝑝, but eventually decreases and falls below 1. Figure 3a,
+displays ‖𝑈𝑠𝑝 ‖2 for matrix dimension 𝑁 = 14186 with row scaling. ‖𝑈𝑠𝑝 ‖ < 1 for modest 𝑝 (e.g. 𝑝 = 7 for 𝑑𝑟𝑜𝑝𝑡𝑜𝑙 = 1.𝑒 − 2).
+For smaller drop tolerances, 𝑝 can be moderately large (e.g. 𝑝 = 45 for 𝑑𝑟𝑜𝑝𝑡𝑜𝑙 = 1.𝑒 − 2).
+The strategy is now extended to much larger linear systems exported from the Nalu-Wind 16 , and PeleLM 2 pressure solvers
+and a parallel performance analysis is provided. The Nalu-Wind matrix has dimension 𝑁 = 21M and is sufficiently large to
+exhibit differences in the strong scaling characteristics of the ILU Schur complement smoother. The PeleLM system of dimension
+𝑁 = 11M is highly ill-conditioned and requires (100) GMRES+AMG iterations to converge with a Gauss-Seidel smoother.
+
+8 Again, recall we omit discussion of 𝐿, and thus 𝐺
+
+𝐿 for simplicity, as the applications demonstrate, do not exhibit problematic dep(𝐿).
+
+13
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+(a) Using row scaling only.
+
+(b) Using row and column scaling.
+
+FIGURE 3 ‖𝑈𝑠𝑝 ‖2 for 𝑝 = 1, 2, … 40, for 𝑈 = 𝐼 + 𝑈𝑠 using scaling and where 𝑈𝑠 is the strictly upper triangular part of 𝑈 . The
+black, dotted line represents the bound 1. PeleLM matrix dimension 𝑁 = 14186.
+
+6
+
+NUMERICAL RESULTS
+
+Our iterative approach is applied to the solution of linear systems from the PeleLM 2 “nodal projection” step and the pressure
+continuity equation for the Nalu-Wind 16 CFD model. Relatively large matrices of dimension, greater than 10M were exported
+from the PeleLM nodal pressure projection solver 2 and the Nalu-Wind pressure continuity solver 16 . Furthermore, scaling was
+applied directly to the non-normal 𝑈 factor to reduce its departure from normality, facilitating the use of a Neumann series
+(Richardson iteration) to solve the triangular system. A performance model is also provided together with numerical and parallel
+scaling results in the following sections.
+The stopping criteria for Krylov methods is an important consideration and is related to backward error for solving linear
+systems 𝐴𝑥 = 𝑏. The most common convergence criterion found in existing iterative solver frameworks is based upon the
+relative residual, defined by
+‖𝑟𝑘 ‖2
+‖𝑏 − 𝐴𝑥𝑘 ‖2
+=
+< 𝑡𝑜𝑙,
+(24)
+‖𝑏‖2
+‖𝑏‖2
+where 𝑟𝑘 and 𝑥𝑘 represent, respectively, the residual and approximate solution after 𝑘 iterations of the iterative solver. An
+alternative metric commonly employed in direct solvers is the norm-wise relative backward error (NRBE)
+‖𝑟𝑘 ‖2
+NRBE =
+.
+(25)
+‖𝑏‖2 + ‖𝐴‖2 ‖𝑥𝑘 ‖2
+In numerical experiments, the norm-wise relative backward error for the solution of linear systems with GMRES was sometimes
+found to be lower than when the right-preconditioned GMRES was employed 32 . Indeed, the latter exhibited false convergence
+(the Arnoldi residual norm did not agree with the norm of the true residual 𝑟(𝑘) = 𝑏 − 𝐴𝑥(𝑘) ) when executed in parallel for highly
+ill-conditioned problems, 𝜅(𝐴) > 1015 . Flexible FGMRES 1 was found to be the most effective Krylov solver with an AMG
+preconditioner and did not exhibit false convergence.
+The convergence of GMRES+AMG using ILU smoothers is compared with polynomial Gauss-Seidel. In particular, ILU on
+the finest level is combined with Gauss-Seidel on coarser levels. The choice to apply the ILU smoother on any number of levels – starting from the finest level – is now an option available in hypre 20 . The ILU smoother on all levels and the ILUT Schur
+complement smoother are evaluated. The hypre-BoomerAMG library was designed for massively-parallel computation 33 and
+now also supports GPU acceleration of key solver components 23 . The new formulation allows simple and efficient implementations that can utilize available optimized sparse kernels on GPUs 16 . Li et. al. 34 describe the class of M-M based interpolation
+operators suitable for efficient GPU computations.
+
+14
+
+6.1
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+PeleLM Combustion Model
+
+A sequence of three different size problems was examined, based on matrices exported from the PeleLM pressure continuity
+solver 2 . The problem being solved is combustion in a piston-cylinder configuration, where the curved surface of the cylinder requires cut-cells through the mesh. The first of these matrices is a dimension 𝑁 = 14186 linear system, solved with
+GMRES+AMG using the AMGToolBox 29, 35 by applying ILUT smoothing only on the finest level 𝓁 = 1, then ILUT on all levels and polynomial Gauss-Seidel smoothers. Iterative Richardson solvers are employed. Two pre- and post-smoothing sweeps
+were applied on all 𝑉 -cycle levels, except for the coarse level direct solve. The AMG strength of connection threshold was set to
+𝜃 = 0.25. The convergence histories are plotted in Figure 4. The lowest iteration count results from using ILU(0) smoothing on
+all levels, however, the minimum compute time is obtained by using ILU(0) only on the finest level and polynomial Gauss-Seidel
+on the remaining levels. The iterative triangular solves fail to converge unless either a preconditioned Jacobi or Richardson iteration is employed. In the case of ILU(0), both row and row/column scaling exhibit similar convergence histories and thus row
+scaling is less costly in the set-up phase.
+In the case of ILUT as the smoother, there are differences in the achievable GMRES error level between the row and row/column scaling, depending on the drop tolerances and level of fill per row. For the dimension 𝑁 = 14K problem, the norm-wise
+relative backward error (NRBE) is reported in Table 3 for droptol = 1e−3 and lfill = 5, where the NRBE is found to be an order
+of magnitude lower. A slightly lower backward error was obtained using two Richardson iterations with the row/column scaling
+versus three iterations using row scaling may not be sufficient to justify the additional set-up cost.
+
+Richardson Iters.
+Row scale 𝑈
+Row/col scale 𝑈
+
+5
+5.85e−10
+5.85e−10
+
+4
+7.3e−10
+7.17e−10
+
+3
+5.94e−10
+5.93e−10
+
+2
+3.84e−10
+3.85e−10
+
+1
+5.35e−8
+1.91e−9
+
+TABLE 3 GMRES+AMG norm-wise relative backward error (NRBE) when using ILU+Richardson smoother with a varying
+number of Richardson iterations for the PeleLM matrices with dimension 𝑁 = 14186, droptol = 1e−3, and lfill = 5. Row and
+Row/column scaling is applied to the 𝑈 factor only.
+
+FIGURE 4 AMGToolBox results. PeleLM model. ILUT smoother on finest level versus all levels. Matrix size 𝑁 = 14186.
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+15
+
+Results using hypre-BoomerAMG for the 𝑁 = 1.4M linear system are plotted in Figure 5. These tests were performed on
+the NREL Eagle supercomputer with Intel Skylake CPUs and NVIDIA V100 GPUs. The parallel maximum independent set
+(PMIS) algorithm is applied together with aggressive coarsening and “MM-ext+i” interpolation are employed, with a strength
+of connection threshold, 𝜃 = 0.25. Because the problem is very ill-conditioned, flexible FGMRES achieves the best convergence
+rates and the lowest NRBE. Iterative solvers were employed in these tests with ten (10) iterations. The convergence histories are
+plotted for mixed-ILUT, and polynomial Gauss-Seidel smoothers. The ILUT parameters were droptol = 1e−2 and lfill = 10. The
+lowest time for a single-GPU, was the ILUT smoother with Richardson iterations which achieved a solve time of 0.11 seconds.
+
+FIGURE 5 hypre-BoomerAMG GPU results NREL Eagle. Convergence history of (F)GMRES+AMG with polynomial, and
+mixed ILU smoothers with iterative solves. PeleLM model. Matrix size 𝑁 = 1.4M
+
+For comparison, a larger PeleLM linear system of dimension 𝑁 = 4M was run on the ORNL Crusher supercomputer (see
+Figure 6). The machine contains multiple compute nodes consisting of two AMD EPYC CPU sockets and four AMD MI250X
+GPU sockets, each containing two GCDs (GPU compute devices) for eight total. The same AMG parameters as the dimension 1.4M problem were specified, however, and ILU(0) smoother is applied on the first three 𝑉 -cycle levels. The Richardson
+iterations are reduced to six (6) upper and five (5) lower per level. To reduce the relative residual to 1e−11, the solve time is
+0.11 seconds with iterative triangular solvers. Whereas, the solve time is 0.16 seconds when a direct solver is employed in the
+smoother. The speed-up is now reduced to 1.5× on the AMD MI250X GPU and may be attributed to a faster implementation
+of the direct triangular solver by AMD. Despite the increased number of GMRES+AMG iterations for the polynomial GaussSeidel smoother, the solve time is 0.16 seconds, which is comparable to the direct solves with ILU. However, the number of
+GMRES iterations has grown from the smaller problem and is expected to increase further at larger problem sizes.
+
+6.2
+
+Exa-Wind Fluid Mechanics Models
+
+In Nalu-wind, the pressure systems are solved using MGS-GMRES with an AMG preconditioner, where a polynomial GaussSeidel smoother is described in Mullowney et al. 16 . Hence, Gauss-Seidel is a compute time intensive component, when employed
+as a smoother within an AMG 𝑉 -cycle. The McAlister experiment for wind-turbine blades is an unsteady RANS simulation of a
+fixed-wing, with a NACA0015 cross section, operating in uniform inflow. Resolving the high-Reynolds number boundary layer
+over the wing surface requires resolutions of (10−5 ) normal to the surface resulting in grid cell aspect ratios of (40k). These
+high aspect ratios present a significant challenge. Overset meshes were employed to generate body-fitted meshes for the wing and
+the wind tunnel geometry. The simulations were performed for the wing at a 12 degree angle of attack, 1m chord length, denoted
+
+16
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+FIGURE 6 hypre-BoomerAMG GPU results NREL Eagle. Convergence history of (F)GMRES+AMG with polynomial, and
+mixed ILU smoothers with iterative solves. PeleLM model. Matrix size 𝑁 = 4M
+
+FIGURE 7 hypre-BoomerAMG GPU results an NREL Eagle. Nalu-Wind. Convergence history of (F)GMRES+AMG with
+polynomial, and ILUT Schur Complement smoothers with iterative solves. Matrix size 𝑁 = 23M
+
+𝑐, 3.3 aspect ratio, i.e., 𝑠 = 3.3𝑐, and square wing tip. The inflow velocity is 𝑢∞ = 46 m/s, the density is 𝜌∞ = 1.225 kg∕m3 ,
+and dynamic viscosity is 𝜇 = 3.756 × 10−5 kg/(m s), leading to a Reynolds number, 𝑅𝑒 = 1.5 × 106 . Wall normal resolutions
+were chosen to adequately represent the boundary layers on both the wing and tunnel walls. The 𝑘 − 𝜔 SST RANS turbulence
+model was employed for the simulations. Due to the complexity of mesh generation, only one mesh with approximately 3M grid
+points was generated.
+
+17
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+Coarsening is based on the parallel maximal independent set (PMIS) algorithm allowing for a parallel setup phase. The
+strength of connection threshold is set to 𝜃 = 0.25. Aggressive coarsening is applied on the first two 𝑉 -cycle levels with multipass interpolation and a stencil width of two elements per row. The remaining levels employ M-M extended+i interpolation,
+with truncation level 0.25 together with a maximum stencil width of two matrix elements per row. The smoother is hybrid blockJacobi with two sweeps of polynomial Gauss-Seidel applied locally on an MPI rank and then Jacobi smoothing for globally
+shared degrees of freedom. The coarsening rate for the wing simulation is roughly 4× with eight levels in the 𝑉 -cycle for hypre.
+Operator complexity 𝐶 is close to 1.6 indicating more efficient 𝑉 -cycles with aggressive coarsening, however, an increased
+number of GMRES iterations are required compared to standard coarsening. The comparison among 𝓁1 –Jacobi, Gauss-Seidel
+and the polynomial Gauss-Seidel smoothers is shown in Figure 8.
+
+Relative Residual
+
+10−1
+10−3
+10−5
+10−7
+10−9
+
+0
+
+10
+l1 -Jacobi
+
+20
+
+30
+
+Iterations
+G-S
+Two-stage G-S
+
+FIGURE 8 GMRES+AMG with 𝓁1 –Jacobi, Gauss-Seidel and polynomial Gauss-Seidel smoothers for a linear system from
+Nalu-Wind model with dimension 𝑁 = 3.1M.
+
+In order to evaluate the differences between the direct and iterative triangular solvers employed in the smoother, the compute
+times for a single GMRES+AMG pressure solve are given in Table 4. The 𝓁1 –Jacobi smoother from hypre is included for
+comparison. Both the CPU and GPU times are reported for the NREL Eagle supercomputer with Intel Skylake Xeon CPUs and
+NVIDIA V100 GPU’s. In all cases, one sweep of Gauss-Seidel and two sweeps of 𝓁1 –Jacobi are employed because the number
+of sparse matrix-vector multiplies are equivalent in both cases. Either one CPU core or GPU was employed in these tests. The
+time reported corresponds to when the relative residual has been reduced below 1𝑒−5.
+
+iterations
+CPU (sec)
+GPU (sec)
+
+𝓁1 –Jacobi
+36
+19.4
+0.37
+
+Gauss-Seidel
+18
+12
+3.2
+
+Poly G-S
+21
+19.5
+0.27
+
+TABLE 4 GMRES+AMG compute time. Jacobi, Gauss-Seidel and Polynomial Gauss-Seidel Smoothers for a linear system
+from Nalu-Wind model with dimension 𝑁 = 3.1M.
+
+The timing results indicate the solver time with Gauss-Seidel is lower than when the 𝓁1 Jacobi smoother is employed on the
+CPU. However, the latter is more computationally efficient on the GPU. Whereas the polynomial Gauss-Seidel smoother leads
+
+18
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+to the lowest compute times on the GPU and results in a 10X speed-up compared to the smoother that employs a direct triangular
+solver.
+The NREL 5-MW turbine is a notional reference turbine with a 126 meter rotor that is appropriate for offshore wind studies.
+These models use inflow and outflow boundary conditions in the directions normal to the blade rotation and symmetry boundary
+conditions in other directions. For each simulation, 50 time steps are taken from a cold start with four Picard iterations per
+time step. Convergence histories for one such pressure linear system (after reaching steady-state) are displayed in Figure 7 for
+the ILUT-Schur complement and polynomial Gauss-Seidel smoothers. The former requires half as many iterations to reach the
+1e−5 convergence tolerance. Furthermore, a coarse-fine (C-F) ordering of the degrees of freedom results in fewer iterations.
+The strength of connection parameter was set to 𝜃 = 0.57, which contributes to a reduction in the AMG set-up time. In addition,
+the ILU drop tolerance was droptol = 1.0 × 10−2 , with a fill level per row of lfill = 2. Sufficient smoothing was achieved with
+18 iterations for the lower triangular 𝐿 solve and 31 for the 𝑈 solve. Aggressive coarsening was not specified and a single level
+of ILU smoothing was applied.
+
+6.3
+
+𝑉 -Cycle GPU Performance Model
+
+A mixed AMG algorithm is obtained with ILU smoothing on the finest levels of the AMG 𝑉 -cycle hierarchy (e.g. level 1),
+followed by polynomial Gauss-Seidel or 𝓁1 -Jacobi on the remaining levels. In the numerical results reported earlier, the ILU
+smoothing is used on all levels and also in the mixed configuration for comparison. The latter requires fewer sparse matrix-vector
+multiplies and thus is more efficient.
+The floating point operation count of the 𝑉 -cycle, is determined by the number of non-zeros in the factors. The ILU smoother
+requires twenty (20) Richardson iterations and one outer sweep. These are applied during pre- and post-smoothing or twice.
+Therefore, the total number of flops required for the 𝑉 -cycle with ILU(0) smoothing on every level is given by the sum below,
+where an SpMV costs 2 × nnz(𝐴𝑙 ) on level 𝑙,
+∑
+
+𝑁𝑙 −1
+
+flops =
+
+nnz(𝐴𝑙 ) × 80
+
+(26)
+
+𝑙=1
+
+whereas the factor 80 is replaced by 8 for the polynomial smoother of degree two. This makes a compelling case for the mixed
+AMG approach with a combination of ILU and 𝓁1 -Jacobi smoothers when the convergence rate is improved and leads to lower
+flop counts. The cost of the coarse grid direct solve is (𝑁𝑐3 ), where 𝑁𝑐 is the dimension of the coarsest level matrix 𝐴𝑐 , and
+is small in comparison. The cost of the Krylov iteration is dominated by the SpMV with the matrix 𝐴, whose cost is given by
+2 × nnz(𝐴).
+The compute time of a sparse direct triangular solver on a many-core GPU architecture such as from the NVIDIA cuSparse
+library is much higher than the SpMV. For the NVIDIA V100 GPU architecture, the SpMV can now achieve on the order of
+50 – 100 GigaFlops/sec in double precision floating point arithmetic. When the number of GMRES+AMG iterations to achieve
+the same NRBE remains less than two times larger, then the case for employing the mixed scheme on GPUs becomes rather
+compelling.
+
+Level
+𝓁=1
+𝓁=2
+𝓁=3
+𝓁=4
+𝓁=5
+𝓁=6
+𝓁=7
+
+𝑛𝓁
+11498575
+171074
+19658
+2018
+232
+29
+5
+
+nnz(𝐴)
+306389891
+6919886
+1256596
+126882
+10070
+605
+25
+
+TABLE 5 Size and number of non-zeros for 𝐴, at each level, where 𝑛𝓁 denotes the matrix size at level 𝓁. hypre-BoomerAMG.
+Aggressive coarsening. Matrix size 𝑁 = 11.49M.
+
+19
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+The compute time for the AMG 𝑉 -cycle with GMRES SpMV is largely determined by the memory bandwidth (BW) between
+the GPU main memory and the thread processors. For the AMD MI250X GPU employed on Crusher and Frontier, the maximum
+achievable BW is 1.6 TeraBytes/sec. Our performance estimates are based on a roof-line model for the GPU and assumes we
+are in the bandwidth dominated regime. We also assume that computation and data movement are not overlapped. The transfer
+speed of sparse matrices (CSR format assumed) between the GPU memory and the thread processors is the dominant cost. More
+specifically, the 𝑃 ∕𝑅 prolongation-restriction matrices, the coarse 𝐴𝑐 , 𝐿 and 𝑈 factors, and the diagonal 𝐷 are read at each
+level 𝑖 of the 𝑉 -cycle hierarchy with the row sizes and 𝑛𝑛𝑧 given in Table 5. The transfer times are estimated in the model given
+below, where it is assumed that CSR matrix reads achieve 2∕3 of peak bandwidth.
+Ac_transfer = nnz(i) × 8
+L_U_transfer_Jacobi = nnz(i) × 8
+P_R_transfer = 2 × nnz(i) × 8
+D_transfer_Jacobi = rows(i) × 8
+matrix_transfer_cost = nnz(1) × 8
+A_transfer = matrix_transfer_cost
+ILUJacobi (i) = Ac_transfer + P_R_transfer + D_transfer_Jacobi
+Assuming 𝑁 = 11 × 106 rows and 26 nnz per row, and a computation efficiency of 200 GigaFlops/sec:
+6 × 40 × 26 × 𝑁
+= 0.35 sec
+FLOPs time ≈
+200 × 109
+2 × sum(ILUJacobi ) + A_transfer
+Memory transfer time =
+= 3.05 sec
+1.6 × 1012 × 8 × 40
+Total time = FLOPs time + Memory transfer time = 3.5 sec
+Measured ∶ 3.7 sec
+In practice, the above model is remarkably accurate. For the matrix size 𝑁 = 11.49M and 40 GMRES+AMG iterations on a
+single GPU, we estimate a run time of 3.5 sec, and measured, 3.7 sec. In addition, the estimated ratio ILUGaussSeidel ∕ILUJacobi =
+1.3 is measured as 1.3. Therefore the 𝑉 -cycle with 𝓁1 -Jacobi is 30% more efficient (faster) than when using Gauss-Seidel on the
+coarser levels to achieve the same relative residual error tolerance of 1e−6.
+The compute times of the GMRES+AMG solver in hypre with an incomplete 𝐿𝐷𝑈 smoother, and either direct or iterative
+solvers in the ILU smoother, are compared below for the NVIDIA V100 GPU. The compute times for a single pressure solve
+are given in Table 6 for the 𝑁 = 14186 dimension matrix. The ILU(0) and ILUT smoothers are included for comparison. Both
+the CPU and GPU times are reported. In all cases, two Gauss-Seidel and one ILU sweep are employed. The solver time reported
+again corresponds to when the relative residual decreases below 1𝑒−5.
+
+iterations
+CPU (sec)
+GPU (sec)
+
+Gauss-Seidel
+7
+0.037
+0.021
+
+Poly G-S
+9
+0.025
+0.0067
+
+ILUT direct
+7
+0.025
+0.032
+
+ILUT iter
+7
+0.035
+0.0065
+
+ILU(0) iter
+5
+0.038
+0.0048
+
+TABLE 6 GMRES+AMG compute time on V100. Gauss-Seidel, polynomial Gauss-Seidel, and ILU smoothers. PeleLM matrix
+dimension 𝑁 = 14186
+
+Consider the CPU compute times for a single solve. The results indicate that the GMRES+AMG solver time using the mixed
+𝑉 -cycle with an ILU(0) smoother on the first level, versus a direct solver for the 𝐿 and 𝑈 systems, costs less than Gauss-Seidel
+smoothing on all levels. The PMIS algorithm is employed along with aggressive coarsening on the first 𝑉 -cycle level. One
+sweep of the Gauss-Seidel smoother is employed in both configurations. The longer time is primarily due to the higher number
+of Krylov iterations required to converge. The ILUT smoother, on the finest level, with iterative solvers is the more efficient
+approach on the GPU. Despite only ten (10) SpMV products to solve the 𝐿 and 15 to solve the 𝑈 systems, the computational
+speed of the GPU for the SpMV kernel is more than sufficient to overcome the cost of a direct solve. The observed solver time
+
+20
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+was 0.0065 with a performance model estimate of 0.0055 sec when 𝑁 = 14186 and requires twenty iterations to converge where
+aggressive coarsening with hypre reduces the nnz(𝐴) per level 36 .
+The compute times for a larger dimension problem where 𝑁 = 1.4M are reported in Table 7. Here it was observed that the
+ILU(0) compute time on the GPU is lower than with the polynomial Gauss-Seidel smoother. Most notably, the GPU compute
+time for ILU(0) solves with fifteen (15) SpMV for 𝑈 are two times faster than ILUT with direct solves. To further explore the
+parallel strong-scaling behaviour of the iterative and direct solvers within the ILU smoothers, the GMRES+AMG solver was
+employed to solve a PeleLM linear system of dimensions 𝑁 = 11M. The 𝐿𝐷𝑈 form of the factorization with row scaling was
+again employed and twenty (20) SpMV provide sufficient smoothing for this much larger problem. The linear system solver
+was tested on the NREL Eagle Supercomputer configured with two NVIDIA Volta V100 GPUs per node. Most notably, the
+solver with iterative Neumann scheme achieves a faster solve time compared to the direct solver as displayed in Figure 10. The
+convergence histories of the GMRES+AMG solver with a polynomial Gauss-Seidel and the ILU direct and iterative smoothers
+are plotted in Figure 9.
+The larger problem was run on the ORNL Crusher supercomputer and the compute times on up to 128 MPI ranks are displayed
+in Figure 11. The combined solve and set-up times are plotted for direct and iterative triangular solvers. For a low number of MPI
+ranks, the direct triangular solver from AMD is more efficient than the iterative solves with SpMV. However, as the number of
+ranks increases, the iterative triangular solver for the smoother leads to lower compute times. The cross-over point for iterative
+solves occurs after thirty-two GPUs where the compute time continues to drop significantly faster. By comparing the times in
+Figures 10 and 11, it is observed that the AMD MI250X GPU is roughly four times faster than the NVIDIA V100 for this
+problem.
+A strong-scaling study for the low resolution NREL 5 MegaWatt single-turbine mesh is displayed in Figure 12. The matrix
+dimension for this problem is 𝑁 = 23M. The total setup plus solve time is displayed for (F)GMRES+AMG executing on the
+NREL Eagle supercomputer using two NVIDIA V100 GPUs per node on up to 20 nodes or 40 GPUs. The solve time is plotted
+for the polynomial Gauss-Seidel and ILUT Schur complement smoothers. In the latter case, a single iteration of the iterative
+GMRES solver, without residual computations, results in a steeper decrease in the execution time and improved performance.
+In addition, the number of GMRES+AMG solver iterations to reach a relative residual tolerance of 1e−5 remains constant at
+eleven (11) as the number of compute nodes is increased.
+
+iterations
+CPU (sec)
+GPU (sec)
+
+Gauss-Seidel
+7
+9.2
+0.29
+
+Poly G-S
+9
+9.6
+0.055
+
+ILUT direct
+8
+4.3
+0.098
+
+ILUT iter
+8
+6.9
+0.058
+
+ILU(0) iter
+4
+6.8
+0.042
+
+TABLE 7 GMRES+AMG compute time on V100. Gauss-Seidel, polynomial Gauss-Seidel, and ILU smoothers. PeleLM matrix
+dimension 𝑁 = 1.4M.
+
+7
+
+CONCLUSIONS
+
+For the highly ill-conditioned PeleLM nodal pressure projection linear systems, the standard Jacobi and Gauss-Seidel smoothers
+are less effective for reducing the error at each level of the AMG 𝑉 -cycle and may result in very large iteration counts or fail
+to converge for the preconditioned Krylov solver. Jomo et al. 37 compare PCG+AMG with Jacobi and Gauss-Seidel smoothers
+with GMRES preconditioned by ILU. However, they did not investigate ILU as a smoother for AMG. We proposed a novel
+approach for the solution of sparse triangular systems for the 𝐿 and 𝑈 factors of an ILU smoother for AMG. Previous work by
+H. Anzt, and E. Chow demonstrated that these factors are highly non-normal, even after appropriate re-ordering and scaling of
+the linear system 𝐴𝑥 = 𝑏 and, Jacobi iterations may diverge. In order to mitigate the effects of a high degree of non-normality,
+as measured by Henrici’s metric, either a row or row/column scaling is applied to the 𝑈 factor during the set-up phase of the
+AMG 𝑉 -cycle. A finite Neumann series multiplied by a vector is then computed, which is equivalent to a Richardson iteration.
+Our results demonstrate that several orders of magnitude reduction in the departure from normality dep(𝑈 ) is possible, thus
+leading to robust convergence of GMRES+AMG.
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+21
+
+FIGURE 9 Convergence histories of (F)GMRES+AMG with polynomial Gauss-Seidel and ILU(0) smoothers using direct and
+iterative solves. 𝑁 = 11M
+
+FIGURE 10 Strong-scaling of (F)GMRES+AMG with ILU(0) smoothers using direct and iterative solves. hypre-BoomerAMG
+GPU results on NREL Eagle. Matrix size 𝑁 = 11M.
+
+In order to further improve the efficiency of the PeleLM (F)GMRES+AMG pressure solver on many-core GPU architectures,
+AMG 𝑉 -cycles with ILU smoothing on the finest levels are combined with a polynomial smoother on the remaining coarse
+levels. It was found that the convergence rates for mixed AMG are almost identical to using ILU on all levels, thus leading to
+significant cost reductions. For a large problem 𝑁 = 11M solved on the NREL Eagle supercomputer the iterative solve for
+𝐿𝐷𝑈 with row scaling led to a 5X speed-up over the direct solve within the GMRES+AMG 𝑉 -cycles. Furthermore, the strong
+scaling curve for the solver run time is close to linear.
+
+22
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+FIGURE 11 hypre-BoomerAMG GPU results on ORNL Crusher with AND MI250X. PeleLM model. 𝑁 = 11M
+
+FIGURE 12 Nalu-Wind NREL 5MW wind turbine mesh. Strong-scaling of (F)GMRES+AMG with ILUT Schur Complement
+using iterative solves versus polynomial Gauss-Seidel smoother. Matrix size 𝑁 = 23M
+
+For the Nalu-Wind pressure continuity equation, an ILUT Schur complement smoother with iterative solves on the local block
+diagonal systems was applied. Pressure linear systems from NREL 5 MegaWatt reference turbine simulations were employed to
+assess numerical accuracy and performance. The linear solver exhibits improved parallel strong-scaling characteristics with this
+new smoother and maintains a constant GMRES iteration count when the number of GPU compute nodes increases. By omitting
+the residual computations from the single iteration of the GMRES-Schur solver, to overall execution time is reduced. Our future
+plans include implementing the fixed-point iteration algorithms of Chow 38 to compute the ILU factorization on GPUs. The
+Schwarz preconditioners described in Prenter 39 and Jomo et al. 37 could also be adapted to hypre for PeleLM. The solver has also
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+23
+
+been incorporated into the MFIX-Exa CFD-DEM model 40 for carbon capture and chemically reacting fluid flows. The solver
+leads to at least 5X improvement in the computational speed on GPUs.
+
+ACKNOWLEDGMENTS
+This work was authored in part by the National Renewable Energy Laboratory, operated by Alliance for Sustainable Energy,
+LLC, for the U.S. Department of Energy (DOE) under Contract No. DE-AC36-08GO28308. Funding was provided by the
+Exascale Computing Project (17-SC-20-SC), a collaborative effort of two U.S. Department of Energy organizations (ASCR and
+the NNSA). The data that support the findings of this study are available from the corresponding author upon reasonable request.
+We thank the anonymous reviewers for their suggestions, which led to several valuable improvements.
+
+References
+1. Saad Y. Iterative Methods for Sparse Linear Systems, 2nd Ed. SIAM; 2003.
+2. Nonaka A, Bell JB, and Day MS. A conservative, thermodynamically consistent numerical approach for low Mach number
+combustion. I. Single-level integration. Combust Theor Model. 2018;22(1):156–184.
+3. Thomas SJ, Ananthan S, Yellapantula S, Hu JJ, Lawson M, and Sprague MA. A Comparison of Classical and AggregationBased Algebraic Multigrid Preconditioners for High-Fidelity Simulation of Wind Turbine Incompressible Flows. SIAM
+Journal on Scientific Computing. 2019;41(5):S196–S219.
+4. Fischer P, Kerkemeier S, Min M, Lan YH, Phillips M, Rathnayake T, et al. NekRS, a GPU-accelerated spectral element
+Navier–Stokes solver. Parallel Computing. 2022;114:102982.
+5. Argonne National Laboratory. Nek5000; 2023. https://nek5000.mcs.anl.gov/.
+6. Arndt D, Fehn N, Kanschat G, Kormann K, Kronbichler M, Munch P, et al. ExaDG: High-order discontinuous Galerkin
+for the exa-scale. In: Software for exascale computing-SPPEXA 2016-2019. Springer International Publishing; 2020. p.
+189–224.
+7. Anzt H, Chow E, and Dongarra J. Iterative sparse triangular solves for preconditioning. In: European conference on parallel
+processing. Springer; 2015. p. 650–661.
+8. Chow E, Anzt H, Scott J, and Dongarra J. Using Jacobi iterations and blocking for solving sparse triangular systems in
+incomplete factorization preconditioning. Journal of Parallel and Distributed Computing. 2018;119:219–230.
+9. Chow E, and Saad Y. Experimental study of ILU preconditioners for indefinite matrices. Journal of Computational and
+Applied Mathematics. 1997;86:387–414.
+10. Van der Sluis A. Condition numbers and equilibration of matrices. Numerische Mathematik. 1969;14(1):14–23.
+11. Bauer FL. Optimally scaled matrices. Numerische Mathematik. 1963;5(1):73–87.
+12. Stewart GW. Matrix Algorithms: Volume 1: Basic Decompositions. SIAM; 1998.
+13. Henrici P. Bounds for iterates, inverses, spectral variation and fields of values of non-normal matrices. Numerische
+Mathematik. 1962;4(1):24–40.
+14. Falgout RD, Jones JE, and Yang UM. The Design and Implementation of hypre, a Library of Parallel High Performance
+Preconditioners. In: Bruaset AM, and Tveito A, editors. Numerical Solution of Partial Differential Equations on Parallel
+Computers. Berlin, Heidelberg: Springer Berlin Heidelberg; 2006. p. 267–294.
+15. Chow E, and Vassilevski PS. Multilevel block factorizations in generalized hierarchical bases. Numerical Linear Algebra
+with Applications. 2003;10(1-2):105–127.
+
+24
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+16. Mullowney P, Li R, Thomas S, Ananthan S, Sharma A, Rood J, et al. Preparing an Incompressible-Flow Fluid Dynamics
+Code for Exascale-Class Wind Energy Simulations. In: Proceedings of Supercomputing 2021. IEEE/ACM; 2021. p. 1–12.
+17. Ern A, and Giovangigli V.
+1995;120:105–116.
+
+Fast and Accurate Multicomponent Transport Property Evaluation.
+
+J Comput Phys.
+
+18. Kee RJ, Ruply RM, Meeks E, and Miller JA. 1996. CHEMKIN-III: A FORTRAN Chemical Kinetics Package for the Analysis
+of Gas-phase Chemical and Plasma Kinetics. SAND96-8216. Livermore: Sandia National Laboratories.
+19. Zhang W, and et al. AMReX: A Framework for Block-Structured Adaptive Mesh Refinement. Journal of Open Source
+Software. 2019;4(37):1370.
+20. Falgout RD, and Meier-Yang U. hypre: A Library of High Performance Preconditioners. In: International Conference on
+computational science; 2002. p. 632–641.
+21. Ruge JW, and Stüben K. Algebraic multigrid. In: Multigrid methods. SIAM; 1987. p. 73–130.
+22. Xu T, Li R, and Osei-Kuffuor D. A two-level GPU-accelerated incomplete LU preconditioner for general sparse linear
+systems. Numer Linear Algebra Appl. 2020;Submitted for publication.
+23. Falgout RD, Li R, Sjögreen B, Wang L, and Yang UM. Porting hypre to heterogeneous computer architectures: Strategies
+and experiences. Parallel Computing. 2021;108:102840. Available from: https://www.sciencedirect.com/science/article/
+pii/S0167819121000867.
+24. Li R, and Zhang C. Efficient Parallel Implementations of Sparse Triangular Solves for GPU Architecture. In: Proceedings
+of SIAM Conference on Parallel Proc. for Sci. Comput.; 2020. p. 118–128.
+25. Ipsen IC. 1998. A note on the field of values of non-normal matrices. . North Carolina State University. Center for Research
+in Scientific Computation.
+26. Elsner L, and Paardekooper M.
+1987;92:107–123.
+
+On measures of nonnormality of matrices.
+
+Linear Algebra and its Applications.
+
+27. Eiermann M. Fields of values and iterative methods. Linear Algebra and its Applications. 1993;180:167–197. Available
+from: https://www.sciencedirect.com/science/article/pii/0024379593905302.
+28. Thomas S, Carr A, Mullowney P, Li R, Świrydowicz K, and Day M. Neumann Series in GMRES and Algebraic Multigrid
+Smoothers. arXiv preprint arXiv:211214681. 2022;.
+29. Verbeek M, Cullum J, and Joubert W. 2002. AMGToolBox. . Los Alamos National Laboratory.
+30. Carr A, de Sturler E, and Gugercin S. Preconditioning Parametrized Linear Systems. SIAM Journal on Scientific Computing.
+2021;43(3):A2242–A2267.
+31. Davis TA, and Hu Y. The University of Florida sparse matrix collection. ACM Transactions on Mathematical Software
+(TOMS). 2011;38(1):1–25.
+32. Saad Y, and Schultz MH. GMRES: A generalized minimal residual algorithm for solving nonsymmetric linear systems.
+SIAM Journal on scientific and statistical computing. 1986;7(3):856–869.
+33. Baker AH, Falgout RD, Kolev TV, and Yang UM. Multigrid Smoothers for Ultraparallel Computing. SIAM J Sci Comput.
+2011;33:2864–2887.
+34. Li R, Sjogreen B, and Meier-Yang U. A new class of AMG interpolation operators based on matrix matrix multiplications.
+To appear SIAM Journal on Scientific Computing. 2020;.
+35. Joubert W, and Cullum J. Scalable Algebraic Multigrid on 3500 processors. Electronic Transactions on Numerical Analysis.
+2006;23:105–128.
+
+Thomas, Carr, Mullowney, Świrydowicz, Day
+
+25
+
+36. Yang UM. On long range interpolation operators for aggressive coarsening. Numerical Linear Algebra with Applications.
+2010;17:453–472.
+37. Jomo J, Oztoprak O, de Prenter F, Zander N, Kollmannsberger S, and Rank E. Hierarchical multigrid approaches for the
+finite cell method on uniform and multi-level hp-refined grids. Computer Methods in Applied Mechanics and Engineering.
+2021;386:114075.
+38. Chow E, and Patel A. Fine-Grained Parallel Incomplete LU Factorization. SIAM Journal on Scientific Computing.
+2015;37(2):C169–C193.
+39. de Prenter F, Verhoosel CV, van Brummelen EH, Evans JA, Messe C, Benzaken J, et al. Multigrid solvers for immersed
+finite element methods and immersed isogeometric analysis. Computational Mechanics. 2020;65:807–838.
+40. Musser J, Almgren AS, Fullmer WD, Antepara O, Bell JB, Blaschke J, et al. MFIX-Exa: A path toward exascale CFD-DEM
+simulations. The International Journal of High Performance Computing Applications. 2022;36(1):40–58.
+
+How to cite this article: Thomas S. J., Carr, A. K., Mullowney, P. Świrydowicz K., and Day, M. (2022), Scaled ILU Smoothers
+for Navier-Stokes Pressure Projection, NAME, VOL.
+
+

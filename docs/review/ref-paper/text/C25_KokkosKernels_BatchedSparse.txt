@@ -1,0 +1,729 @@
+1524                                                               IEEE TRANSACTIONS ON PARALLEL AND DISTRIBUTED SYSTEMS, VOL. 34, NO. 5, MAY 2023
+
+
+
+
+ Performance Portable Batched Sparse Linear Solvers
+                 Kim Liegeois , Sivasankaran Rajamanickam , Member, IEEE, and Luc Berger-Vergiat
+
+
+   Abstract—Solving large number of small linear systems is in-                   simulations where several degrees of freedom (such as species
+creasingly becoming a bottleneck in computational science applica-                mass fraction) are associated to each node of the mesh such as
+tions. While dense linear solvers for such systems have been studied              in combustion simulation [4].
+before, batched sparse linear solvers are just starting to emerge. In
+this paper, we discuss algorithms for solving batched sparse linear                  The introduction of these large number of small and inde-
+systems and their implementation in the Kokkos Kernels library.                   pendent linear systems in computational codes is due to the re-
+The new algorithms are performance portable and map well to                       formulation of algorithms to utilize the hierarchical parallelism
+the hierarchical parallelism available in modern accelerator archi-               available in modern Graphic Processing Units (GPUs). There are
+tectures. The sparse matrix vector product (SPMV) kernel is the                   some problem domains where the many small linear systems are
+main performance bottleneck of the Krylov solvers we implement
+in this work. The implementation of the batched SPMV and its                      fully dense [2]. One can solve these dense linear systems effec-
+performance are therefore discussed thoroughly in this paper. The                 tively using modern manycore CPUs and GPUs [5], in fact this
+implemented kernels are tested on different Central Processing                    area of research has been the focus of the community for past sev-
+Unit (CPU) and Graphic Processing Unit (GPU) architectures. We                    eral years. Libraries such as Kokkos Kernels [6], MAGMA [7],
+also develop batched Conjugate Gradient (CG) and batched Gen-                     cuSOLVER provide implementations of such solvers. However,
+eralized Minimum Residual (GMRES) solvers using the batched
+SPMV. Our proposed solver was able to solve 20,000 sparse linear                  several recent formulations result in these small systems them-
+systems on V100 GPUs with a mean speedup of 76x and 924x                          selves being sparse. This is the focus of this paper.
+compared to using a parallel sparse solver with a block diagonal                     When solving large number of small or medium size, inde-
+system with all the small linear systems, and compared to solving                 pendent, sparse, linear systems at the same time, applications
+the small systems one at a time, respectively. We see mean speedup
+                                                                                  have four choices (i) Solve the systems with a parallel sparse
+of 0.51 compared to dense batched solver of cuSOLVER on V100,
+while using lot less memory. Thorough performance evaluation on                   linear solver one at a time; (ii) Convert the small sparse systems
+three different architectures and analysis of the performance are                 to dense linear systems and use available batched solvers; (iii)
+presented.                                                                        Assemble a very large block linear system where small linear
+  Index Terms—Batch sparse solvers, batch BLAS, kokkos                            systems are placed in the diagonal and use a parallel sparse
+kernels, performance portable.                                                    linear solver; (iv) Develop a batched sparse linear solver. Fig. 1
+                                                                                  compares option (i) - (iv) for 20,000 linear systems of varying
+                                                                                  sizes. Option (i) uses no additional memory but is extremely
+                                                                                  inefficient in a GPU like architecture as a lot of kernels are
+                            I. INTRODUCTION                                       launched sequentially and those kernels are too small to utilize
+     OLVING large number of small or medium size, indepen-                        the available performance of the GPU. While option (ii) (cu-
+S    dent, sparse, linear systems at the same time is starting to
+emerge as an algorithmic need in several domains such as mul-
+                                                                                  SOLVER batched dense in this example) is fast it is inefficient
+                                                                                  in terms of memory usage. As the size of the linear systems
+tilevel finite element methods, modeling collision in plasma [1],                 grow it runs out of memory. Option (iii), on the other hand, uses
+and reentry simulations [2]. For example, a multilevel finite                     constant factor more memory (one copy of small systems into a
+element method (FE2 ) requires a microscopic finite elements                      large system) but cannot perfectly utilize the natural parallelism
+computation for each integration point of the macroscopic scale                   available in this problem. This is represented by the cuSOLVER
+mesh [3]. Those finite element computations usually share the                     sparse block QR in Fig. 1. Finally option (iv) has a small memory
+same mesh and lead to sparse matrices which share the same                        footprint and can use the hierarchical parallelism available on
+sparsity pattern and can be solved independently. Other exam-                     GPUs to solve independent systems. We used two codes –
+ples of batched systems can be found in multiphysics or chemical                  cuSOLVER sparse QR and batched GMRES – to evaluate this.
+                                                                                  The application of the sparse QR solver on the block diagonal
+                                                                                  system starts to fail for number of rows larger than 270 per block
+   Manuscript received 13 December 2022; revised 8 February 2023; accepted
+                                                                                  with 20,000 blocks; i.e. for total numbers of rows larger than
+21 February 2023. Date of publication 27 February 2023; date of current version   5.4 million. The batched GMRES was able to solve these with
+16 March 2023. This work was supported in part by Exascale Computing Project      no additional memory overhead. The performance difference
+under Grant 17-SC-20-SC, in part by the U.S. Department of Energy Office of
+Science and in part by National Nuclear Security Administration. Recommended
+                                                                                  between option (i) and option (iv) can be up to 540x. These
+for acceptance by P. D’Ambra. (Corresponding author: Kim Liegeois.)               results motivate us to develop a set of batched sparse linear
+   The authors are with the Center for Computing Research, Sandia National        solvers that can be used on CPUs and GPUs.
+Laboratories, Albuquerque, NM 87185 USA (e-mail: knliege@sandia.gov; sra-
+jama@sandia.gov; lberge@sandia.gov).
+                                                                                     In addition to developing batched algorithms to solve
+   Digital Object Identifier 10.1109/TPDS.2023.3249110                            independent sparse linear systems, we also require our
+
+       This work is licensed under a Creative Commons Attribution 4.0 License. For more information, see https://creativecommons.org/licenses/by/4.0/
+LIEGEOIS et al.: PERFORMANCE PORTABLE BATCHED SPARSE LINEAR SOLVERS                                                                                      1525
+
+
+
+                                                                                      solvers developed here are already integrated into the Trilinos
+                                                                                      and the PETSc libraries. The latter uses these solvers for solving
+                                                                                      the Landau collision operator [1]. We will not focus on these
+                                                                                      application use cases as part of this paper and instead focus on
+                                                                                      the algorithm and performance aspects.
+                                                                                         The paper is organized as follows: we introduce the notations
+                                                                                      used in the rest of the paper in Section II. In Section III, we
+                                                                                      recall some key concepts of the Kokkos programming model
+                                                                                      which will be heavily used in the rest of the paper. In Section IV,
+                                                                                      we introduce the batched linear system and we review the three
+                                                                                      existing strategies to solve it using Krylov methods. In Section V,
+                                                                                      we discuss, and analyse the implementation of a batched SPMV.
+                                                                                      In Sections VI and VII, we discuss the use of the batched SPMV
+                                                                                      within batched Krylov methods to solve batched sparse linear
+Fig. 1. Wall-clock time of the cuSOLVER sparse QR solver applied on all               systems. Finally, in Section VIII, we provide some conclusions
+the systems sequentially (i) and on the blocked system formed by gathering
+the batched system (iii), of the cuSOLVER batched dense solver (ii), and of
+                                                                                      and future work.
+the Kokkos Kernels batched GMRES with a left Jacobi preconditioner and
+a classical Gram–Schmidt orthogonalization process (iv) to solve a batched                                       II. NOTATIONS
+system of 20,000 randomly generated, symmetric positive definite matrices.
+The matrices are symmetric positive definite as this is a requirement for the            In the rest of this paper, we use the notation of Kolda et al. [11],
+cusolverDnDpotrfBatched batched dense solver. The sparsity pattern is the one         which we will restate concisely here. The number of dimen-
+of a 2D Laplacian discretized using FEM on a V100 NVIDIA GPU. The batched
+dense solver cannot be successfully used when number of rows equal to 190 or          sions of a tensor is called order. Vectors (tensors of order one)
+more because it was impossible to allocate enough memory to store the batched         are denoted by boldface lowercase letters such as y, matrices
+matrix in a dense format. The application of the sparse QR to the block diagonal      (tensors of order two) by boldface uppercase letters such as Y ,
+system starts to fail for number of rows equal to 270 or more. For larger number of
+rows such as 300, the batched GMRES has a speed-up of about 540x compared to          and higher-order tensors by boldface Euler script letters such as
+the only other option that works (using the cuSOLVER sparse QR). Our proposed         Y . The i-th entry of y is denoted by yi , the (i, j)-th entry of
+solver (iv) was on average 76x and 924x compared to approach (iii) and approach       Y by yij , and the (i, j, k)-th entry of third-order tensor Y by
+(i), respectively. We see mean speedup of 0.51 compared to approach (ii) while
+using lot less memory.                                                                yijk . A colon is used to indicate all elements of a dimension. A
+                                                                                      colon within a parenthesis is used to indicate all elements within
+                                                                                      a range of one dimension; for example the i-th to j-th entries of
+implementation to be performance portable. We would like to
+                                                                                      y are denoted by y (i:j) which is still a tensor of order one and
+develop a hierarchical parallel algorithm, implement it once
+                                                                                      therefore needs a boldface lowercase letter. A fiber is obtained
+using C++ and evaluate it on several GPUs and CPUs. Our
+                                                                                      by fixing every index but one. The j-th column of Y is the fiber
+interest in performance portability arises from the diversity
+                                                                                      denoted by y :j , and the i-th row of Y is the fiber denoted by y i: .
+of computer architectures that are of interest to our target
+                                                                                      Third-order tensors have tube, column, and row fibers, denoted
+users. At the least, we would like to support Intel CPUs, and
+                                                                                      for Y by y :jk , y i:k , and y ij: , respectively. Slices are obtained
+AMD and NVIDIA GPUs. We achieve this by using the Kokkos
+                                                                                      by fixing all but two indices. Third-order tensors have frontal,
+library [8] to implement our hierarchical parallel algorithms. The
+                                                                                      horizontal, and lateral slices denoted for Y by Y i:: , Y :j: , and
+performance of our batched linear sparse solvers will depend
+                                                                                      Y ::k , respectively. Finally, for each third-order tensor A made of
+primarily on the performance of our batched sparse matrix
+                                                                                      N frontal slices of size n × n, we associate a linear operator A:
+vector multiply kernel. As a result, we devote considerable
+effort to improve the performance of batched sparse matrix                                      A : RN ×n → RN ×n
+vector multiplies including choosing the right parameters for                                                         
+the kernel implementation using auto-tuning approaches.                                           : X = x1: . . . xN :
+   To summarize, the primary contributions of this work are:                                                                                   
+   r A batched sparse linear solver algorithm for solving large                                   → A(X) = A1:: x1: . . .            AN :: xN : .       (1)
+      number of small to medium size, independent, sparse
+                                                                                      For the rest of the paper, the number of frontal slices N will be de-
+      linear systems.
+   r A performance portable implementation of these solvers                           noted as the batch size and the number of column and row fibers
+                                                                                      per frontal slice will be denoted as the number of rows/columns.
+      using the Kokkos library made available publicly in the
+      Kokkos Kernels library [6].
+   r An optimized batched sparse matrix vector multiply                                                           III. KOKKOS
+      (SPMV) kernel that is tuned for the architectures of interest.                     We will now recall the key concepts of Kokkos [8] which will
+      This kernel is used within the batched Krylov methods.                          be extensively used in this paper. Kokkos is a C++ performance
+   r Performance comparisons on CPUs and GPUs that demon-                             portability library which enables single source performance
+      strate that the solver achieves state-of-the-art performance.                   portable codes by providing a portable programming model for
+   We are aware of a parallel work to develop batched sparse                          shared-memory parallelism.
+linear solver [9], [10]. We have developed these methods as                              The first key concept is the Kokkos::View, a data ab-
+part of the same project targeting similar applications. The                          straction for arrays of zero or more dimensions. This View is
+1526                                                          IEEE TRANSACTIONS ON PARALLEL AND DISTRIBUTED SYSTEMS, VOL. 34, NO. 5, MAY 2023
+
+
+
+
+                                                                           Algorithm 1: Parallelization Over Individual Problems.
+
+
+
+
+Fig. 2.   Illustration of the batched sparse linear system.
+
+
+
+templated on the type of the entries, the layout of the underlying
+memory, and the device type which is a combination of native              Fig. 3.   Illustration of the batched sparse linear system.
+programming model (OpenMP, CUDA) and where the View
+has to be allocated (CPU, GPU). For example on an architecture
+which has a CPU and a GPU the users can choose if they want               subset and can be different for other subsets. Alternatively, the
+to allocate a view on the GPU memory or on the host memory.               batched linear system can be written using (1) as:
+If the user allocates a view on the GPU and want to set every
+entry to zero, the execution space will be used to deduce the                                             A(X) = B.                       (3)
+backend to loop over those entries such as CUDA, HIP, SYCL,
+or OpenMP. Kokkos provides tools to copy Kokkos::View                        There are currently three known strategies to solve the batched
+between host and device. The layout of the underlying memory              linear system (3) using Krylov methods.
+can be chosen by the users, Kokkos::LayoutLeft as in                         The first approach is to parallelize over individual problems as
+Fortran (column-major), Kokkos::LayoutRight as in C++                     illustrated in Algorithm 1. A team parallel for is used to loop over
+(row-major), or Kokkos::LayoutStride.                                     the N slices. Every iteration of the loop solves one system using
+   In addition to the abstractions for running a code on mul-             the chosen Krylov method. The team-based approach can use a
+tiple architectures such as CPUs and GPUs, Kokkos also pro-               second level of parallelism within the Krylov method (not shown
+vides abstraction for three levels of hierarchical parallelism: the       in Algorithm 1). Every system converges independently; There
+team level, the thread level, and the vector level. A Kokkos              is no coupling between two different systems of the batched
+thread team is a collection of threads that can synchronize               linear system. However, both vectorization and coalesced mem-
+among themselves and that share a common memory level                     ory accesses in the SPMV kernel are graph or sparsity pattern
+within the memory hierarchy. Kokkos uses an abstraction called            dependent. This is the approach followed by Ginkgo [9]. This
+scratch_memory_space which is used to allocate tempo-                     approach relies on the assumption that the number of non-zero
+rary views accessible to all threads inside this common memory            entries is relatively small such that the common data associated
+level. The actual mapping of scratch_memory_space to a                    to the graph of the sparse matrices can be stored in cache and
+specific memory is hardware specific and determined by Kokkos.            reused between different solves in the batch.
+The maximal number of teams is not architecture dependent, it                We consider both of the remaining two strategies as subset
+is only limited by the integer size type. However, the maximal            strategies. Instead of iterating over one system at a time, the
+team size, i.e. the number of threads within a team, is architecture      outermost parallel for loop iterates over subsets of m systems at
+dependent. Finally, the vector level needs to be vectorizable.            a time as illustrated in Fig. 3 and in Algorithm 2; every iteration
+These three levels allow applications to write a hierarchical             of the outermost parallel for loop has to solve a subset of systems.
+parallel algorithm within a CPU/GPU in a portable way.                    The two subset strategies differ on how they solve the subset of
+                                                                          systems at the team level. These approaches allow to reuse com-
+                   IV. BATCHED KRYLOV METHODS                             mon variables, and improve both data parallelism and memory
+                                                                          access patterns. These strategies are deeply connected to the
+  A batched linear system is a collection of independent linear           method of ensemble propagation in sampling-based uncertainty
+systems which may or may not share some properties:                       quantification [12]. These approaches do not require that all the
+                A:: x: = b: for all  = 1, . . . , N,            (2)   systems of the batched linear system have the same number of
+                                                                          rows and the same sparsity pattern; instead they require that all
+where N is the batch size, i.e. the number of matrices A1:: , ...,        the systems within a same subset share the same number of rows
+AN :: . In this paper, we assume that the matrices A1:: , ..., AN ::      and the same sparsity pattern.
+are sparse square matrices all of which have the same number                 If users want to gather systems that have slightly different
+of rows n and the same sparsity pattern as illustrated in Fig. 2.         number of rows or sparsity patterns within a subset, it is still
+However, as discussed later, the implemented method is general            possible to compute a new sparsity pattern which is the union of
+enough to work with cases where the sparsity pattern and the              the sparsity patterns of all problems within the subset and use
+number of rows are the same only for slices associated to a               that pattern. It will increase the size of the allocated memory
+LIEGEOIS et al.: PERFORMANCE PORTABLE BATCHED SPARSE LINEAR SOLVERS                                                                             1527
+
+
+
+
+ Algorithm 2: Parallelization Over Subset Problems.
+
+
+
+
+and the number of required operations but it could be beneficial
+in some cases. We do not cover this use case in this paper.
+   The first subset approach is to solve a coupled problem at
+every iteration of the outermost parallel for loop. Mathemati-           Fig. 4. Illustration of the sparse matrix-vector product with matrices which
+                                                                         share the same sparsity pattern.
+cally, the coupled problem can be seen as the gathering of the
+matrices associated to the current subset into a block diagonal
+matrix followed by the application of the Krylov method on
+the gathered block diagonal system. In the field of ensemble             Fig. 4 can be written as:
+propagation, this approach is known as ensemble reduction [13].
+The convergence of this approach depends on the union of the                    y : = α A:: x: + β y : for all  = 1, . . . , m.           (4)
+spectra of all the matrices; in the best-case scenario, the union of
+                                                                            Note the use of m systems as we are focused on the team-level
+the spectra is not worse than the worst spectra among the current
+                                                                         SPMV. Note that Fig. 4 just shows the SPMV portion of (4). This
+subset.
+                                                                         can be generalized to an SPMV that handles entire batch of size
+   The second subset approach is to solve the problems inside
+                                                                         N quite easily by allocating m systems to each of N/m teams.
+a given subset independently. The systems are kept mathemat-
+                                                                            In this paper, we restrict ourselves to the case where the
+ically independent, the Krylov method is applied on all those
+                                                                         matrices in the frontal slices A1:: , ..., Am:: are represented using
+systems at the same time. For a given subset, the Krylov method
+                                                                         a Compressed Row Storage (CRS) format. Assuming that these
+will iterate up to the convergence of the last system of the
+                                                                         frontal slices share a common sparsity pattern, such as a common
+subset. In the field of ensemble propagation, this approach
+                                                                         sparsity pattern inherited from a common mesh, the row-offset
+is known as ensemble-typed dot product or without ensemble
+                                                                         and column-index arrays of CRS matrixes can be shared. We
+reduction [13]. This approach requires every kernel to be a team
+                                                                         represent A with the following data structure that we will denote
+level kernel (e.g., SPMV, dot product) which support subsets
+                                                                         as batched CRS matrix:
+of values instead of one value so that the Krylov solver can be              r a column-index array c per team that collects the column
+implemented using them. In CUDA terminology, every kernel
+                                                                               indices of the entries present in the sparsity pattern listed
+needs to be callable within the device. The main drawback of
+                                                                               row by row;
+this approach is the code divergence. The Krylov methods might               r a row offset array r per team that collects the positions
+require different numbers of iterations for different systems to
+                                                                               of the beginning of each row in c; r1 = 1, the length of
+converge within the same subset. This can lead to issues such as
+                                                                               r is n + 1, and rn+1 is set equal to the number of entries
+overflow if not treated carefully as discussed in [13].
+                                                                               present in the sparsity pattern plus one;
+   In the rest of this paper, we will restrict ourselves to the last         r a value array D, a second-order tensor, that gathers in its
+approach. In particular, we will restrict ourselves to the imple-
+                                                                               row fibers d1: , ..., dm: the values of the represented entries
+mentation of the kernels that are at team level which support
+                                                                               of the frontal slices A1:: , ..., Am:: listed row by row.
+subsets of values and how to combine them to implement a
+                                                                            An example of a batched CRS matrix is illustrated in Fig. 5.
+batched Krylov methods at the subset level. This batched Krylov
+                                                                         Using the CRS format, the sparse matrix-vector product for m
+method can be called from a parallel-for so multiple teams
+                                                                         matrices together can be written as follows:
+can solve independent subsets as shown in Algorithm 2. For
+more details on the code divergence in the GMRES, we refer                                           rk+1 −1            
+                                                                                                        
+to [13]. Moreover, in the rest of this paper, if not stated otherwise,                  y :k = α ∗             d:i ∗ x:ci + β ∗ y :k
+we will only discuss the implementation at the team level and                                            i=rk
+therefore, to reduce the verbosity of the formula, we use the
+following notation shortcut: A := A (1 :2 ):: where 1 and 2                    for all k = 1, . . . , n,                                     (5)
+are as in Algorithm 2.
+                                                                         in which ∗ is the Hadamard product of matrices, that is, the
+                                                                         element-wise product of matrices; or equivalently:
+       V. BATCHED SPARSE MATRIX VECTOR PRODUCT
+                                                                                                     rk+1 −1
+                                                                                                       
+   Now that the batched linear system has been introduced and                            yk = α              di xci + β yk
+that the strategies for solving them has been discussed, we will                                       i=rk
+discuss the batched SPMV and its implementation to support
+the subset strategy. The batched team-level SPMV illustrated in                    for all k = 1, . . . , n, for all  = 1, . . . , m.           (6)
+1528                                                                IEEE TRANSACTIONS ON PARALLEL AND DISTRIBUTED SYSTEMS, VOL. 34, NO. 5, MAY 2023
+
+
+
+
+                                                                                   Fig. 6. Illustration of the computation associated to one vector lane. The
+                                                                                   highlighted entries of A and X are the entries that need to be loaded to compute
+                                                                                   the inner product of the fiber of indices  = 1, and k = 10.
+
+
+                                                                                                             TABLE I
+                                                                                        MEASURED MEMORY BANDWIDTH USING STREAM TRIAD IN GB/S
+
+
+
+
+Fig. 5. Illustration of the r, c, and D arrays for a batched CRS matrix. The red
+arrow represents the coalesced memory access direction using a right layout, the   loaded, this throughput takes into account the useful and useless
+blue arrow represents the coalesced memory access direction using left layout.
+The blue entries correspond to a current team whereas the gray entries represent   data loads.
+entries associated to a different team. Our algorithms are row-based algorithms.      The global load efficiency metric is the ratio between the
+In the case of the right layout, one team will access one contiguous chunk of      requested and required global memory load throughput and is
+memory. In the case of the left layout, one team will have constant jumps into
+the memory addresses when going from dmi to d1(i+1) .                              smaller or equal to one. The global load efficiency depends on
+                                                                                   several factors such as the memory access pattern, the alignment
+                                                                                   of data, the usage of data within a cache line, or the coalesced
+ Algorithm 3: Serial Batched SPMV.                                                 memory loads on GPUs.
+                                                                                      Fig. 6 illustrates one example. If X is in right layout (C++
+                                                                                   style memory layout), and with double as the data type, for an
+                                                                                   architecture such as Intel CPUs, the cache line, i.e. the smallest
+                                                                                   amount of data transferred through the memory hierarchy, is 64
+                                                                                   bytes long and can store 8 double values. If the entries of X
+                                                                                   are aligned, for the highlighted row fiber  = 1, and k = 10, the
+                                                                                   SPMV will first load the entries x1(1:8) even if only x1(5:7) are
+                                                                                   needed and then x1(9:16) even if x1 12 and x1 16 are not needed.
+                                                                                   In this example, the global load efficiency of the row is 9/16 as
+                                                                                   9/16 of the loaded data of X are useful and, therefore, the best
+                                                                                   expected throughput is reduced.
+   The operation can be illustrated using the serial pseudo-code
+                                                                                      The computation of (5) is limited by the memory bandwidth
+of Algorithm 3 where neither threading nor vectorization tech-
+                                                                                   as its arithmetic intensity, which is of 2 flops per loaded di ,
+niques are used.
+                                                                                   is significantly smaller than the machine flops/byte ratio on
+                                                                                   most commonly available systems. Therefore, in order to deduce
+A. Performance Bounds for Sparse Matrix Vector Multiply
+                                                                                   bounds on the throughput, we first need to measure the mem-
+   It is important to recall three concepts associated with the                    ory bandwidth on the considered architectures. To do so, we
+memory bandwidth to clarify the bounds derived in this section:                    used a Kokkos implementation of the STREAM Triad Memory
+the requested global memory load throughput, the required                          Bandwidth benchmark [14] which measures the effective mem-
+global memory load throughput, and the global load efficiency                      ory bandwidth. The benchmark measures the wall clock time
+metric.                                                                            associated to the computation of:
+   The requested global memory load throughput is the through-
+                                                                                                                  a = b + q c,                                 (7)
+put associated to the load of requested data from the main
+memory; it corresponds to the amount of useful data loaded                         where a, b, and c are vectors of same size and q is a scalar. Given
+from the main memory per second.                                                   the wall clock time, the size of the vectors, and the data type of the
+   The required global memory load throughput is the through-                      vector entries, the benchmark can deduce the effective memory
+put associated to the load of required data from the main memory.                  bandwidth. The measured memory bandwidths are listed in
+When loading data from the main memory, depending on the                           Table I. These measurements are optimistic in the sense that
+memory access pattern, some unused data might have to be                           the computation associated with (7) has the best memory access
+LIEGEOIS et al.: PERFORMANCE PORTABLE BATCHED SPARSE LINEAR SOLVERS                                                                              1529
+
+
+
+                           TABLE II
+ MAXIMAL BOUNDS ON THE THROUGHPUT IN GFLOPS FOR THE DIFFERENT          Algorithm 4: Base Implementation of the Batched SPMV.
+SCENARIO AND ARCHITECTURES ASSUMING A GLOBAL LOAD EFFICIENCY OF
+     100% COMPUTED USING THE MEASURED MEMORY BANDWIDTH
+
+
+
+
+pattern for the most common architectures and can be vectorized
+perfectly; the associated global load efficiency is 100%. A worse
+memory access pattern such as accessing a vector based on spar-
+sity pattern of a matrix can deteriorate the associated global load
+efficiency. Moreover, the vector instruction sets can influence the
+measured memory bandwidth as illustrated in Hammond et al.
+[15] for Intel Skylake CPUs.
+   We can deduce four bounds on the throughput of the compu-
+tation of (5) based on the computed memory bandwidth as done
+in Phipps et al. [12] and assuming a global load efficiency of
+100%:
+    r Pessimistic memory bound: when dealing with di xc , the       Fig. 7. Illustration of the computation of Fig. 6 using a block diagonal matrix.
+                                                              i
+      values di , ci , and xci have to be read from the memory,     The highlighted entries of A and X are the entries that need to be loaded to
+                                                                      compute the inner product of the fiber of indices (, k) = (1, 10). The mn
+      they are not reused from cache,                                 products between row fibers of A and column fibers of X can be computed
+    r Optimistic memory bound: depending on the sparsity pat-         independently.
+      tern, values of x: can be reused when moving from row
+      k to the next one computed by a same thread. In this case,
+      the values di and ci have to be read from the memory,          C. Team Batched Algorithm
+    r Batched pessimistic memory bound: as the sparsity pattern
+                                                                         As an alternative, we can rethink the m SPMV as mn inde-
+      is the same for all the N matrices, ci can be kept in cache;
+                                                                      pendent products between row fibers of A and column fibers
+      the values di and xci have to be read from the memory,
+    r Batched optimistic memory      bound: as the sparsity pattern
+                                                                      of X as illustrated in Figs. 6 and 7. Each product can then be
+                                                                      associated to a unique vector lane which will sequentially loop
+      is the same for all the N matrices, ci can be kept in cache;
+                                                                      over the non-zero entries and compute the reduction.
+      only the value di has to be read from the memory.
+                                                                         There are multiple ways to associate these products to vector
+   Assuming that the entries of the tensors and the indices are
+                                                                      lanes. We could use a parallel for loop at the thread level over
+stored using 8 bytes and 4 bytes respectively and using the
+                                                                      the rows and a vectorized loop over the m slices. This choice
+measured memory bandwidth of Table I, we can deduce the
+                                                                      strongly impacts performance as left layout views X will result
+bounds on the throughput of Table II assuming a global load
+                                                                      in memory access that will be coalesced whereas the right layout
+efficiency of 100%. We will use these bounds to interpret the
+                                                                      views will not. Instead of writing a specialization of the kernel
+results of our implementations. Those bounds depend linearly
+                                                                      depending on the layout, we decided to fuse the two levels of
+on the measured memory bandwidth. Note that the optimistic
+                                                                      parallelism (using a Kokkos construct called TeamVector-
+batched bounds are very good for solving sparse linear systems
+                                                                      Range) over the mn indices and then use a function, getIndices,
+on different architectures.
+                                                                      to map the index j ∈ {1, 2, . . . , mn} to a pair of indices (, k)
+                                                                      depending on the layout as illustrated in Algorithm 6. The SPMV
+B. Base Team-Level SPMV Algorithm                                     algorithm is illustrated in Algorithm 5. In terms of the batched
+                                                                      SPMV with the data structures we use, the best layout is the left
+   The base team-level SPMV algorithm has a for loop over the
+                                                                      layout as the vectorization implies a better memory usage and
+m slices each of which uses a standard SPMV at the team level
+                                                                      fewer branches.
+with a parallel for loop using threads over the rows followed
+by a parallel reduce using vector lanes over the non-zeroes of a
+given row. The implementation is illustrated in Algorithm 4.          D. Implementations of Batched SPMV
+   The two main drawbacks of this implementation are associ-             We highlight the implementation details of batched SpMV
+ated with the use of the vector lanes and the memory access           next. The implementation of the base algorithm, Algorithm 4,
+pattern. The vector lanes are used inside a parallel reduce which     using the Kokkos programming model is shown in Listing 1.
+implies some synchronization and the memory access pattern               The implementations of Algorithm 5 and a specialization
+is graph dependent as the column indices ci dictate the access        of Algorithm 6 for layout left using the Kokkos programming
+pattern of the right-hand side.                                       model is shown in Listing 2 and Listing 3 respectively.
+1530                                                 IEEE TRANSACTIONS ON PARALLEL AND DISTRIBUTED SYSTEMS, VOL. 34, NO. 5, MAY 2023
+
+
+
+
+ Algorithm 5: Team Batched SPMV.                                  Listing 2. Team batched implementation of the SPMV.
+
+
+
+
+ Algorithm 6: getIndices Function.
+
+                                                                  Listing 3. Get indices function for the left layout.
+
+
+
+
+                                                                  Listing 4. Team batched implementation for left layout using
+                                                                  SIMD data type.
+ Listing 1. Base implementation of the batched SPMV.
+
+
+
+
+   On current CPU architectures, the best performance of team-
+based Kokkos kernels are always observed when team size
+equals to one; i.e. we did not observe any performance gain      compare both the global load efficiency and the device mem-
+when hyper-threads are used. When using the TeamVector-          ory read throughput as a function of the parameter m on the
+Range in Listing 2, we observed that the compiler failed to      V100 architecture for default values of the team size and vector
+autovectorize the code even if it is vectorizable. To overcome   length for layout left and right with the gri30 matrices from
+this issue, we wrote a custom implementation of the SPMV         PeleLM application code [17], [18]. These metrics have been
+kernel for CPU architecture and left layout using SIMD data      measured using NVIDIA’s nvprof profiler. The memory load
+types [16] as illustrated in Listing 4.                          efficiency and the throughput are illustrated in Figs. 8 and 9
+                                                                 respectively.
+                                                                    The memory load efficiency of Algorithm 4 is independent
+E. Performance Evaluation of SPMV                                of the layout and is about 20%. For Algorithm 5 and the right
+   As discussed previously, there are two performance aspects    layout, the efficiency is 33% for m = 1 and tends to 25% when
+that drive the performance of the kernel, the memory load        m increases. Finally, for Algorithm 5 and the left layout, the
+efficiency and the throughput at which data are loaded from      efficiency is 33% for m = 1 and increases up to 100% as m
+the memory. We start by showing the advantage of Algorithm 5     increases and when m is a multiple of 4. Regardless of the layout,
+over the base implementation of Algorithm 4. To do so, we        the memory access pattern in Algorithm 5 is better than the one
+LIEGEOIS et al.: PERFORMANCE PORTABLE BATCHED SPARSE LINEAR SOLVERS                                                                                   1531
+
+
+
+
+Fig. 8. Global memory load efficiency of Algorithms 4 and 5 with left and      Fig. 10. Throughput of Algorithms 4 and 5 with left and right layout for the
+right layout for the gri30 matrices with N = 20160 and default team size and   gri30 matrices with N = 20160 and default team size and vector length on the
+vector length on the V100.                                                     V100.
+
+
+                                                                                                           TABLE III
+                                                                                 PARAMETERS OF THE BATCHED SPMV COMPUTED USING A BAYESIAN
+                                                                               OPTIMIZATION PROBLEM FOR THE GPU ARCHITECTURES AND AN EXTENSIVE
+                                                                                               SEARCH FOR THE CPU ARCHITECTURE
+
+
+
+
+Fig. 9. Device memory read throughput of Algorithms 4 and 5 with left and
+right layout for the gri30 matrices with N = 20160 and default team size and
+vector length on the V100.
+                                                                               The used autotuning strategy is a Bayesian optimization strategy
+                                                                               with Gaussian processes using scikit-optimize that minimizes
+in Algorithm 4. However, if the layout is left and if m is chosen              the wall-clock time (and therefore maximizes the throughput) of
+correctly, the efficiency of Algorithm 5 is perfect; this can lead             the batched SPMV. The computed parameters for two different
+to 4× improvement compared to Algorithm 4.                                     real world application problems are listed in Table III for 3
+   We can observe that the device memory read throughput                       different architectures where left and right layout corresponds
+shown in Fig. 9 increases while increasing m for Algorithm 5 up                to Fortran and C++ respectively.
+to the point where it reaches a plateau at around 650 GB/s and                    Finally, we tested the Algorithm 5 for the left and right layout
+550 GB/s for the left and the right layout respectively. Similar               for two matrices from the PeleLM application. The matrices are
+to the global memory load efficiency, Algorithm 5 is better than               called gri30 and the isooctane in the experiments. Fig. 11 shows
+Algorithm 4 for the device memory read throughput.                             the performance on three different architectures using the nu-
+   The throughput of the batched SPMV is illustrated in Fig. 10.               merical parameters of Table III. The performance is represented
+As previously described, this throughput depends on both the                   as a percentage of the maximal achievable throughput, i.e. the
+global memory load efficiency and the device memory read                       optimistic batched bound of Table II which assumes a 100%
+throughput. As Algorithm 5 has the best memory load efficiency                 global memory load efficiency. Any percentage between 50%
+and device memory read throughput, this implementation has the                 and 100% correspond to very good performance as it implies
+best throughput as shown in Fig. 10.                                           that the performance is above the pessimistic batched bound
+   a) Choosing parameters With Autotuning: For a given batched                 which assumes a 100% global memory load efficiency as well.
+matrix and a given layout, Algorithm 5 requires values for three               Any percentage below 50% implies that the global memory load
+hyperparameters, the number of matrices per team m, the team                   efficiency is below 100%; for example a percentage of 30% and
+size, and the vector length. In this paper, we used an autotuning              40% imply that the global memory load efficiency is at most
+strategy to select the value of the hyperparameters in order to                60% and 80% respectively.
+have an idea of the best achievable performance. Therefore, the                   Therefore, the performance for the left layout are good in all
+deduced values are highly architecture and problem dependent.                  architectures as they are all above 50% except for the case of the
+1532                                                       IEEE TRANSACTIONS ON PARALLEL AND DISTRIBUTED SYSTEMS, VOL. 34, NO. 5, MAY 2023
+
+
+
+
+                                                                         Algorithm 7: Team Batched CG.
+
+
+
+
+Fig. 11. Relative performance of the batched SPMV with respect to the
+optimistic batched bound for the corresponding architecture.
+
+
+
+
+isooctane matrices on the MI50. As expected, the performance
+for the right layout is worse as the memory load efficiency is
+now suboptimal and the global memory load efficiency cannot
+be 100%. However, the performance is still around 25% which
+is good knowing that the memory load efficiency of Algorithm 5
+is between 33% and 25%.
+
+                                                                                                    TABLE IV
+         VI. BATCHED CONJUGATE GRADIENT SOLVER                              PARAMETERS OF THE BATCHED CG DEDUCED BY USING A BAYESIAN
+                                                                                OPTIMIZATION STRATEGY FOR N = 20 000 AND n = 200
+   Now that the batched SPMV has been discussed, we describe
+solving batched linear systems using Krylov methods. The first
+method that we describe is the batched unpreconditioned conju-
+gate gradient (CG) method which requires the slices A1:: ...Am::
+to be symmetric and positive definite. We develop batched vector
+operations in addition to the batched SPMV. This allows us to
+implement batched CG solver as shown in Algorithm 7.
+   The developed strategy is a batched CG where m systems
+are solved independently but concurrently. The iterative process           Once again, we used a Bayesian optimization strategy to
+of the Krylov method continues up to the convergence of every           deduce the values of the hyperparameters. Those values have
+one of the m systems. While waiting for the slowest solution to         been computed for N = 20 000 and n = 200. The computed
+converge, all the previously converged solutions are not updated        parameters are listed in Table IV for 3 different architectures.
+anymore; their corresponding steps α and β are set to zero.                Finally, the wall-clock times are illustrated in Fig. 12 for the
+This stopped update allows to enforce that no overflow, under-          2 layouts and the 3 architectures as a function of the batch
+flow, or NaN is generated when dealing with non-zero vectors            size. The wall-clock time using the default parameter values, i.e.
+which have zero norm due to rounding errors. The algorithm is           m = 8 and the default team and vector size chosen by Kokkos
+illustrated in Algorithm 7 where spmv is the Algorithm 5. The           are illustrated in Fig. 12 with a reduced opacity and diamond
+implementation can be found in [19].                                    marks. The auto-tuned hyperparameters result in up to 2.2X
+   The batched CG has been tested using randomly generated              speedup.
+SPD matrices which have a Laplacian-like sparsity pattern. The
+values of the entries are randomly generated but symmetrical
+and the main diagonal is modified such that the matrices are             VII. BATCHED GENERALIZED MINIMUM RESIDUAL SOLVER
+diagonally dominant and therefore SPD (due to the Gershgorin               The strategy used for the batched GMRES is the same as the
+circle theorem). The right-hand sides have been generated ran-          one for the batched CG. Within a team, the GMRES is continued
+domly too. The default tolerance was used (the machine epsilon          up to the convergence of the GMRES method for every system
+associated to the used precision) and all the systems converged         of the subset. Once the solution of a system has converged, this
+in 47 iterations on average with a standard deviation of 1.86.          solution is not updated anymore while the GMRES is continued
+LIEGEOIS et al.: PERFORMANCE PORTABLE BATCHED SPARSE LINEAR SOLVERS                                                                               1533
+
+
+
+
+Fig. 12.   Wall-clock time of the batched CG on different architectures.
+                                                                           Fig. 13. Wall-clock time of the batched GMRES on different architectures for
+                                                                           gri30 matrices.
+                            TABLE V
+  PARAMETERS OF THE BATCHED GMRES COMPUTED USING A BAYESIAN                dot calls. On top of that, a left batched Jacobi preconditioner has
+OPTIMIZATION PROBLEM FOR THE GPU ARCHITECTURES AND AN EXTENSIVE
+                SEARCH FOR THE CPU ARCHITECTURE                            been implemented. The results presented in this section uses
+                                                                           the left batched Jacobi preconditioner and the classical Gram–
+                                                                           Schmidt orthogonalization.
+                                                                              As this approach waits for the slowest solution to converge
+                                                                           among the m systems within a given team, the grouping of
+                                                                           the systems within subsets influences the performance of the
+                                                                           algorithm. It is best to group together systems that will require
+                                                                           about the same number of iterations to reduce the overall wall-
+                                                                           clock time. However, the number of required iterations of the
+                                                                           Krylov method is not known a priori and, even if it was the case,
+                                                                           grouping systems together would require some reordering of the
+                                                                           memory associated to the systems. These memory reordering
+                                                                           can be expensive and the associated overhead cost might not
+for the other systems of the subset. The resulting algorithm is            be compensated by the reduced wall-clock time of the batched
+illustrated in Algorithm 8. Note that we also depend on batched            Krylov method. In the following results we tried two different
+GEMV operations in addition to SPMV in this algorithm. The                 orders, the natural order, i.e. the order in which the data set is
+implementation in Kokkos Kernels provides options to select the            provided and the sorted order, i.e. an order computed by sorting
+orthognalization method: either classical Gram–Schmidt using               the batched indices such that the numbers of iterations of the used
+batched GEMV calls or modified Gram–Schmidt using batched                  Krylov method decrease with the index. The goal here is not to
+1534                                                             IEEE TRANSACTIONS ON PARALLEL AND DISTRIBUTED SYSTEMS, VOL. 34, NO. 5, MAY 2023
+
+
+
+
+                                                                                Algorithm 8: Team Batched GMRES.
+
+
+
+
+                                                                               data from the main memory. For larger systems, not relying
+                                                                               on the scratch pad allows to use larger number of systems m
+                                                                               per team and avoid overhead cost associated to the scratch pad
+                                                                               usage; only one allocation call is done and it can be reused from
+                                                                               multiple batched GMRES calls.
+                                                                                  Once again, we used a Bayesian optimization strategy to
+                                                                               deduce the values of the hyperparameters. Those values have
+                                                                               been computed for N = 20 160 and N = 16 128 for gri30 and
+                                                                               isooctane matrices respectively. The computed parameters are
+                                                                               listed in Table V for three different architectures.
+                                                                                  Finally, the wall-clock time of the batched GMRES in Kokkos
+                                                                               Kernels and in Ginkgo with a Jacobi preconditioner are illus-
+Fig. 14. Wall-clock time of the batched GMRES on different architectures for   trated in Figs. 13 and 14 for the two layouts and the three
+the isooctane matrices.                                                        architectures as a function of the batched size. The wall-clock
+                                                                               time using the default parameter values, i.e. m = 8 and the team
+motivate the use of a grouping strategy but more to illustrate the             and vector size chosen by default by Kokkos are illustrated in
+variability in the wall-clock time with respect to the variability             Figs. 13 and 14 with a reduced opacity and diamond marks.
+in the input data within a same team.                                          The auto-tuned hyperparameters result in up to 1.5X speedup.
+   One of the main differences with the batched CG is that                     The best performance is reached with the Fortran layout as
+the batched GMRES requires more memory to be allocated                         in the batched CG. Both the Ginkgo and the Kokkos Kernels
+to store the temporary data such as the previously computed                    GMRES used a relative stopping criterion with a tolerance of
+Arnoldi vectors. The amount of allocated memory depends on                     10−8 . The gri30 and isooctane systems converged in up to 7 and
+the maximum number of iterations of the GMRES, the number of                   17 iterations respectively. The impact of the sorting is stronger
+rows per system, and the batched size or the number of systems                 on the isooctane matrices than on the gri30 matrices; this is
+per team. There are two ways to allocate the memory:                           explained by the fact that the GMRES converged about 2 times
+   1) use the scratch pad memory space to allocate one view per                slower for the isooctane matrices which increases the effect of
+       team that stores the temporary variable associated to the               the code divergence and the sensitivity of the performance with
+       m systems of the team.                                                  respect to the grouping.
+   2) allocate a view large enough to store all the temporary
+       variable associated to all the teams; a team will only use
+       a subview of the large view.                                                       VIII. CONCLUSIONS AND FUTURE WORK
+   The first approach is more efficient on GPUs for smaller                       In this paper, we have presented performance portable batched
+problems such as the gri30 test case. However, when the problem                sparse linear solvers and one of their most important kernels: the
+is larger such as the isooctane test case, the second approach is              batched SPMV. We have discussed their implementation and
+more efficient. For smaller systems, the usage of the scratch pad              their performance on different architectures with the two most
+enables better memory access pattern by not reading temporary                  common data layouts.
+LIEGEOIS et al.: PERFORMANCE PORTABLE BATCHED SPARSE LINEAR SOLVERS                                                                                         1535
+
+
+
+   As future work, we would like to investigate more autotuning                  [8] C. R. Trott et al., “Kokkos 3: Programming model extensions for the exas-
+strategies. For now, the autotuning has been done offline to                         cale era,” IEEE Trans. Parallel Distrib. Syst., vol. 33, no. 4, pp. 805–817,
+                                                                                     Apr. 2022.
+deduce values of hyperparameters that lead to good performance                   [9] I. Aggarwal, A. Kashi, P. Nayak, C. J. Balos, C. S. Woodward, and H. Anzt,
+for specific problems. Therefore, those values are probably                          “Batched sparse iterative solvers for computational chemistry simulations
+sub-optimal for other use cases. As an alternative, we would                         on GPUs,” in Proc. IEEE 12th Workshop Latest Adv. Scalable Algorithms
+                                                                                     Large-Scale Syst., 2021, pp. 35–43.
+like to investigate new strategies to optimize the values of                    [10] A. Kashi, P. Nayak, D. Kulkarni, A. Scheinberg, P. Lin, and H. Anzt,
+the hyperparameters for ranges of problems instead of specific                       “Batched sparse iterative solvers on GPU for the collision operator for
+ones; the hyperparameters would be efficient on average on the                       fusion plasma simulations,” in Proc. IEEE Int. Parallel Distrib. Process.
+                                                                                     Symp., 2022, pp. 157–167.
+considered range. This would require two steps, the automatic                   [11] T. G. Kolda and B. W. Bader, “Tensor decompositions and applications,”
+choice of ranges/domains and the optimization for each of them.                      SIAM Rev., vol. 51, no. 3, pp. 455–500, 2009.
+We also plan to implement other sparse batched solvers and other                [12] E. T. Phipps, M. D’Elia, H. Edwards, M. Hoemmen, J. J. Hu, and
+                                                                                     S. Rajamanickam, “Embedded ensemble propagation for improving per-
+batched preconditioners such as polynomial preconditioners.                          formance, portability, and scalability of uncertainty quantification on
+                                                                                     emerging computational architectures,” SIAM J. Sci. Comput., vol. 39,
+                                                                                     no. 2, pp. C162–C193, 2017.
+                         ACKNOWLEDGMENTS                                        [13] K. Liegeois, R. Boman, E. T. Phipps, T. A. Wiesner, and M. Arnst,
+                                                                                     “GMRES with embedded ensemble propagation for the efficient solution
+   We would like to acknowledge the collaborations with the                          of parametric linear systems in uncertainty quantification of computa-
+                                                                                     tional models,” Comput. Methods Appl. Mechanics Eng., vol. 369, 2020,
+Ginkgo team: H. Anzt, A. Kashi, and P. Nayak which provided                          Art. no. 113188.
+access to the Ginkgo source code for performance comparison                     [14] J. D. McCalpin, “Memory bandwidth and machine balance in current high
+of the batched GMRES; with the SUNDIALS team: C. Balos,                              performance computers,” IEEE Comput. Soc. Tech. Committee Comput.
+                                                                                     Archit. Newslett., vol. 2, pp. 19–25, 1995.
+David G., and C. Woodward which provided batched matri-                         [15] S. Hammond, C. Vaughan, and C. Hughes, “Evaluating the Intel Skylake
+ces associated with chemical species in reacting Navier-Stokes                       Xeon processor for HPC workloads,” in Proc. IEEE Int. Conf. High
+equations, and with M. Adams for the incorporation of the                            Perform. Comput. Simul., 2018, pp. 342–349.
+                                                                                [16] D. Sahasrabudhe, E. T. Phipps, S. Rajamanickam, and M. Berzins, “A
+batched GMRES into PETSc.                                                            portable SIMD primitive using kokkos for heterogeneous architectures,”
+   This paper describes objective technical results and analysis.                    in Proc. Int. Workshop Accel. Program. Using Directives, Springer, 2019,
+Any subjective views or opinions that might be expressed in                          pp. 140–163.
+                                                                                [17] M. S. Day and J. B. Bell, “Numerical simulation of laminar reacting flows
+the paper do not necessarily represent the views of the U.S.                         with complex chemistry,” Combustion Theory Modelling, vol. 4, no. 4,
+Department of Energy or the United States Government. This ar-                       2000, Art. no. 535.
+ticle has been authored by an employee of National Technology                   [18] A. Nonaka, M. S. Day, and J. B. Bell, “A conservative, thermodynamically
+                                                                                     consistent numerical approach for low mach number combustion. part I:
+& Engineering Solutions of Sandia, LLC under Contract No.                            Single-level integration,” Combustion Theory Modelling, vol. 22, no. 1,
+DE-NA0003525 with the U.S. Department of Energy (DOE).                               pp. 156–184, 2018.
+The employee owns all right, title and interest in and to the article           [19] Kokkos Kernels batched sparse solvers. [Online]. Available: https://github.
+                                                                                     com/kokkos/kokkos-kernels/tree/develop/batched/sparse/impl
+and is solely responsible for its contents. The United States Gov-
+ernment retains and the publisher, by accepting the article for                                           Kim Liegeois received the PhD degree in engineering
+publication, acknowledges that the United States Government                                               science from the University of Liège in 2020. He is
+retains a non-exclusive, paid-up, irrevocable, world-wide license                                         currently a research scientist with Sandia National
+                                                                                                          Laboratories. His research interests include high-
+to publish or reproduce the published form of this article or allow                                       performance computing and batched linear algebra
+others to do so, for United States Government purposes. The                                               or solvers.
+DOE will provide public access to these results of federally spon-
+sored research in accordance with the DOE Public Access Plan
+https://www.energy.gov/downloads/doe-public-access-plan.
+
+                                                                                                          Sivasankaran Rajamanickam (Member, IEEE) re-
+                                 REFERENCES                                                               ceived the PhD degree in computer science and en-
+                                                                                                          gineering from the University of Florida in 2009. He
+ [1] M. F. Adams, D. P. Brennan, M. G. Knepley, and P. Wang, “Landau                                      is currently a principal member of Technical Staff,
+     collision operator in the CUDA programming model applied to thermal                                  Sandia National Laboratories. His research interests
+     quench plasmas,” in Proc. IEEE Int. Parallel Distrib. Process. Symp.,                                include high-performance computing and sparse lin-
+     2022, pp. 115–123.                                                                                   ear algebra or solvers.
+ [2] M. Howard et al., “Towards performance portability in a compressible CFD
+     code,” in Proc. 23rd AIAA Comput. Fluid Dyn. Conf., 2017, Art. no. 4407.
+ [3] F. Feyel, “A multilevel finite element method (FE2) to describe the
+     response of highly non-linear structures using generalized continua,”
+     Comput. Methods Appl. Mechanics Eng., vol. 192, no. 28/30, pp. 3233–
+     3244, 2003.                                                                                          Luc Berger-Vergiat received the PhD degree in en-
+ [4] A. Aitzhan, S. Sammak, P. Givi, and A. G. Nouri, “PeleLM-FDF large                                   gineering mechanics from the Columbia University
+     eddy simulator of turbulent combustion,” 2022, arXiv:2201.00898.                                     in 2015. He is currently a research scientist with
+ [5] K. Kim et al., “Designing vector-friendly compact BLAS and LAPACK                                    Sandia National Laboratories. His research interests
+     kernels,” in Proc. Int. Conf. High Perform. Comput. Netw. Storage Anal.,                             include high-performance computing, performance
+     2017, pp. 1–12.                                                                                      portability and multigrid preconditioners.
+ [6] S. Rajamanickam et al., “Kokkos Kernels: Performance portable
+     sparse/dense linear algebra and graph kernels,” 2021, arXiv:2103.11991.
+ [7] S. Tomov, R. Nath, P. Du, and J. Dongarra, “MAGMA users’ guide,” ICL,
+     UTK, 2011.
+

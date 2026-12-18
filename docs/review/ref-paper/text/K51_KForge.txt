@@ -1,0 +1,395 @@
+                                                   Accepted to the Machine Learning for Architecture and Systems Workshop (MLArchSys), co-located with ISCA 2026.
+
+
+
+
+                                                  KForge: LLM-Driven Cross-Platform Kernel
+                                                       Generation for AI Accelerators
+                                                                       Taras Sereda    Burak Bartan Ankita Nayak Tom St. John
+                                                                                         Natalie Serrino Zain Asgar
+                                                                               Gimlet Labs Inc., San Francisco, California, USA
+                                                                    {taras, bbartan, ankitanayak, tstjohn, nserrino, zasgar}@gimletlabs.ai
+
+
+
+                                           Abstract—Production inference increasingly targets a heteroge-    platform exposes different compute capabilities, memory hier-
+                                        neous mix of accelerators. Agentic pipelines interleave reasoning,   archies, bandwidth limits, and communication costs, and as a
+                                        tool calls, and multi-agent coordination, each with distinct compute result, the best implementation often differs across platforms.
+                                        and memory profiles. For optimal efficiency, each stage should run
+arXiv:2606.02963v1 [cs.LG] 1 Jun 2026
+
+
+
+
+                                        on the accelerator best suited to it. This creates a systems challenge: Modern compilers and inference runtimes have made substan-
+                                        each pipeline now requires high-performance kernels across a         tial progress in automating performance optimization. Systems
+                                        growing set of hardware backends and programming models.             such as torch.compile [1] and TensorRT-LLM [15] im-
+                                        Writing these kernels by hand is time-consuming, demands deep        prove neural network execution through graph optimizations
+                                        low-level expertise, and does not scale as kernel complexity grows.  and automatic kernel fusion. Nevertheless, building high-
+                                        Recently, Large Language Models (LLMs) have been leveraged
+                                        for automatic kernel generation, but challenges in low-level code    performance kernels requires combining clever algorithmic
+                                        generation and cross-backend generalization persist. We present      techniques with careful hardware utilization, as demonstrated
+                                        KForge, a cross-platform framework built around an iterative         by works such as FlashAttention [5], [6], where integrating
+                                        refinement loop driven by two collaborating LLM-based agents: a      online softmax [12] with tiled attention computation and
+                                        generation agent that produces and progressively refines kernels     hardware-specific instructions enables superior performance.
+                                        using compilation and correctness feedback, and a performance-
+                                        analysis agent that interprets profiling data, from programmatic     Together, these optimizations reduce memory traffic, improve
+                                        APIs to GUI-based tools, and emits recommendations that steer        arithmetic intensity, and avoid scheduling overheads that
+                                        the next round of synthesis. The loop alternates between functional  general-purpose compiler passes may not eliminate. End-to-
+                                        passes, which drive a candidate to correctness, and optimization     end model inference complicates the problem further. A kernel
+                                        passes, which close the performance gap to hand-tuned baselines.     that is faster in isolation may not improve full-model runtime
+                                        We evaluate KForge on two backends with very different baseline
+                                        reference availability. On NVIDIA B200, KForge achieves a 2.12%      if it prevents graph-level optimizations, introduces layout or
+                                        improvement in end-to-end throughput compared to TensorRT-           precision conversions, or shifts bottlenecks elsewhere in the
+                                        LLM on the gpt-oss-20b inference speed benchmark. On Intel           pipeline. Conversely, a kernel that appears modest in standalone
+                                        Arc B580, KForge generates Triton kernels achieving a 5.13×          benchmarks may unlock larger gains when composed with
+                                        geometric mean speedup over the faster of PyTorch eager and          favorable surrounding operations. Kernel optimization must be
+                                        torch.compile on 37 GEMM + tail-ops workloads from
+                                        KernelBench Level 2, primarily via operator fusion and mixed-        evaluated both locally, at the level of individual kernels, and
+                                        precision execution.                                                 globally, in the context of full-model execution.
+                                                                                                                Recent progress in Large Language Models (LLMs) has
+                                                                I. I NTRODUCTION                             made   code generation increasingly plausible. However, extend-
+                                                                                                             ing these capabilities to kernel generation remains a challenge.
+                                           The rise in agentic AI applications is reshaping how inference Low-level performance code is generally brittle: small deltas
+                                        workloads are deployed. A single pipeline now interleaves LLM in memory layout or numerical precision can break correctness
+                                        calls with reasoning, data retrieval, tool invocations, and multi- or eliminate performance gains. Furthermore, training data for
+                                        agent coordination, each with different compute, memory, and LLMs is skewed toward CUDA, leaving emerging platforms
+                                        synchronization profiles. No single accelerator is the right fit for underrepresented.
+                                        all of these stages at once. Production deployments hence need          In this work, we present KForge, a cross-platform frame-
+                                        to assign each stage to its best-suited accelerator for optimal work for LLM-driven kernel generation and optimization, as
+                                        performance. This heterogeneity gives rise to a corresponding described in Figure 1. KForge mirrors the real-world workflow
+                                        systems design challenge [3].                                        of a kernel engineer through an iterative refinement loop. The
+                                           Realizing this mapping across heterogeneous platforms system alternates between functional passes, which drive a
+                                        requires optimized implementations of the same core operators candidate towards correctness, and optimization passes, which
+                                        across many different devices and programming models. improve runtime once a correct implementation is reached.
+                                        Writing high-performance compute kernels requires mastering During functional passes, the generation agent proposes can-
+                                        parallel programming languages such as CUDA [14], Metal [2], didate kernels and uses compilation and correctness feedback
+                                        Triton [19], SYCL [9], or CuTe DSL [16]. Porting kernels to converge on a valid implementation. During optimization
+                                        across accelerators is rarely a syntactic translation, as each passes, the performance-analysis agent interprets profiling data,
+
+
+
+                                                                                                                  1
+Fig. 1. Iterative program synthesis and optimization loop using LLMs. The workflow consists of two main phases: (1) a functional pass that iteratively refines
+synthesized programs until the code compiles, executes without errors, and produces correct output, and (2) an optimization pass that provides performance
+feedback to the LLM for iterative performance improvement.
+
+
+
+including both programmatic metrics and GUI-based profiler                        predominantly targeting the NVIDIA ecosystem where training
+outputs, and produces concrete code-level recommendations.                        data on kernel development is abundant. Sakana AI’s CUDA
+These recommendations target hardware utilization metrics                         Engineer [10] used evolutionary search for automated CUDA
+such as memory bandwidth utilization, warp occupancy, and                         kernel discovery. Follow-up analysis found that the system
+arithmetic intensity, and feed into the next round of synthesis.                  exploited evaluation framework vulnerabilities, illustrating the
+   KForge is architected to generate kernels across diverse hard-                 difficulty of robust evaluation in this space. CUDA-LLM [4]
+ware backends and programming models. We evaluate the same                        develops a Feature Search and Reinforcement (FSR) frame-
+agentic architecture across various backends and programming                      work that combines compilation, correctness, and profiling
+models, enabling examination of when kernel generation agents                     feedback to refine CUDA kernels. KernelBlaster [7] augments
+can transfer algorithmic ideas across platforms, and when they                    a GPU coding agent with a persistent CUDA knowledge base
+need backend-specific guidance to exploit hardware-specific                       accumulated across tasks. Autocomp [8] extends LLM-driven
+capabilities. We evaluate KForge through two case studies                         optimization beyond NVIDIA, targeting tensor accelerators
+chosen to probe very different baseline availability: NVIDIA                      more broadly through planned hardware optimizations and
+B200, where KForge competes against years of vendor-tuned                         hardware feedback. However, most works tend to focus on per-
+reference kernels in TensorRT-LLM, and Intel Arc B580, where                      kernel speedups rather than measuring impact on full-model
+comparable hand-tuned references do not exist, and the system                     execution.
+instead serves as a bring-up tool for emerging hardware. In                          Kernel-level benchmarks. Several benchmarks have
+summary, the paper makes the following key contributions:                         been developed to evaluate LLM-generated kernels. Kernel-
+   • We introduce KForge, a multi-stage autonomous pro-                           Bench [18] introduced a benchmark framework with 250 Py-
+     gram synthesis framework in which the generation and                         Torch workloads to evaluate LLMs’ ability to generate efficient
+     performance-analysis agents collaborate to produce correct                   GPU kernels. The benchmark uses a f astp metric measuring
+     and optimized kernels using compilation, correctness, and                    both correctness and speedup over baseline implementations. In
+     profiling feedback.                                                          contrast, NVIDIA’s SOL-ExecBench [11] focuses on evaluating
+   • We describe a system architecture that supports four                         the theoretical lower limit using an analytical pipeline which
+     accelerator vendors (NVIDIA, AMD, Apple, Intel) and                          incorporates the workload’s FLOP count and byte count coupled
+     six programming models (CUDA, Triton, CuTe DSL,                              with the target hardware’s peak bandwidth/FLOP capabilities.
+     HIP, SYCL, Metal) through a uniform program synthesis                        While these benchmarks have advanced per-kernel evaluation,
+     interface.                                                                   they leave open the question of how LLM-generated kernels
+   • We present case studies on two representative backends:                      affect end-to-end model performance once integrated into
+     end-to-end speedup over TensorRT-LLM on NVIDIA                               production runtimes such as TensorRT-LLM, where graph
+     B200, and Triton kernel generation on Intel Arc B580                         fusion, autotuning, and surrounding kernel selection interact
+     where comparable hand-tuned references are unavailable.                      with the kernel under study.
+                                                                                     KForge generates kernels across four AI accelerators and six
+                         II. R ELATED W ORK                                       programming models through a uniform interface, and evaluates
+  LLM-driven kernel generation. A growing body of                                 the impact of generated kernels on full-model execution against
+work uses LLMs to generate and optimize GPU kernels,                              integrated production runtimes such as TensorRT-LLM.
+
+
+
+                                                                              2
+   III. KF ORGE : AUTONOMOUS P ROGRAM S YNTHESIS                        PyTorch implementation paired with its corresponding target-
+                                                                        accelerator implementation), an input problem in PyTorch, and
+   KForge is a multi-stage autonomous program synthesis
+                                                                        a task description in natural language.
+framework, illustrated in Figure 1. It supports iterative re-
+finement, single-shot program synthesis, as well as repetitive          B. Performance Analysis Agent
+sampling, where the mode of operation is directed by prompt
+                                                                           We introduce a specialized agent for performance analysis
+construction. It is designed as a cross-platform framework and
+                                                                        rather than handling generation and optimization in a single
+currently supports a diverse set of hardware targets, spanning
+                                                                        agent for two reasons. First, profiling data is extensive but
+four vendors and six programming models with varying levels
+                                                                        optimization signals are sparse; previous research [13] shows
+of abstraction, visualized in Figure 2. For NVIDIA GPUs, we
+                                                                        that LLM performance on relevant information retrieval drops
+generate kernels in CUDA, Triton, and CuTe DSL, covering
+                                                                        to 50% for 32K token inputs versus <1K tokens. Second,
+both low-level hand-tuned and higher-level abstractions. For
+                                                                        separating the two roles enables a modular architecture in
+AMD GPUs, we support HIP and Triton. For Intel Arc GPUs,
+                                                                        which different models can be assigned to each agent based
+we target SYCL and Triton. For Apple silicon, we generate
+                                                                        on their respective strengths.
+Metal kernels. KForge is also model-agnostic; the underlying
+                                                                           The Performance Analysis Agent processes profiling inputs,
+LLM is selected through a model registry, allowing users to
+                                                                        such as raw metrics from NVIDIA Nsight Systems or visual
+plug in any model without changes to the synthesis pipeline.
+                                                                        outputs from Xcode Instruments, and generates optimization
+   Within the scope of this work, we focus on the following
+                                                                        recommendations for subsequent program synthesis iterations.
+three strategies that we employ for program synthesis. These
+                                                                        This platform-agnostic approach handles arbitrary textual or
+strategies are complementary to one another, allowing one to
+                                                                        visual profiling data across different hardware accelerators.
+build dynamic configurations based on available sources of
+                                                                           Formally, the agent is defined as G : (o, k, {v 0 , ..., v n }) 7→ r,
+supervision and computational resource budgets.
+                                                                        where o ∈ T is the text performance optimization prompt;
+   • Iterative refinement. It allows the model to make                  k ∈ T is the synthesized program; v i ∈ RH×W ×C ∪ T , i ∈
+      error corrections from the previous run or optimize the           {0, ..., n} represents profiling information as screenshots when
+      performance of the correctly generated kernel, taking into        v i ∈ RH×W ×C or text-based profiler output when v i ∈ T ;
+      account the program synthesized in the previous iteration.        and r ∈ T is the performance recommendation. The agent is
+      Specifically, for each iteration i ∈ {1, . . . , N − 1} we        prompted to generate a single recommendation for maximum
+      add evaluation results from iteration i − 1 to the model’s        performance improvement. The recommendation rt feeds into
+      prompt, with a corresponding instruction to fix the error         the next synthesis iteration, establishing a feedback loop: F :
+      or improve program performance.                                   (p, kt−1 , rt−1 ) 7→ kt .
+   • Cross-platform translation. When a functional imple-
+      mentation already exists for one accelerator, it can be           C. Program Verification
+      provided to the model as a reference, enabling cross-             The proposed execution flow defines a closed feedback
+      platform translation. For example, when generating Metal       loop, with information that is either helpful in recovering from
+      kernels, the prompt may include the corresponding CUDA         failures or allows the model to optimize a functionally correct
+      implementation. This is particularly useful when the target    implementation to achieve speedup. After every generation-
+      backend lacks training data coverage.                          evaluation iteration, we save detailed logs for each workload.
+   • Profiling feedback. Profiling data is crucial for pinpoint-     We focus on five possible execution states:
+      ing bottlenecks, providing comprehensive information on           • generation failure — typical reasons: network error, model
+      hardware resource usage for a specific computational                 output does not contain workload’s code.
+      workload. Timeline views assist in identifying scheduling         • compilation failure — the generated result contains
+      gaps, while detailed statistics at the level of individual           workload’s code, but fails to compile.
+      accelerator API calls highlight parts of the computational        • runtime error — the workload’s code compiles but fails
+      graph that do not fully utilize hardware resources.                  at runtime, typically caused by segmentation faults or
+                                                                           program abort.
+A. Program Synthesis Agent
+                                                                        • numerical or shape mismatch — call to New-
+  We follow a task definition similar to that in [18]. Specifically,       Model.forward returns tensors, but they mismatch
+we treat the LLM as a function F : (p) 7→ k that receives a text           in tensor shapes or expected values, or both.
+prompt p ∈ T as input and returns the generated code k ∈ T .            • correct — call to NewModel.forward returns tensors
+The generated code is expected to contain a kernel program,                that match expected outputs both in shapes and numeri-
+a kernel scheduling code, a JIT-library compilation code, and              cally.
+a PyTorch model class NewModel(nn.Module) with
+a def forward(self, *inputs) method that imple- D. Framework Features
+ments the module’s forward pass. We use the Jinja2 template             KForge includes several engineering features that make
+engine to parameterize the prompts. The default prompt p LLM-generated kernel optimization reliable, reproducible, and
+contains a high-level task description, a one-shot example (a extensible.
+
+
+
+                                                                    3
+Fig. 2. Given a PyTorch reference, KForge selects and lowers to an appropriate target programming model for each AI accelerator, supporting CUDA, CuTe,
+Triton, HIP, SYCL, and Metal across NVIDIA, AMD, Intel, and Apple hardware.
+
+
+
+  • Candidate guardrails. KForge supports required and           concrete starting point for optimization, and select three kernels:
+    banned code patterns, allowing users to reject candidates    Fused Add + RMSNorm, MoE finalize, and Bias + RoPE
+    that violate constraints. For example, default bans can      + KV update. The chosen kernels together are components
+    prevent any undesired changes such as data type down-        of the attention and MLP modules of the gpt-oss-20b MoE
+    casting, fast-math flags, or changes to global precision     architecture.
+    settings.                                                       In our experiments, we use the trtllm-bench script1
+  • Prompt editing. KForge lets users override or append to      in throughput mode with a workload of 512 requests, 1024-
+    the generation prompt globally or for specific iterations.   token prefill, 8192-token decode, and batch size 8, running 7
+    This makes it possible to inject optimization hints, en-     independent iterations of both the baseline and the KForge-
+    force experiment-specific instructions, or test alternative  optimized model. Initial profiling with nsys revealed high
+    prompting strategies without modifying the core prompt       variance in time to first token (TTFT), time per output token
+    templates.                                                   (TPOT), and end-to-end latency across runs. We traced this
+  • Auxiliary code injection. Users can provide auxiliary        to nondeterministic behavior in the autotuner, whose kernel
+    source files or directories to be included in all iterations or
+                                                                 selections varied from run to run. Disabling the autotuner and
+    only selected iterations. This is useful for supplying helperpinning the GPU clock to 1500 MHz produced reproducible
+    kernels, prior implementations or any other reference code.  latencies, and we use this configuration for both the baseline
+  • Structured artifacts for reproducibility. Prompts, model     and KForge-optimized model.
+    responses, generated candidates, evaluation results, and        1) Micro benchmarking: To evaluate kernel performance
+    profiling outputs are saved per model and per iteration,     across a range of workloads, we benchmark each kernel in
+    making experiments easier to inspect and reproduce.          isolation over a sweep of batch sizes. Results are reported in
+  • Custom measurement hooks. KForge supports user-
+                                                                 Table I. Our implementations are consistently faster than the
+    defined action scripts that consume evaluation results and   baseline across nearly all configurations. The only exception
+    generated artifacts to compute task-specific measurements    is the Bias + RoPE + KV update kernel at batch size 8,
+    or scores, such as end-to-end runtime.                       where KForge is marginally slower; at every larger batch size,
+                      IV. C ASE S TUDIES                         the speedup grows with batch size. The MoE finalize kernel
+                                                                 shows the most pronounced trend. While the speedup at small
+   We present two KForge case studies on backends with very batch sizes is modest (1.06 to 1.10×), it increases to 1.43×
+different baseline reference availability: NVIDIA, where we at batch size 128, indicating that our kernel scales better than
+compete against years of hand-tuned reference kernels, and the baseline as the workload grows.
+Intel Arc, where comparable hand-tuned references are limited.
+                                                                    2) End-to-end performance evaluation: On NVIDIA B200,
+For both cases, KForge is powered by Claude Opus 4.6 in
+                                                                 integrating the optimized kernels yields a consistent end-to-end
+high-effort mode.
+                                                                 performance improvement. The results in Table II are means
+A. GPT-OSS Optimization                                          over 7 independent iterations, with run-to-run coefficient of
+   We target decode-path kernels in the modern MoE-based         variation    below 0.1% for both metrics, more than an order of
+gpt-oss-20b architecture [17], using TensorRT-LLM v1.3.0rc9      magnitude        smaller than the reported gains. System output
+as our baseline. To identify optimization candidates, we profile throughput        improves by 2.12%, and total wall-clock time
+an inference run with nsys and take the top 10 entries from      decreases     by   2.07%. While modest in absolute terms, gains of
+the CUDA GPU Kernel Summary table. These fall into two           this  size   are   meaningful     against a vendor-optimized runtime
+categories: (1) proprietary kernels distributed only as cubins   that   already     represents   years  of engineering effort, and they
+(e.g., attention and GEMM-with-activation fusions) and (2)       compound        at  deployment     scale.
+kernels distributed with source code. We focus on category
+(2), since the available reference implementation provides a       1 https://nvidia.github.io/TensorRT-LLM/commands/trtllm-bench.html
+
+
+
+
+                                                                          4
+                                                                TABLE I
+                             P ER - KERNEL EXECUTION TIME (µS ) FOR VARIOUS BATCH SIZES ON NVIDIA B200.
+
+                  Kernel Name                    Method                              Batch Size
+                                                              1         4        8         16        32       64       128
+                                              Baseline      2.59     2.87     2.86       2.87       2.93     2.96      3.07
+                  Fused Add + RMSNorm          KForge       2.29     2.59     2.54       2.59       2.65     2.67      2.78
+                                              Speedup     1.13×    1.11×    1.13×      1.11×      1.11×    1.11×     1.10×
+                                              Baseline      1.85     2.14     2.18       2.25       2.39     2.87      4.06
+                  MoE finalize                 KForge       1.69     2.01     2.02       2.05       2.14     2.33      2.83
+                                              Speedup     1.09×    1.06×    1.08×      1.10×      1.12×    1.23×     1.43×
+                                              Baseline      3.08     3.14     3.10       3.19       3.26     3.30      3.60
+                  Bias + RoPE + KV update      KForge       3.07     3.13     3.12       3.12       3.24     3.22      3.42
+                                              Speedup     1.00×    1.00×    0.99×      1.02×      1.01×    1.02×     1.05×
+
+
+
+                               TABLE II                                                             TABLE III
+           E ND - TO - END PERFORMANCE ON NVIDIA B200.                               E XECUTION TIME ( MS ) ON I NTEL A RC B580.
+
+      Metric                Baseline   KForge             ∆            Problem                                 t.comp KForge Speedup
+      Throughput (tok/s)    2601.55    2656.61     +2.12%              37 Matmul Swish Sum GN                       23.50     5.73   4.1×
+      Wall-clock time (s)   1612.24    1578.82     −2.07%              22 Matmul Scale LSE Mish                      9.86     1.51   6.5×
+                                                                       88 Gemm GN Swish Mul Swish                   10.00     1.65   6.1×
+                                                                       62 Matmul GN LReLU Sum                       10.00     1.83   5.5×
+B. Triton Kernels on Intel Arc B580
+   We evaluate KForge on a non-NVIDIA platform by generat-
+ing Triton kernels for the Intel Arc B580 (Battlemage). Our Deep Learning framework and verifies correctness through
+benchmark is the GEMM + tail-ops subset of KernelBench numerical tests with datatype-dependent tolerances. Broader
+Level 2 (37 problems). Each problem runs five iterations of framework coverage, such as JAX, and more rigorous verifica-
+the generate-refine loop, and we compare the best generated tion approaches, such as differential testing across diverse input
+kernel against the faster of two baselines: torch.compile distributions or formal equivalence checking, would extend
+and eager-mode PyTorch. KForge achieves a 5.13× geometric the system’s applicability and strengthen confidence in LLM-
+mean speedup across the 37 problems.                               generated kernels.
+   Table III shows four representative problems spanning the         Beyond these, we highlight three research directions. First,
+common tail-op patterns in this subset: pointwise activations the case studies in this paper rely on a source-level reference
+with reductions (37, 62), normalization fused with elementwise implementation to seed the generate-refine loop, but many
+ops (88, 62), and LogSumExp with activation chains (22). We production kernels, such as fused attention, GEMM-with-
+manually inspected the kernels generated for these problems activation cubins, and vendor BLAS, ship without source code.
+and find that they typically combine four techniques. Layer-wise Synthesizing kernels from a behavioral specification alone,
+fusion collapses the post-GEMM sequence of operations into a with correctness checked against the closed-source binary, is a
+single kernel that reads the matmul output once and writes the harder regime that we plan to explore. Second, KForge currently
+result once, eliminating the full-tensor round-trips that dominate produces source-level kernels in programming models such
+baseline runtime. Mixed-precision execution runs matmuls in as CUDA C++ and Triton. Targeting a low-level virtual ISA
+FP16 on the B580’s XMX units, with accumulation and post- such as PTX would unlock optimizations that source-level
+processing in FP32. Single-pass reductions replace two-pass programming models cannot express, at the cost of portability
+GroupNorm and LogSumExp: small groups fit in registers and a more challenging synthesis problem. Third, isolated
+so mean and variance accumulate alongside the data, while kernel speedups do not always translate to end-to-end gains,
+large reductions use the streaming online algorithm similar since a faster kernel can shift register and shared-memory
+to FlashAttention’s softmax. Partitioning choices—sequential pressure or perturb the autotuner’s selections for neighboring
+per-group loops, 2D group tiles, or per-row streaming—are kernels. We aim to extend KForge to jointly optimize kernels
+tuned to group size and shape to maximize occupancy without within larger architectural components, such as attention or
+cross-CTA (Cooperative Thread Array) reductions.                   MoE MLP blocks, focusing on the entire block rather than
+                                                                   optimizing each kernel independently. Finally, as agents become
+              V. L IMITATIONS & F UTURE W ORK                      more capable of long-horizon reasoning, these directions can
+   Several directions extend KForge beyond the scope of this be further augmented by leveraging the recent advances in
+paper. The current implementation targets PyTorch as the source autonomous agentic approaches.
+
+
+
+                                                                   5
+                          VI. C ONCLUSION                                          [12] M. Milakov and N. Gimelshein, “Online normalizer calculation for
+                                                                                        softmax,” 2018. [Online]. Available: https://arxiv.org/abs/1805.02867
+   We presented KForge, an agentic framework for cross-                            [13] A. Modarressi, H. Deilamsalehy, F. Dernoncourt, T. Bui, R. A. Rossi,
+platform kernel generation and optimization. KForge employs                             S. Yoon, and H. Schütze, “Nolima: Long-context evaluation beyond literal
+                                                                                        matching,” 2025. [Online]. Available: https://arxiv.org/abs/2502.05167
+two collaborating LLM-based agents, a generation agent and a                       [14] NVIDIA, “Cuda toolkit documentation,” https://docs.nvidia.com/cuda/.
+performance-analysis agent, to iteratively produce correct and                     [15] NVIDIA, “Tensorrt-llm,” 2023, large Language Model inference
+performant kernels across NVIDIA, AMD, Intel, and Apple                                 optimization library for NVIDIA GPUs. [Online]. Available: https:
+                                                                                        //github.com/NVIDIA/TensorRT-LLM
+hardware through six different programming models. Two case                        [16] NVIDIA Corporation, “CuTe DSL,” https://docs.nvidia.com/cutlass/
+studies demonstrate the framework under different baseline                              latest/media/docs/pythonDSL/cute dsl.html, 2026, nVIDIA CUTLASS
+reference availability. On NVIDIA B200, KForge produces                                 Documentation. Last updated Apr. 8, 2026. Accessed Apr. 29, 2026.
+                                                                                   [17] OpenAI, S. Agarwal, L. Ahmad, J. Ai, S. Altman, A. Applebaum,
+end-to-end speedup over TensorRT-LLM, a strong baseline for                             E. Arbus, R. K. Arora, Y. Bai, B. Baker, H. Bao, B. Barak, A. Bennett,
+gpt-oss-20b inference. On Intel Arc B580, KForge generates                              T. Bertao, N. Brett, E. Brevdo, G. Brockman, S. Bubeck, C. Chang,
+Triton kernels for a backend that lacks a comparable hand-                              K. Chen, M. Chen, E. Cheung, A. Clark, D. Cook, M. Dukhan,
+                                                                                        C. Dvorak, K. Fives, V. Fomenko, T. Garipov, K. Georgiev, M. Glaese,
+tuned reference. Vendor-optimized runtimes already represent                            T. Gogineni, A. Goucher, L. Gross, K. G. Guzman, J. Hallman, J. Hehir,
+years of engineering effort, and gains in the low single digits                         J. Heidecke, A. Helyar, H. Hu, R. Huet, J. Huh, S. Jain, Z. Johnson,
+compound meaningfully at deployment scale. Agentic kernel                               C. Koch, I. Kofman, D. Kundel, J. Kwon, V. Kyrylov, E. Y. Le,
+                                                                                        G. Leclerc, J. P. Lennon, S. Lessans, M. Lezcano-Casado, Y. Li,
+synthesis is becoming a practical tool for both production-grade                        Z. Li, J. Lin, J. Liss, Lily, Liu, J. Liu, K. Lu, C. Lu, Z. Martinovic,
+optimization and rapid bring-up on emerging hardware.                                   L. McCallum, J. McGrath, S. McKinney, A. McLaughlin, S. Mei,
+                                                                                        S. Mostovoy, T. Mu, G. Myles, A. Neitz, A. Nichol, J. Pachocki,
+                             R EFERENCES                                                A. Paino, D. Palmie, A. Pantuliano, G. Parascandolo, J. Park, L. Pathak,
+                                                                                        C. Paz, L. Peran, D. Pimenov, M. Pokrass, E. Proehl, H. Qiu, G. Raila,
+ [1] J. Ansel, E. Yang, H. He, N. Gimelshein, A. Jain, M. Voznesensky,                  F. Raso, H. Ren, K. Richardson, D. Robinson, B. Rotsted, H. Salman,
+     B. Bao, P. Bell, D. Berard, E. Burovski, G. Chauhan, A. Chourdia,                  S. Sanjeev, M. Schwarzer, D. Sculley, H. Sikchi, K. Simon, K. Singhal,
+     W. Constable, A. Desmaison, Z. DeVito, E. Ellison, W. Feng, J. Gong,               Y. Song, D. Stuckey, Z. Sun, P. Tillet, S. Toizer, F. Tsimpourlas, N. Vyas,
+     M. Gschwind, B. Hirsh, S. Huang, K. Kalambarkar, L. Kirsch, M. Lazos,              E. Wallace, X. Wang, M. Wang, O. Watkins, K. Weil, A. Wendling,
+     M. Lezcano, Y. Liang, J. Liang, Y. Lu, C. K. Luk, B. Maher,                        K. Whinnery, C. Whitney, H. Wong, L. Yang, Y. Yang, M. Yasunaga,
+     Y. Pan, C. Puhrsch, M. Reso, M. Saroufim, M. Y. Siraichi, H. Suk,                  K. Ying, W. Zaremba, W. Zhan, C. Zhang, B. Zhang, E. Zhang, and
+     S. Zhang, M. Suo, P. Tillet, X. Zhao, E. Wang, K. Zhou, R. Zou,                    S. Zhao, “gpt-oss-120b & gpt-oss-20b model card,” 2025. [Online].
+     X. Wang, A. Mathews, W. Wen, G. Chanan, P. Wu, and S. Chintala,                    Available: https://arxiv.org/abs/2508.10925
+     “Pytorch 2: Faster machine learning through dynamic python bytecode           [18] A. Ouyang, S. Guo, S. Arora, A. L. Zhang, W. Hu, C. Ré, and
+     transformation and graph compilation,” in Proceedings of the 29th ACM              A. Mirhoseini, “Kernelbench: Can llms write efficient gpu kernels?”
+     International Conference on Architectural Support for Programming                  2025. [Online]. Available: https://arxiv.org/abs/2502.10517
+     Languages and Operating Systems, Volume 2, ser. ASPLOS ’24. New               [19] P. Tillet, H. T. Kung, and D. Cox, “Triton: an intermediate language
+     York, NY, USA: Association for Computing Machinery, 2024, p.                       and compiler for tiled neural network computations,” ser. MAPL 2019.
+     929–947. [Online]. Available: https://doi.org/10.1145/3620665.3640366              New York, NY, USA: Association for Computing Machinery, 2019, p.
+ [2] Apple Inc., “Metal,” 2014, graphics and compute API. [Online].                     10–19. [Online]. Available: https://doi.org/10.1145/3315508.3329973
+     Available: https://developer.apple.com/metal/
+ [3] Z. Asgar, M. Nguyen, and S. Katti, “Efficient and scalable
+     agentic ai with heterogeneous systems,” 2025. [Online]. Available:
+     https://arxiv.org/abs/2507.19635
+ [4] W. Chen, J. Zhu, Q. Fan, Y. Ma, and A. Zou, “Cuda-llm:
+     Llms can write efficient cuda kernels,” 2025. [Online]. Available:
+     https://arxiv.org/abs/2506.09092
+ [5] T. Dao, “Flashattention-2: Faster attention with better parallelism and
+     work partitioning,” arXiv preprint arXiv:2307.08691, 2023.
+ [6] T. Dao, D. Y. Fu, S. Ermon, A. Rudra, and C. Ré, “Flashattention: Fast
+     and memory-efficient exact attention with io-awareness,” arXiv preprint
+     arXiv:2205.14135, 2022.
+ [7] K. S. Dong, S. Modi, D. Nikiforov, S. Damani, E. Lin, S. K. S.
+     Hari, and C. Kozyrakis, “Kernelblaster: Continuous cross-task cuda
+     optimization via memory-augmented in-context reinforcement learning,”
+     2026. [Online]. Available: https://arxiv.org/abs/2602.14293
+ [8] C. Hong, S. Bhatia, A. Cheung, and Y. S. Shao, “Autocomp: Llm-driven
+     code optimization for tensor accelerators,” in Machine Learning for
+     Computer Architecture and Systems, 2025.
+ [9] Intel Corporation, “Quick Guide to SYCL Implementations,”
+     https://www.intel.com/content/www/us/en/developer/articles/technical/
+     quick-guide-to-sycl-implementations.html, accessed Apr. 29, 2026.
+[10] R. T. Lange, A. Prasad, Q. Sun, M. Faldor, Y. Tang, and D. Ha,
+     “The ai cuda engineer: Agentic cuda kernel discovery, optimization and
+     composition,” arXiv preprint, 2025.
+[11] E. Lin, S. Modi, S. K. S. Hari, Q. Huang, Z. Ye, N. Qin, F. Zhou,
+     Y. Zhang, J. Wang, S. Damani, D. Peri, O. Xie, A. Kane, M. Maor,
+     M. Behar, T. Cao, R. Mehta, V. Singh, V. S. Mailthody, T. Chen,
+     Z. Ye, H. Chen, T. Chen, V. Grover, W. Chen, W. Liu, E. Chung,
+     L. Ceze, R. Bringmann, C. Zeller, M. Lightstone, C. Kozyrakis, and
+     H. Shi, “Sol-execbench: Speed-of-light benchmarking for real-world
+     gpu kernels against hardware limits,” 2026. [Online]. Available:
+     https://arxiv.org/abs/2603.19173
+
+
+
+
+                                                                               6
+

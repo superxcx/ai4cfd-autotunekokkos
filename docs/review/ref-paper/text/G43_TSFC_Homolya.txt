@@ -1,0 +1,1694 @@
+                                                TSFC: A STRUCTURE-PRESERVING FORM COMPILER∗
+                                          MIKLÓS HOMOLYA† , LAWRENCE MITCHELL‡ , FABIO LUPORINI§ , AND DAVID A.
+                                                                         HAM¶
+
+                                            Abstract. A form compiler takes a high-level description of the weak form of partial differential
+                                        equations and produces low-level code that carries out the finite element assembly. In this paper we
+                                        present the Two-Stage Form Compiler (TSFC), a new form compiler with the main motivation to
+                                        maintain the structure of the input expression as long as possible. This facilitates the application of
+                                        optimizations at the highest possible level of abstraction. TSFC features a novel, structure-preserving
+                                        method for separating the contributions of a form to the subblocks of the local tensor in discontinuous
+arXiv:1705.03667v2 [cs.MS] 9 Apr 2018
+
+
+
+
+                                        Galerkin problems. This enables us to preserve the tensor structure of expressions longer through the
+                                        compilation process than other form compilers. This is also achieved in part by a two-stage approach
+                                        that cleanly separates the lowering of finite element constructs to tensor algebra in the first stage,
+                                        from the scheduling of those tensor operations in the second stage. TSFC also efficiently traverses
+                                        complicated expressions, and experimental evaluation demonstrates good compile-time performance
+                                        even for highly complex forms.
+
+                                            Key words. code generation, finite element method, form compiler, tensor algebra, weak form
+
+                                            AMS subject classifications. 68N20, 65M60, 65N30
+
+
+                                             1. Introduction. The development of state-of-the-art finite element simulation
+                                        software has become an especially demanding endeavour. Advanced finite element
+                                        techniques are particularly complicated, the efficient utilization of modern comput-
+                                        ers requires onerous effort, and the application domain itself is often a source of
+                                        remarkable complexity. Automatic code generation techniques have been employed
+                                        by various software projects to decouple and manage these complexities. Examples
+                                        include Analysa [6], GetDP [13], Sundance [39], FreeFem++ [19], the FEniCS Project
+                                        [37, 3], and Firedrake [47]. The finite element method is particularly suited to code
+                                        generation approaches since the entire mathematical specification of a finite element
+                                        problem can be expressed at a high level of abstraction. The specification of the weak
+                                        form of the equations, along with the discrete function space from which each vari-
+                                        able is to be drawn, is sufficient to characterise the problem completely. The Unified
+                                        Form Language (UFL) [4] is a domain specific language for the finite element method,
+                                        and provides the input language for FEniCS and Firedrake. UFL captures the weak
+                                        form and discretised function spaces, thereby providing the information that the code
+                                        generation system requires.
+                                             The solution of a finite element problem requires three distinct operations. First,
+                                        each integral in the problem (that is, each multilinear form) must be evaluated on
+                                        each cell or facet of the mesh. Second, the facet and cell components are assembled
+                                        into global matrices and/or vectors as appropriate. Finally, these global objects are
+                                           ∗ Submitted to SIAM Journal on Scientific Computing on April 10, 2018.
+
+                                             Funding: This work was supported by The Grantham Institute; the Engineering and Physical
+                                        Sciences Research Council [grant number EP/M011054/1]; the Department of Computing, Imperial
+                                        College London; and the Natural Environment Research Council [grant number NE/K008951/1].
+                                           † The Grantham Institute and Department of Computing, Imperial College London, London,
+
+                                        SW7 2AZ, UK (m.homolya14@imperial.ac.uk)
+                                           ‡ Department of Computing and Department of Mathematics, Imperial College London, London,
+
+                                        SW7 2AZ, UK (lawrence.mitchell@imperial.ac.uk)
+                                           § Now at Department of Earth Science and Engineering, Imperial College London, London,
+
+                                        SW7 2AZ, UK (f.luporini12@imperial.ac.uk)
+                                           ¶ Department   of Mathematics, Imperial College London, London, SW7 2AZ, UK
+                                        (david.ham@imperial.ac.uk)
+                                                                                          1
+2             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+used by a linear solver to compute the answer to the system. Time varying and
+nonlinear PDEs are solved by composing these operations under the control of a time
+integration scheme and nonlinear solver respectively.
+     A form compiler takes a multilinear form expressed in UFL and produces low-
+level code that assembles the form on a single cell or facet of the mesh. The current
+production form compiler in FEniCS is the FEniCS Form Compiler (FFC) [27, 38]
+while the SyFi Form Compiler (SFC) [5] was an earlier alternative. The UFL Anal-
+yser and Compiler System (UFLACS) has been developed as a replacement for the
+previous FFC implementations, and has recently become default. In this paper we
+present the Two-Stage Form Compiler (TSFC), a new form compiler in use in the
+Firedrake project. The main motivation in TSFC is to maintain the structure of the
+input expression as long as possible to facilitate the application of optimizations at
+the highest possible level of abstraction. A follow-up paper [22] demonstrates this
+through the automatic sum factorisation of high-order finite element kernels. In this
+paper, however, we focus on explaining how structure can be maintained through the
+compilation pipeline.
+     The contributions of TSFC, and therefore of this paper, are a number of algo-
+rithmic advances over the state of the art form compilers currently available. By
+efficiently traversing the input UFL expressions, the compile time of TSFC scales
+much better than legacy FFC as form complexity increases and in the cases where the
+transformation from the reference cell to the mesh is non-affine. TSFC preserves the
+tensor structure of expressions for longer through the compilation process than either
+FFC or UFLACS. In particular, this is achieved by a new approach to isolating the
+components of a weak form which must be inserted into different rows and columns
+of the output tensor. Finally, TSFC cleanly separates the lowering of finite element
+constructs to tensor algebra on the one hand, from the scheduling of those tensor
+operations on the other. This facilitates the optimization of this schedule either in
+situ or by a downstream tool.
+     The rest of this work is arranged as follows. In the remainder of this section we
+review some concepts necessary for understanding form compilers, and then give an
+overview of other current form compilers. In section 2 we emphasize the importance
+of preserving structure, and propose a novel, structure-preserving method for an issue
+that arises in discontinuous Galerkin problems. We compare this with the approach
+adopted by UFLACS, and consider their compatibility with our existing optimization
+technology. Then we discuss the first compilation stage in section 3, briefly describing
+the preprocessing in UFL, then explaining the translation of the preprocessed UFL
+form to the intermediate tensor algebra language. Section 4 then gives a detailed
+description of this intermediate representation along with its translation to low-level
+C code. Section 5 discusses optimizations employed at various stages of the form
+compilation pipeline. Experimental evaluation is presented in section 6, and section 7
+finally concludes the paper.
+
+
+    1.1. The role of a form compiler. Consider the stationary heat equation
+−∇ · (κ∇u) = f with κ thermal conductivity and f heat source on a domain Ω with
+u = 0 on the boundary. Its standard weak form with test function v ∈ V̂ can be
+written as
+
+
+(1.1)                               a(v, u) = L(v)
+                      TSFC: A STRUCTURE-PRESERVING FORM COMPILER                               3
+
+     where a is a bilinear and L is a linear form defined as
+                                              Z
+     (1.2)                    a(v, u; x, κ) =    κ∇u · ∇v dx          and
+                                              ZΩ
+     (1.3)                      L(v; x, f ) =    f v dx.
+                                                 Ω
+
+     Where κ and f are prescribed spatial functions that parametrize the forms a and L,
+     and x represents the coordinate field that characterizes the domain Ω. Following the
+     UFL terminology, we refer to v and u as arguments, and to x, κ, and f as coefficients.
+     The latter we added in (1.2) and (1.3) after a semicolon to emphasize the presence of
+     form coefficients. A form must be linear in its arguments, but not necessarily in its
+     coefficients.
+         Let V and V̂ be suitable finite-dimensional spaces of P   functions on Ω and let their
+                                                                     s
+     bases be {φi }si=1 and {φ̂i }ŝi=1 . Seeking a solution u(x) = i=1 ui φi (x) in the solution
+     space V reduces (1.1) to a linear system A · u = b with
+
+     (1.4)                           Aij = a(φ̂i , φj ; x, κ)   and
+     (1.5)                            bi = L(φ̂i ; x, f ).
+
+     A is the bilinear form a assembled as a matrix, and b is the linear form L assembled
+     as a vector.
+         UFL is an embedded domain-specific language for the description of the weak
+     form and discretized function spaces of finite element problems. It is embedded in
+     Python. Listing 1 defines a and L in UFL, lines 10 and 11 correspond to (1.2)
+     and (1.3) respectively. Line 1 defines an abstract mesh of triangular cells in a 2-
+     dimensional space with coordinates attached to each vertex (equivalent to a first-
+     order Lagrange space). Setting dim=3 would create a 2-dimensional surface in a
+     3-dimensional space. Setting the degree of the coordinate element higher than one
+     would allow the triangular cells to be curved. Users of FEniCS and Firedrake typically
+     create a concrete mesh object which extends the UFL class with mesh data that define
+     a tesselation of a concrete physical domain. Line 2 sets up the function space V = V̂
+     with P2 elements on the mesh; we seek a solution in this space. Listing 1 specifies
+     that κ and f are also from V .
+
+     Listing 1 Stationary heat equation in UFL
+ 1   mesh = Mesh ( VectorElement ( " Lagrange " , triangle , 1 , dim =2))
+ 2   V = FunctionSpace ( mesh , FiniteElement ( " Lagrange " , triangle , 2))
+ 3
+ 4   u = TrialFunction ( V )
+ 5   v = TestFunction ( V )
+ 6
+ 7   kappa = Coefficient ( V )
+ 8   f = Coefficient ( V )
+ 9
+10   a = kappa * dot ( grad ( u ) , grad ( v ))* dx
+11   L = f * v * dx
+
+
+          The UFL specification serves as the input of a form compiler. Form compilation
+     can be understood as the partial evaluation of a multilinear form given a basis for
+     each of its arguments. For example, the bilinear form a is compiled to the function
+     (x, κ) 7→ A, and the linear form L to the function (x, f ) 7→ b. Form compilers
+4             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+typically assume that the domain consists of a single cell; this makes the argument
+bases independent of actual physical domain up to a space transformation which is
+encapsulated in the coordinate coefficient x. This does not limit the applicability of
+form compilation since, given a tessellation T of the domain Ω, one can evaluate forms
+locally on each cell and assemble the contributions into the global tensors efficiently
+[27, §2.2].
+     1.2. A compiler pass. A compiler may be understood as a series of expression
+transformations, called compiler passes. A pass takes an expression and produces
+a new expression, implementing, for example, a simplification or an optimization, or
+translating the expression to a different language. A compiler may use several interme-
+diate languages between the source and target language to decompose the translation
+process into several simpler passes, and especially to facilitate optimizations at the
+right level of abstraction.
+     It is common practice in form compilers to change the integral from physical to
+reference space. This enables, for example, the precomputation of basis functions at
+quadrature points. We use this transformation as an example for a compiler pass.
+Let us consider the Laplace operator
+                                           Z
+(1.6)                           a(v, u) =     ∇u · ∇v dx.
+                                              K
+
+Let x : K̃ → K be the mapping of coordinates from the reference cell to the physical
+cell, and let the Jacobian of this mapping be J = ∇x. For a P2 element u(x(X)) =
+ũ(X), and likewise for v. The gradient transforms as ∇x = J −T ∇, and the integral
+needs scaling as dx = |J| dX. Thus we have
+                     Z                Z
+(1.7)                   ∇u · ∇v dx =     J −T ∇ũ · J −T ∇ṽ |J| dX.
+                      K                  K̃
+
+    By locally applying the above substitutions to the arguments, gradients and the
+integral, we obtain the expression in (1.7). As one can see, J −T is referenced twice,
+and J is referenced twice directly, or three times indirectly. A later pass may replace
+J with the evaluation of ∇x. It is therefore better to think of expressions as directed
+acyclic graphs (DAGs) rather than trees. Graph representations of (1.6) and (1.7)
+are provided in supplement section SM1.
+    1.3. Facet integrals in discontinuous Galerkin methods. Discontinuous
+Galerkin methods connect cells through flux terms which are expressed as integrals
+over the interior facets of a mesh. Ølgaard, Logg, and Wells [44] extended the form
+language with interior facet integrals and provided an implementation in FFC, here
+we follow their description. Consider, for example, the bilinear form
+                                          Z
+                                a(v, u) = [[u]][[v]] ds,
+                                              S
+
+where [[v]] denotes the jump in the function value of v across the facet S. The jump is
+expressed as [[v]] = v + − v − , where v + and v − are the function values as seen from the
+two cells K + and K − incident to S, respectively (see Figure 1). While UFL provides
+utility functions such as jump and avg for convenience, its only additional primitive is
+restriction: quantities to be evaluated on interior facets must be restricted to either
+side of the facet. The two sides of a facet are arbitrarily marked as + and −.
+                 TSFC: A STRUCTURE-PRESERVING FORM COMPILER                            5
+
+
+
+
+                                                    K−
+
+                                            S
+                                      +
+                                  K
+
+
+
+
+            Figure 1: Two cells K + and K − sharing a common facet S.
+
+
+                                                                                − n
+     Let {φ+   n                                         +
+            i }i=1 be the local finite element basis on K , and similarly let {φi }i=1 be
+                                       −
+the local finite element basis on K . Since interior facet integrals involve both cells,
+                                                −
+let {φi }2n
+         i=1 be a local basis on K = K ∪ K
+                                          +
+                                                  by the following construction:
+                           +
+                          
+                           φi (x)   if 1 ≤ i ≤ n and x ∈ K + ,
+                                     if 1 ≤ i ≤ n and x ∈ K − ,
+                          
+                          0
+(1.8)            φi (x) =
+                          
+                          
+                           0        if n + 1 ≤ i ≤ 2n and x ∈ K + ,
+                           −
+                            φi−n (x) if n + 1 ≤ i ≤ 2n and x ∈ K − .
+
+This construction makes the local tensor Aij = a(φi , φj ) a block tensor :
+
+                                          A(+,+)   A(+,−)
+                                                           
+(1.9)                           A=
+                                          A(−,+)   A(−,−)
+
+FFC, UFLACS and TSFC construct the interior facet tensor A by computing its
+subtensors. The subtensor A(+,+) can be seen as the evaluation of a corresponding
+form a(+,+) , and the same applies for the other subtensors. Section 2 presents a novel
+algorithm implemented in TSFC for the separation of the multilinear form into several
+forms corresponding to the subtensors of the local tensor.
+     1.4. Other contemporary form compilers. FFC contains several compilers
+for weak forms—they are called “representations”. The quadrature representation [45]
+generates code that performs runtime quadrature, akin to what one would manually
+write. The tensor representation [27, 28] computes the local tensor as the contraction
+of a precomputable reference tensor with an element-dependent geometry tensor. This
+allows the elimination of the quadrature loop, which especially benefits higher-order
+schemes. However, due to the nature of this representation, the size of the reference
+tensor grows exponentially with the number of coefficients in the form, rendering this
+representation inefficient or even infeasible for a wide variety of problems. On the
+other hand, the quadrature representation suffers from an implementation limitation
+that expressions are seen as a tree rather than a DAG. This can dramatically increase
+the perceived size of the input expression (see Figure 2), which is detrimental to form
+compilation speed and generated code size. In case of non-affine geometries as well
+as for “complicated forms” — such as various formulations of hyperelastic models —
+the effect can be prohibitive.
+6             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+                         a                           a
+
+
+                     b        c                 b        c
+
+
+                         d                      d        d
+
+
+                     e        f         e       f        e        f
+
+
+                         g              g       g        g        g
+
+Figure 2: DAG representation of an expression with shared subexpressions (left), and
+a tree view of the same expression (right).
+
+
+
+     UFLACS, which was integrated as another FFC representation, and has recently
+become the default implementation for most cases, has been developed to overcome
+this limitation. However, to keep the internal data structures simple, UFLACS is eager
+to lower high-level constructs early in the form compilation pipeline. The high-level
+structure expressed in the input form, if preserved longer, could facilitate optimiza-
+tions that are otherwise difficult to obtain. Section 2 provides further insight.
+
+     2. Preserving structure. Optimizations are best expressed at a specific level
+of abstraction. If the representation is too high level, the transformation may not
+be expressible at all, and if the representation is too low level, difficult analyses may
+be needed to recognize the optimization opportunity. It is therefore desirable to
+postpone representation-lowering operations until the appropriate optimizations have
+been applied. There are two principal ways in which UFLACS lowers structure early,
+but TSFC does not: lowering tensor expressions to scalar expressions and argument
+factorization.
+     Argument factorization rewrites the integrand as a sum of products such that
+each product contains a term without arguments and for each argument a component
+of (a derivative of) that argument. This is always possible since the form is multilinear
+in its arguments. Lowering to scalars is a practical requirement: distributivity rules
+in vector and tensor algebra are numerous, and completeness of the implementation
+is necessary for correctness in all cases. The sum-of-product form makes it easy to
+separate the form into parts that correspond to the subtensors of the local tensor
+in interior facet integrals (see subsection 1.3). We also note that UFLACS applies
+argument factorization irrespective of the integral type. In some cases it turns out
+to be an effective optimization as argument-independent expressions are exposed and
+precomputed outside the inner loops. However, this approach is in general subop-
+timal. The transformation may require the expansion of products involving one or
+more arguments which affects an expression in two major ways: a) by increasing the
+operation count (which is usually only partially counteracted by the subsequent loop
+hoisting); and b) by destroying the common subexpressions that naturally arise when
+a problem is specified in a tensor algebra language.
+                   TSFC: A STRUCTURE-PRESERVING FORM COMPILER                         7
+
+    To demonstrate what UFLACS does, let us consider the following interior facet
+integral as an example:
+                             Z
+(2.1)                          [[u]]n · {∇v} ds
+                                       S
+
+where [[u]]n is the product of the jump of u with the facet normal n, and {∇v} is the
+average of ∇v. The equivalent integrand with restrictions is
+
+                                     1 + +
+                                       u n + u− n− · ∇v + + ∇v − .
+                                                               
+(2.2)              [[u]]n · {∇v} =
+                                     2
+n is of unit length, and always pointing out of the cell to which it is restricted.
+UFLACS first lowers the expression to scalars, in this case by expanding the dot
+product. Assuming a 2-dimensional space, this step yields
+                                2
+                             1X + +
+                                    u ni + u− n−      ∇v + i + ∇v − i
+                                                                    
+              [[u]]n · {∇v} =                    i
+                             2 i=1
+                             1h + +
+                                  u n1 + u− n−      ∇v + 1 + ∇v − 1
+                                                                  
+                           =                 1
+                             2
+                                           − −                     −
+                                                                      i
+                               + u+ n+                  +
+                                                         
+                                      2 + u  n 2     ∇v     2
+                                                              + ∇v    2
+                                                                          .
+
+Argument factorization is achieved through the application of distributivity rules:
+
+              1 + +          1                   1                   1
+                u n1 ∇v + 1 + u+ n+       −
+                                                + u− n−       +
+                                                                    + u− n−      −
+                                                                                 
+  [[u]]n ·{∇v} =                  1 ∇v        1       1 ∇v        1       1 ∇v        1
+              2              2                   2                   2
+          1 + +          1                  1                     1
+         + u n2 ∇v + 2 + u+ n+      −
+                                          + u− n−       +
+                                                              + u− n−       −
+                                                                           
+                              2 ∇v      2          2 ∇v     2          2 ∇v     2
+                                                                                  .
+          2              2                  2                     2
+At this point one can easily separate the form based on argument restrictions:
+
+                             1 + +          1
+                               u n1 ∇v + 1 + u+ n+    +
+                                                       
+(2.3a)               (+, +) ⇒                    2 ∇v     2
+                             2              2
+                             1 + +          1
+                     (+, −) ⇒ u n1 ∇v − 1 + u+ n+     −
+                                                       
+(2.3b)                                           2 ∇v     2
+                             2              2
+                             1 − −          1
+                     (−, +) ⇒ u n1 ∇v + 1 + u− n−     +
+                                                       
+(2.3c)                                           2 ∇v     2
+                             2              2
+                             1 − −          1
+                     (−, −) ⇒ u n1 ∇v − 1 + u− n−     −
+                                                       
+(2.3d)                                           2 ∇v     2
+                                                            .
+                             2              2
+     In contrast, TSFC separates the form into parts that correspond to the subtensors
+without applying argument factorization. This is achieved by simply exploiting the
+linearity of the form in its arguments. Suppose L(v) is a linear form and an interior
+facet integral, written with restrictions as in subsection 1.3. Its formulation could
+be seen as a function F of v + and v − . Since each instance of an argument is either
+positively or negatively restricted in the form, the following equality holds:
+
+(2.4)                      F(v + , v − ) = F(v + , 0) + F(0, v − ).
+
+This means that splitting the form based on its contributions to the subtensors of the
+interior facet tensor is as simple as substituting an appropriately shaped zero for any
+8             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+argument that has the “wrong” restriction. This approach also naturally generalizes
+to any number of arguments. Applying this approach to (2.2) directly yields:
+                      1                             1
+                           u+ n+ + 0n− · ∇v + + ∇0 = u+ n+ · ∇v +
+                                       
+(2.5a)       (+, +) ⇒
+                      2                              2
+                      1                             1 + +
+                           u n + 0n · ∇0 + ∇v = u n · ∇v −
+                            + +      −           −
+                                       
+(2.5b)       (+, −) ⇒
+                      2                              2
+                      1           − −
+                                                    1 − −
+                           0n + u n · ∇v + ∇0 = u n · ∇v +
+                             +              +
+                                       
+(2.5c)       (−, +) ⇒
+                      2                              2
+                      1                             1 − −
+                             +    − −            −
+                           0n + u n · ∇0 + ∇v = u n · ∇v − .
+                                       
+(2.5d)       (−, −) ⇒
+                      2                              2
+Equations (2.3) and (2.5) are equivalent, but TSFC’s approach preserves the tensor
+structure of the original expression, and does not require rearrangement. In general,
+the preserved structure can be exploited. For example, COFFEE [41, 40] explores a
+transformation space with the goal of minimising the operation count of a kernel, and
+argument factorisation is difficult to undo. This renders inaccessible to COFFEE a
+part of the transformation space, potentially eliminating the most efficient configura-
+tions.
+    Although we cannot presently provide hard evidence for performance improve-
+ment due to preserving the (geometric) tensor structure of the input form, TSFC is
+designed to have the option of lowering tensor structure sooner or later. Truter [52]
+implements optimizations that must precede the lowering of tensor structure, but they
+can be conveniently done before most other form compiler phases. Homolya, Kirby,
+and Ham [22, §3.4], however, show an example where early lowering to scalars leads
+to poorer description of nonzero patterns, but translating this to measurable per-
+formance increase is currently blocked by lack of support for said patterns in global
+assembly.
+    Compared to previous form compilers, we essentially applied an inversion of order:
+lowering of finite element objects and geometric terms happens before either lowering
+tensor structure or applying argument factorisation. The latter are both optional since
+argument factorisation does not always improve performance, and explicit loops for
+tensor operations might be better than unrolled loops. This creates an intermediate
+representation that is a tensor algebra expression without any finite element objects or
+geometric terms, as sketched in Figure 3, splitting compilation into two stages, hence
+the name: Two-Stage Form Compiler (TSFC). A tensor algebra language (GEM) is
+used as an intermediate representation, and the first stage lowers finite element objects
+and geometric terms to this language (section 3), while the second stage generates
+code to evaluate this tensor algebra expression (section 4).
+     3. First stage (UFL → GEM). GEM is a tensor algebra language very similar
+to UFL in its tensor algebra features, although it contains nothing specific to the
+finite element method. This approach works very well, because the evaluation of
+finite element objects and geometric terms is expressible using only tensor algebra.
+    3.1. Tensor algebra and index notation in UFL. The tensor nature of UFL
+expressions is represented as shape and free indices:
+shape An ordered list of dimensions and their respective extent, e.g. (2, 2). A di-
+        mension is only identified by its position in the shape.
+free indices An unordered set of dimensions where each dimension is identified by
+        a symbolic index object. One might think of free indices as an “unrolled
+        shape”.
+                   TSFC: A STRUCTURE-PRESERVING FORM COMPILER                                    9
+
+                     Form language                     UFL
+
+                                                              lower finite
+                                                             elements and
+                                                               geometry
+
+                      Tensor algebra
+                        language
+                                                       GEM
+
+                                                                schedule
+                                                               operations,
+                                                               create loop
+                                                             structure, etc.
+
+                      Host language               C / COFFEE
+
+Figure 3: TSFC compiles forms in two stages. The first stage translates the evaluation
+of finite element objects to tensor algebra expressions. The second stage generates C
+code to evaluate tensor algebra expressions.
+
+
+
+These traits are an integral part of any UFL expression. For example, let B be a 2 × 2
+matrix, then B has shape (2, 2) and no free indices. B1,1 has scalar shape and no
+free indices; Bi,j has scalar shape and free indices i and j; and Bi,1 has scalar shape
+and free index i. UFL has four basic node types related to the tensor nature of its
+expressions:
+       • Indexed(A, (α1 , α2 , . . . , αr ))
+         where A is a tensor expression of rank r, and α is multi-index consisting of
+         fixed indices and free indices. The result has scalar shape, but all the free
+         indices of α become free indices of the result, i.e. Indexed can convert shape
+         to free indices.
+       • IndexSum(e, i)
+         Tensor contraction of the scalar-valued expression e over the free index i.
+       • ComponentTensor(e, α)
+         where α := (α1 , α2 , . . . , αk ) is a multi-index consisting of free indices, and e
+         is a scalar-valued expression with free indices α1 , α2 , . . . , αk (at least). These
+         free indices are turned into shape, in the order as they appear in α.
+       • ListTensor(e1 , e2 , . . . , en )
+         where e1 , e2 , . . . , en are expressions of shape (s1 , s2 , . . . , sr ). The result is
+         a concatenation of (the otherwise unrelated) expressions e1 , e2 , . . . , en , with
+         shape (n, s1 , s2 , . . . , sr ).
+     The index notation provides a low-level representation for many vector and matrix
+operations. For example, dot product, element-wise multiplication and outer product
+are all expressible using only multiplication of scalars and some of the above tensor
+operations:
+       • dot(u, v) ⇒ IndexSum(u[i] * v[i], i)
+       • elem_mult(u, v) ⇒ ComponentTensor(u[i] * v[i], (i,))
+       • outer(u, v) ⇒ ComponentTensor(u[i] * v[j], (i, j))
+10            M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+    3.2. UFL preprocessing and modified terminals. TSFC relies on UFL to
+preprocess the form. The most important step in this procedure is to change the
+integral from physical to reference space. This involves scaling the integral and the
+application of pullbacks on the functions (arguments and coefficients) of the form.
+For example, the Laplace operator
+                                    Z
+(3.1)                                 ∇u · ∇v dx,
+
+where u and v are the trial and the test function respectively, becomes
+                             Z
+(3.2)                           J −T ∇ũ · J −T ∇ṽ |J| dX
+
+if v and u require no reference value transformation, as discussed in subsection 1.2.
+J is the Jacobian of the coordinate transformation. Note the change in the integral
+measure (dx versus dX). After this transformation, UFL does various simplifications
+on the form: the Jacobian is replaced with the gradient of the spatial coordinates,
+determinants are expanded, divergence and curl are expressed with tensor algebra on
+gradients, and various products are expanded using the index notation. Subsection 3.1
+demonstrated that lowering to the index notation introduces ComponentTensor nodes;
+however, to make this discussion easier to follow, we simplify most of them away, even
+though in reality they are only eliminated at a later stage (subsection 4.2). Finally,
+gradients and restrictions are propagated to leaf nodes or terminals, i.e. nodes of the
+expression graph with no children. This reduces the number of language constructs
+that the form compiler needs to handle while preserving a rich language for the user.
+As a result of these operations, (3.2) becomes:
+                                                         
+                    ∂x              ∂x          ∂x           ∂x
+            d :=                           −                             . det(J)
+                   ∂X 1,1 ∂X 2,2                ∂X 1,2 ∂X 2,1
+                 "                          #
+                     ∂x                 ∂x
+                          
+                     ∂X 2,2          −  ∂X 1,2
+            B :=        ∂x
+                                      ∂x                                . adj(J)
+                   − ∂X       2,1      ∂X 1,1
+(3.3)                     
+                   Bi1 ,i2
+           K :=                                                          . inv(J)
+                     d       i1 ,i2
+           Z X X                         !                      !
+                                             X
+                         Ki3 ,i5 (∇ũ)i3         Ki4 ,i5 (∇ṽ)i4 |d| dX.
+              i5    i3                   i4
+
+where ]e[α is a notation for ComponentTensor(e, α). Equation (3.3) denotes a single
+expression, although some subexpressions are assigned names for simpler presentation.
+    In UFL, terminals are: a) constant literals, b) coefficients, c) arguments, d ) geo-
+metric quantities, and e) quadrature weight. Various terminal modifiers may wrap a
+terminal. TSFC only needs to handle the following terminal modifiers:
+      • PositiveRestricted, NegativeRestricted
+        Restriction to one particular side of the facet in an interior facet integral.
+      • ReferenceGrad
+        Gradient in the reference space, possibly applied multiple times.
+A modified terminal is a terminal with a set of modifiers attached. In this set-up,
+the translation of modified terminals is independent of their context (surrounding
+outer expression), and the translation of the overall expression does not need to know
+                 TSFC: A STRUCTURE-PRESERVING FORM COMPILER                            11
+
+more about the modified terminals than their shape and free indices. Since GEM
+intentionally mimics the tensor algebra features of UFL, the latter problem is trivial.
+We discuss the former in the next subsection.
+
+
+
+    3.3. Substitution of modified terminals. Currently, the substitution rules
+for modified terminals mimic the evaluation rules of FFC:
+      • Arguments. FIAT [25] provides the tabulation matrix that contains the
+         value of each basis function at each quadrature point for the finite element of
+         the argument. This becomes a compile-time constant matrix in GEM. This
+         matrix is then indexed with the quadrature index and the corresponding
+         argument index.
+      • Coefficients. We need a GEM expression that evaluates the coefficient at
+         each quadrature point. The matrix-vector product of the element tabulation
+         matrix with the local basis function coefficients gives exactly that. That
+         vector for the cell is given as a kernel argument, which is represented as a
+         run-time value in GEM.
+      • Geometric quantities. Because Firedrake represents the mesh coordinates
+         as a finite element field, the Jacobian and further derivatives of the coordinate
+         field are simply evaluated as coefficients. Other geometric terms typically
+         appear in facet integrals (e.g. facet normal), and, as a consequence of UFL
+         preprocessing, are expressed in reference space. They depend on the cell type,
+         which is known at compile time, and often on the facet, which is provided
+         as a kernel argument at run time. Thus the evaluation of a geometric term
+         usually involves indexing into a compile-time constant tensor with the facet
+         index.
+    Applying these evaluation rules, the modified terminals of (3.3) are replaced with
+the following expressions:
+
+
+                               h               i
+                                 (1)       (2)
+(3.4)                     ∇ṽ → Eq,j    Eq,j
+                               h               i
+                                 (1)       (2)
+(3.5)                     ∇ũ → Eq,k    Eq,k
+                               "P                P (1,2) #
+                                       (1,1)
+                          ∂x      r  Cq,r cr       Cq,r cr
+(3.6)                         → P (2,1)          Pr (2,2)
+                          ∂X      r  C q,r   c r   C
+                                                  r q,r cr
+
+
+
+
+where E (b) is the tabulation matrix of the first derivative of the finite element of v
+in the b-th direction, C (a,b) is the tabulation matrix of the first derivate in the b-th
+direction of the a-th component of the coordinate element, and c is the vector of the
+local basis function coefficients of the coordinates, which is not known at compile time
+but provided as a run-time parameter. The quadrature index is q, while j and k are
+the test and trial function indices respectively, and r is the basis function index of the
+coordinate element.
+    This general treatment of the Jacobian also works for non-simplex cells and higher-
+order geometries. We will discuss optimizations for affine simplices in section 5. Since
+indexing a tensor with fixed indices immediately selects the appropriate entry, these
+12               M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+substitutions yield the following integrand expression:
+                       X
+            J (1,1) :=      (1,1)
+                         Cq,r     cr
+                       r
+                       X                     d := J (1,1) J (2,2) − J (1,2) J (2,1)
+              (1,2)         (1,2)
+            J       :=   Cq,r cr                   (2,2)
+                                                     J            −J (1,2)
+                                                                           
+                       r                     B :=
+                       X                           −J (2,1) J (1,1)
+            J (2,1) :=      (2,1)
+                         Cq,r     cr                       
+                                                    Bi1 ,i2
+                       r                    K :=
+                       X                               d      i1 ,i2
+            J (2,2) :=      (2,2)
+                         Cq,r     cr
+                             r
+
+        Z X X                                    !                                         !
+                               h           i         X              h                 i
+                                 (1)    (2)                              (1)    (2)
+                        Ki3 ,i5 Eq,k   Eq,k               Ki4 ,i5       Eq,j   Eq,j            |d| dX.
+                                            i3                                        i4
+            i5     i3                                i4
+
+Aggregating the integrand values for each quadrature point with quadrature weight
+wq gives the GEM representation of (3.1) as
+                                                 !                         !
+          X         X X           h            i   X         h           i
+                                    (1)    (2)                 (1)   (2)
+(3.7)        wq |d|        Ki3 ,i5 Eq,k Eq,k          Ki4 ,i5 Eq,j Eq,j      .
+                                                          i3                                        i4
+            q           i5       i3                                 i4
+
+This representation only contains tensor algebra operators applied to compile-time
+constant tensors and a run-time argument to the local kernel. All the finite element
+and geometric terms have been lowered, the first stage of form compilation is complete.
+       3.4. Intermediate representation (GEM). Since GEM mimics the tensor
+ algebra features of UFL and lacks other features, such as finite element objects and
+ geometric quantities, one may rightly ask why the tensor algebra subset of UFL could
+ not be adopted as the intermediate representation. The reason for the creation of
+ GEM is to relax some of the constraints on free indices which are intrinsic in UFL.
+       Free indices are just an “unrolled shape” in UFL, that may be “rolled back”
+ any time. For any operation, free indices of the operands are subject to the same
+ constraints that apply to shape. For example, tensors must have equal shape for
+ addition, consequently, they also must have the same free indices. GEM interprets
+ free indices differently. A free index in GEM simply means that the value of the
+ expression depends on that index. For example, let u be a 3-dimensional vector (no
+ free indices). ui and uj are scalars with free indices i and j, respectively. So far, it is
+ identical to UFL. However, in GEM ui +uj is just an expression that depends on both
+ i and j, that is a scalar with free indices i and j, while in UFL the same expression is
+ illegal because the free indices do not match: the addition of a 3-dimensional vector
+ with itself cannot produce a 3 × 3 matrix.
+       While the enforcement of strict shape checking is valuable for preventing user
+ errors in a weak form, this strictness becomes an obstacle when the modified terminals
+hare replacediwith their respective evaluation rules. For example, we replaced ∇ṽ with
+     (1)    (2)
+   Eq,j Eq,j in subsection 3.3. In UFL this would mean replacing a vector with a
+third-order tensor, which yields an illegal expression in the general case. In GEM it
+just replaces a vector with another vector which depends on q (quadrature index) and
+j (argument index). There is eventually a summation over q, and the dependence on
+j gives the components of the element tensor. This difference in free indices poses no
+difficulty for the UFL → GEM translation since GEM is strictly more permissive.
+                TSFC: A STRUCTURE-PRESERVING FORM COMPILER                           13
+
+    4. Second stage (GEM → C). This section discusses the second stage of
+form compilation, which is the translation of GEM to C, a programming language
+with explicit loops and only scalar expressions.
+
+    4.1. Overview of GEM. GEM was intentionally designed to be very similar
+to UFL in its tensor algebra features. In common with UFL, the tensor nature of
+expressions can be expressed as shape or free indices (see subsection 3.1). Most
+supported operations are naturally scalar, such as addition and multiplication, but
+there are a few tensor operations as well, such as tensor contraction (called IndexSum).
+Here we give a summary of all GEM nodes:
+      • Terminals:
+            – Literal (tensor literal)
+            – Zero (all-zero tensor)
+            – Identity (identity matrix)
+            – Variable (run-time value, for kernel arguments)
+      • Scalar operations:
+            – Binary operators: Sum, Product, Division, Power, MinValue, MaxValue
+            – Unary operators: MathFunction (e.g. sin, cos)
+            – Comparison (>, ≥, =, 6=, <, ≤): compares numbers, returns Boolean
+            – Logical operators: LogicalAnd, LogicalOr, LogicalNot
+            – Conditional: selects between a “true” and a “false” expression based
+              on a Boolean valued condition
+      • Index types:
+            – int (fixed index)
+            – Index (free index): creates a loop at code generation
+            – VariableIndex (unknown fixed index): index value only known at run-
+              time, e.g. facet number
+      • Tensor nodes: Indexed, ComponentTensor, IndexSum, ListTensor
+         See subsection 3.1 for details.
+
+    4.2. Elimination of ComponentTensor nodes. The duplicity of shape and free
+indices would noticeably complicate the process of code generation. To avoid that, we
+eliminate non-scalar shape in non-terminal nodes by removing all ComponentTensor
+nodes using a rule that is analogous to beta reduction:
+
+(4.1)               Indexed(ComponentTensor(e, α), β) → e|α→β
+
+where e is an expression with scalar shape, α is a multi-index containing distinct free
+indices of e, and β is a multi-index of the same rank as α. e|α→β denotes a substitution
+of indices in e, where αi is replaced with βi for all i. The rule replaces indexing into
+a ComponentTensor by a substitution of the indices.
+     A ComponentTensor node must be immediately inside an Indexed node or at
+the root of the expression because Indexed is the only GEM operator that accepts
+non-scalar shape. Since the UFL → GEM stage produces a GEM expression with
+scalar shape and the argument indices as free indices, the application of (4.1) removes
+all ComponentTensors from the intermediate representation. The downside of this
+approach is the possibility of code duplication when different substitutions are applied
+on the same subexpression.
+     To demonstrate this, we continue with our Laplace operator example. To simplify
+our presentation in subsection 3.2, most ComponentTensor nodes were eliminated
+14             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+ 1: for all i do                                     1: for all i do
+ 2:    for all j do                                  2:    t[i] ← a[i] + b[i]
+ 3:        d[i, j] ← (a[i] + b[i]) ∗ c[j]            3:    for all j do
+                                                     4:         d[i, j] ← t[i] ∗ c[j]
+(a) A perfect loop nest of two loops: the          (b) The result of hoisting operations from
+inner loop is perfectly nested in the outer        the inner loop; an imperfect loop nest.
+loop since the outer loop contains no other
+statements than the inner loop.
+
+
+Figure 4: An example of loop hoisting. The calculation a[i] + b[i] is independent of
+the inner loop, thus it need not be repeated for all j.
+
+
+
+except for K defined in (3.3). Eliminating K in (3.7) gives
+                                                    !                                            !
+         X          X X Bi ,i h (1)        (2)
+                                               i      X Bi ,i h (1)               (2)
+                                                                                        i
+                               3 5                          4 5
+(4.2)        wq |d|                Eq,k Eq,k                    Eq,j            Eq,j                 .
+           q        i    i
+                               d                 i3
+                                                      i
+                                                            d                               i4
+                      5      3                               4
+
+
+As one can see, this step duplicates the element-wise division of the adjugate matrix
+by the determinant.
+      4.3. Code generation. Since ComponentTensor nodes are eliminated, we can
+now restrict our attention to the index notation. A simple code generation approach
+for the evaluation of such tensor expressions is to introduce a temporary variable
+and generate a pair of perfect loop nests (Figure 4a) for each tensor contraction
+(IndexSum). The first loop nest initializes the temporary, and the second accumu-
+lates the result. Consequently, the first loop nest contains all the free indices of the
+IndexSum expression, while the second loop nest has one more index, the index being
+summed over. For example, applying this approach to (4.2), we introduce      P Ptemporaries
+J (1,1) , J (1,2) , J (2,1) , and J (2,2) as on page 12, t1 , t2 , and t3 for i3 , i4 , and i5
+                                                                                           P
+respectively, and A for the whole expression. (The code for this intermediate step is
+provided in the supplement in Algorithm SM1.)
+      While this simple approach produces correct code, introducing temporaries merely
+for tensor contractions may cause too much inlining. In particular, shared subexpres-
+sions other than tensor contractions are still expanded, and there is also room for loop
+hoisting (Figure 4). Therefore, we also introduce temporaries to evaluate subexpres-
+sions that a) have a reference count greater than one, or b) have a different set of free
+indices than their unique parent. In our example, the determinant of the Jacobian is
+an instance of a), and wq ∗ abs(. . .) in the final loop nest is an instance of b). So we
+also introduce temporaries d and t4 respectively. The result of this is Algorithm 1,
+which also addsh loop nests ifor “defining”      h ListTensor  i expressions, such as adjugate
+                          (1)    (2)                (1)    (2)
+matrix B, l1 = Eq,k Eq,k , and l2 = Eq,j Eq,j .
+    Finally, we apply loop fusion to reduce the size of the temporaries (see Figure 5).
+Here we use a simple and fast algorithm. First, we construct an ordering of all free
+indices that appear in the GEM expression, and apply this ordering to each (perfect)
+loop nest. Based on our knowledge about the structure of finite element assembly
+kernels, and in common with FFC, we choose the quadrature index to be the first
+(outermost), followed by the argument indices in order, and then by all other indices.
+A possible ordering that we use for our example is (q, j, k, r, i3 , i4 , i5 ). This means a
+                   TSFC: A STRUCTURE-PRESERVING FORM COMPILER                                                15
+
+Algorithm 1 Generated loop nests for the expression (4.2).
+ 1: for all q do                                         23: for all q do          . Common subexpression
+ 2:    J (1,1) [q] ← 0                                   24:    d[q] =              J (1,1) [q] ∗ J (2,2) [q] −
+                                                               (1,2)           (2,1)
+ 3: for all q, r do                                          J       [q] ∗ J         [q]
+                            (1,1)
+ 4:    J (1,1) [q] += Cq,r ∗ cr                          25: for all i3 , i5 , q, k do
+ 5: for all q do                                         26:      t1 [i5 , q, k] += B[q, i3 , i5 ] ÷ d[q] ∗
+ 6:    J (1,2) [q] ← 0                                       l1 [q, k, i3 ]
+ 7: for all q, r do                                      27: for all q, j do h                        i
+                                                                                           (1)    (2)
+ 8:
+                       (1,2)
+       J (1,2) [q] += Cq,r ∗ cr                          28:      l2 [q, j, . . .] ← Eq,j       Eq,j
+ 9: for all q do                                         29: for all i5 , q, j do
+10:    J (2,1) [q] ← 0                                   30:    t2 [i5 , q, j] ← 0
+11: for all q, r do                                      31: for all i4 , i5 , q, j do
+                       (2,1)
+12:    J (2,1) [q] += Cq,r ∗ cr                          32:    t2 [i5 , q, j] += B[q, i4 , i5 ] ÷ d[q] ∗
+13: for all q do                                             l2 [q, j, i4 ]
+14:    J (2,2) [q] ← 0                                   33: for all q, j, k do
+15: for all q, r do                                      34:      t3 [q, j, k] ← 0
+                       (2,2)                             35: for all i5 , q, j, k do
+16:    J (2,2) [q] += Cq,r ∗ cr
+17: for all q do 
+                                                         36:      t3 [q, j, k] += t1 [i5 , q, k] ∗ t2 [i5 , q, j]
+                                                     
+                       J (2,2) [q]    −J (1,2) [q]       37: for all j, k do
+18:     B[q, . . .] ←                                             A[j, k] ← 0
+                      −J (2,1) [q]     J (1,1) [q]       38:
+
+19: for all q, k do                                      39: for all q do . Hoisted computation
+                                                                  t4 [q] = wq ∗ abs(d[q])
+                          h                i
+                            (1)      (2)                 40:
+20:     l1 [q, k, . . .] ← Eq,k     Eq,k
+                                                         41: for all j, k, q do
+21: for all i5 , q, k do                                 42:      A[j, k] += t4 [q] ∗ t3 [q, j, k]
+22:    t1 [i5 , q, k] ← 0
+
+
+ 1: for all i do                      1: for all i do                          1: for all i do
+ 2:    c[i] ← a[i] + b[i]             2:    c[i] ← a[i] + b[i]                 2:    c ← a[i] + b[i]
+ 3: for all i do                      3:    d[i] ← c[i] ∗ c[i]                 3:    d[i] ← c ∗ c
+ 4:    d[i] ← c[i] ∗ c[i]
+(a) Sequence of two loops                  (b) After loop fusion               (c) After shape reduction
+
+
+Figure 5: An example of a pair of loops before and after loop fusion. If c is not needed
+later, its shape can be reduced after fusion.
+
+
+
+number of loop interchanges (Figure 6) in Algorithm 1. Considering dependencies, we
+also take a topological ordering of the loop nests that heuristically tries to maximize
+loop fusion (subsection 4.4). For our example, this results in Algorithm 2. Finally, we
+apply maximal loop fusion without further reordering. The fused algorithm is Algo-
+rithm 3. Note that many of the temporaries are now scalar, or at least have a reduced
+tensor order. The supplement contains a transcription to C code in Listing SM1.
+   4.4. Topological orderings of loop nests. The GEM DAG describes the de-
+pendencies of each node in that DAG. The nodes can be evaluated in any order which
+16                     M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+ 1: for all i do                                                            1: for all j do
+ 2:    for all j do                                                         2:    for all i do
+ 3:        c[j, i] ← a[i] ∗ b[j]                                            3:        c[j, i] ← a[i] ∗ b[j]
+
+Figure 6: An example of loop interchange: the inner and outer loops are swapped.
+Loop interchange is only applicable to a perfect loop nest (see Figure 4a).
+
+
+Algorithm 2 Reordering loops in Algorithm 1.
+ 1: for all j, k do                                                   23: for all q, k do          h                 i
+ 2:    A[j, k] ← 0                                                    24:
+                                                                                                     (1)
+                                                                                 l1 [q, k, . . .] ← Eq,k       (2)
+                                                                                                            Eq,k
+ 3: for all q do
+                                                                      25: for all q, k, i5 do
+ 4:    J (1,1) [q] ← 0
+                                                                      26:    t1 [q, k, i5 ] ← 0
+ 5: for all q do
+                                                                      27: for all q, k, i3 , i5 do
+ 6:    J (1,2) [q] ← 0
+                                                                      28:    t1 [q, k, i5 ] += B[q, i3 , i5 ] ÷ d[q] ∗
+ 7: for all q do                                                            l1 [q, k, i3 ]
+ 8:    J (2,1) [q] ← 0
+                                                                      29: for all q do
+ 9: for all q do                                                      30:    t4 [q] = wq ∗ abs(d[q])
+10:    J (2,2) [q] ← 0
+                                                                      31: for all q, j do h
+11: for all q, r do
+                                                                                                          i
+                                                                                                 (1)  (2)
+                                      (1,1)                           32:    l2 [q, j, . . .] ← Eq,j Eq,j
+12:    J (1,1) [q] += Cq,r ∗ cr
+13: for all q, r do                                                   33: for all q, j, i5 do
+
+14:
+                       (1,2)
+       J (1,2) [q] += Cq,r ∗ cr                                       34:    t2 [q, j, i5 ] ← 0
+                                                                      35: for all q, j, i4 , i5 do
+15: for all q, r do
+                       (2,1)                                          36:    t2 [q, j, i5 ] += B[q, i4 , i5 ] ÷ d[q] ∗
+16:    J (2,1) [q] += Cq,r ∗ cr
+                                                                          l2 [q, j, i4 ]
+17: for all q, r do
+                       (2,2)                                          37: for all q, j, k do
+18:    J (2,2) [q] += Cq,r ∗ cr
+                                                                      38:      t3 [q, j, k] ← 0
+19: for all q do                                                    39: for all q, j, k, i5 do
+                                     J (2,2) [q]   −J (1,2) [q]
+20:         B[q, . . .] ←                                             40:      t3 [q, j, k] += t1 [q, k, i5 ] ∗ t2 [q, j, i5 ]
+                                    −J (2,1) [q]    J (1,1) [q]
+                                                                      41: for all q, j, k do
+21: for all q do
+                                                                      42:      A[j, k] += t4 [q] ∗ t3 [q, j, k]
+22:    d[q] =                   J (1,1) [q] ∗ J (2,2) [q] −
+          (1,2)             (2,1)
+      J           [q] ∗ J        [q]
+
+
+
+respects those dependencies. That is, if there is an edge from node a to node b then
+node b must be evaluated before node a. Any ordering which respects the constraints
+imposed by the DAG edges is called a topological ordering, and the process of gener-
+ating such an ordering is called topological sorting.
+    Topological sorting is a well-understood problem [12, §22.4]. Every DAG admits a
+topological ordering, but this is not in general unique. For correct code generation as
+described in subsection 4.3, any topological ordering suffices. However, the choice of
+ordering determines which loops can be fused, and thus how much memory is saved.
+Reducing the working set size 1 can help to fit into faster memory, thus also reducing
+
+      1 The amount of memory required to carry out a sequence of operations.
+                 TSFC: A STRUCTURE-PRESERVING FORM COMPILER                            17
+
+Algorithm 3 The result of loop fusion on Algorithm 2.
+ 1: for all j, k do
+ 2:    A[j, k] ← 0
+ 3: for all q do
+ 4:    J (1,1) ← 0
+ 5:    J (1,2) ← 0
+ 6:    J (2,1) ← 0
+ 7:    J (2,2) ← 0
+ 8:    for all r do
+                             (1,1)
+ 9:         J (1,1) += Cq,r ∗ cr
+              (1,2)          (1,2)
+10:         J        += Cq,r ∗ cr
+                             (2,1)
+11:         J (2,1) += Cq,r ∗ cr
+              (2,2)          (2,2)
+12:         J       += Cq,r ∗ c     r
+                   (2,2)
+                 J           −J (1,2)
+13:    B=
+                −J (2,1) J (1,1)
+               (1,1)
+14:    d=J            ∗ J (2,2) − J (1,2) ∗ J (2,1)
+15:    for all khdo                 i
+                         (1)    (2)
+16:         l1 ← Eq,k         Eq,k
+17:         for all i5 do
+18:              t1 [k, i5 ] ← 0
+19:         for all i3 , i5 do
+20:              t1 [k, i5 ] += B[i3 , i5 ] ÷ d ∗ l1 [i3 ]
+21:    t4 = wq ∗ abs(d)
+22:    for all j hdo                i
+                         (1)    (2)
+23:         l2 ← Eq,j         Eq,j
+24:         for all i5 do
+25:              t2 [i5 ] ← 0
+26:         for all i4 , i5 do
+27:              t2 [i5 ] += B[i4 , i5 ] ÷ d ∗ l2 [i4 ]
+28:         for all k do
+29:              t3 ← 0
+30:              for all i5 do
+31:                   t3 += t1 [k, i5 ] ∗ t2 [i5 ]
+32:              A[j, k] += t4 ∗ t3
+
+
+
+execution time.
+     We use a variant of Kahn’s algorithm [23] [30, §2.2.3, Algorithm T] with heuris-
+tics to maximize loop fusion. Algorithm 4 presents Kahn’s algorithm for topological
+sorting. Line 6 is a point of ambiguity, since S can have more than one element. Any
+choice will yield a correct, but different, topological ordering, so our heuristics are
+about choosing “wisely”.
+     Loop fusion occurs between two consecutive loop nests for all common outer loops.
+We maximize this at every choice in a greedy manner. The number of loops in the
+previously chosen loop nest, however, poses an upper limit on the number of loops
+that can be fused as a result of the current choice. For example, if the previous choice
+was a loop nest with indices (q, ), this rule so far expresses no preference between (q, )
+18            M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+Algorithm 4 Kahn’s algorithm for topological sorting
+ 1: function Topological-Sort(G)
+ 2:    refcount ← in-degree for each node in G
+ 3:    L ← []
+ 4:    S ← {u | refcount[u] = 0}                                      . root nodes of G
+ 5:    while S is non-empty do
+ 6:        u ← Choose-Element(S)
+ 7:        S ← S − {u}
+ 8:        insert u to the front of L
+ 9:        for all v ∈ children[u] do
+10:            Decrement(refcount[v])
+11:            if refcount[v] = 0 then
+12:                S ← S ∪ {v}
+13:    return L
+
+
+and (q, r) for the next choice, because only the q loop can be fused in both cases.
+Therefore we further refine our heuristic to prefer those loop nests with exactly the
+same loops as the previously chosen loop nest. Delaying “entry” into further inner
+loops, is a heuristic designed in the hope that more loop nests with those indices will
+satisfy the dependency requirements once we have no other option but to do “enter”
+those further inner loops, thus enabling more loop fusion later.
+
+Algorithm 5 Heuristic to maximize loop fusion
+ 1: function Choose-Element(S)
+ 2:    while true do
+ 3:       S1 = {u ∈ S | loop indices[u] = cursor }
+ 4:       if S1 is non-empty then
+ 5:           return any element from S1
+ 6:       S2 = {u ∈ S | cursor is a prefix of loop indices[u]}
+ 7:       if S2 is non-empty then
+ 8:           u ← any element from S2
+ 9:           cursor ← loop indices[u]
+10:           return u
+11:       remove last index from cursor
+
+     Algorithm 5 shows our version of the Choose-Element function. We maintain
+the ordered loop indices of the previously chosen loop nest in cursor , which is initial-
+ized to () at the beginning of a topological sort. We can assume that S is non-empty.
+First, we try to choose an element with the same loop indices as the previous one
+(lines 3–5). If that is not possible, we try to choose an element such that cursor is a
+prefix of its loop indices (lines 6–10), and we update cursor accordingly. If that is not
+possible either, we drop the last (innermost) index from cursor and repeat. Before
+this step cursor must have had at least one index, otherwise S2 = S 6= ∅, so the
+function would have returned in line 10.
+     Figure 7 shows the dependency graph of the loop nests in Algorithm 1, along with
+the solution our algorithm yields. The ordering precisely corresponds to what we have
+seen in Algorithm 2.
+                      TSFC: A STRUCTURE-PRESERVING FORM COMPILER                                                                               19
+
+                                                                  21
+                                                                                 A
+                                                                       +=
+                                                                                 (q, j, k)
+
+
+
+                                                                                                  1
+                                        15        t4              20             t3                        A
+                                             Eval (q, )                +=
+                                                                                 (q, j, k, i5 )       Init (j, k)
+
+
+
+
+                       14          t1                       19          t3                   18                t2
+                              +=
+                                   (q, k, i3 , i5 )                Init (q, j, k)                     +=
+                                                                                                               (q, j, i4 , i5 )
+
+
+
+                                                                       10
+ 12                   13         t1        11                                                16                           17           t2
+         l1                                        d                           B                         l2
+      LT (q, k)             Init (q, k, i )   Eval (q, )                    LT (q, )                  LT (q, j)                   Init (q, j, i )
+                                         5                                                                                                     5
+
+
+
+
+                                                                           8                               9
+                  6                          7
+                              J (1,1)                   J (1,2)                       J (2,1)                         J (2,2)
+                       +=                        +=                            +=                              +=
+                              (q, r)                    (q, r)                        (q, r)                          (q, r)
+
+
+
+                  2                          3                         4                               5
+                              J (1,1)                   J (1,2)                       J (2,1)                         J (2,2)
+                       Init                      Init                          Init                            Init
+                              (q, )                     (q, )                         (q, )                           (q, )
+
+Figure 7: Dependency graph of the loop nests of Algorithm 1. At the right of each
+node are the name of the temporary variable and the ordered loop indices of the loop
+nest. The bold numbers at the upper left of each node represent a valid ordering of
+these operations.
+
+
+
+     4.5. Related work. Since efficient implementation of tensor algebra expres-
+sions is not specific to the finite element method, the related work is broad in scope.
+Various tensor algebra libraries and domain-specific languages [8, 14, 48, 50] have
+been developed for quantum chemistry computations. However, while the working set
+size 2 of a finite element local assembly kernel rarely exceeds a megabyte, the tensors
+in quantum chemistry computations are typically huge, even reaching petabytes in
+size. Consequently, the optimized implementation of individual tensor operations on
+distributed-memory parallel computers is usually the major concern, as is the case
+with SIAL [48], libtensor [14], and CTF [50]. Similarly, TensorFlow [1] serves to
+instrument tensor computations for machine learning purposes on large-scale hetero-
+geneous computing systems, so most of their challenges do not overlap with ours. The
+Tensor Contraction Engine (TCE) [8], however, also considers optimizations on the
+whole tensor algebra expression, which are applicable to our case as well. Some of
+these ideas were also applied to do efficient tensor contractions on GPUs [43].
+     Some other projects also feature tensor expressions as intermediate representa-
+tions. SPL [53] is a component of the SPIRAL system [46], and its language is quite
+   2 The amount of memory required to carry out a sequence of operations.
+20            M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+similar to GEM, but tuned for signal processing problems such as the fast Fourier
+transform (FFT). Σ-SPL [15] is an extension that features index mappings similar
+to the FlexiblyIndexed nodes in GEM. EIN [9] is another tensor language, and the
+intermediate representations of Diderot [10, 24]. It uses a static single assignment
+(SSA) form, while GEM is a simple expression language that cannot express control
+flow. Although this choice limits the kind of kernels GEM can represent, GEM is also
+easier to reason about.
+     Algebraic transformations on tensor algebra expressions can produce equivalent
+formulations that require many fewer operations to compute. Lam et al. [35, 36] first
+studied the problem of single-term optimization, also known as strength reduction:
+the operation-minimal evaluation of tensor contractions over the product of several
+tensors with various indices. They prove that the problem is NP-complete, but they
+also provide a pruning search strategy that is efficient in practice, since a single term
+typically consists of only a limited number of tensors. Kschischang et al. [31] show
+that such a single term can be characterised by a factor graph. If the factor graph is
+cycle-free then it straightforwardly yields the unique optimal factorisation. Otherwise
+different factorisations can be produced by various transformations that break the
+cycles. Considering the sum of single terms, Hartono et al. [18] achieved further
+improvements over single-term optimization by considering various factorisations of
+the whole expression. Since the space of different factorisations is huge, they relied on
+various search techniques. Exploiting common subexpression elimination during the
+search resulted in further gains [17]. TSFC primarily relies on COFFEE to provide
+operation minimization (see subsection 5.5).
+     Although rearranging compound expressions may drastically reduce the required
+computational work in some cases, the efficient implementation of primitive tensor
+operations is necessary for the effective use of hardware. Traditionally, BLAS (Basic
+Linear Algebra Subroutines) implementations provide optimized dense linear algebra
+operations; Springer and Bientinesi [51] present efficient strategies for generalising to
+tensor-tensor multiplication. However, these routines are optimized for large tensors
+and matrices. Eigen [16] is a templated, header-only C++ library that provides ef-
+ficient linear algebra routines for small tensors. Müthing et al. [42] use libxsmm [20]
+in their high-order discontinuous Galerkin code, which contains heavily optimized
+BLAS-like routines for small matrices. Kjolstad et al. [29] present the Tensor Algebra
+Compiler (taco), which generates efficient code for primitive tensor operations, es-
+pecially for various sparse array formats. While finite element local assembly mostly
+involves dense tensor operations, Kirby [26] describes a theory of reference trans-
+formation that requires multiplications with sparse matrices for finite elements with
+stronger than C 0 continuity.
+     Since tensors in quantum chemistry computations are huge, optimizing the mem-
+ory requirement is of great importance so that computations can fit in the main
+memory. While this is not an issue for finite element local assembly, fitting the work-
+ing set into the cache can have an important performance impact. The evaluation
+of tensor expressions in a scalar programming language such as C requires the in-
+troduction of array temporaries which may be indexed. The order in which these
+temporaries are produced and consumed affects the working set size of the kernel.
+Lam et al. [32, 34] give an algorithm for the evaluation order of nodes of an expres-
+sion tree that minimises the maximal total size of live temporaries. Their work can be
+understood as a generalisation of the Sethi-Ullman algorithm [49] where nodes are not
+assumed to have the same size, instead each node can have an arbitrary size. Since
+tensor valued temporaries are both produced and consumed by loops, loop fusion
+                TSFC: A STRUCTURE-PRESERVING FORM COMPILER                           21
+
+can eliminate dimensions of these temporaries, thus reducing the required memory,
+as we will demonstrate in subsection 4.3. Lam et al. [33] formalise the legality of
+loop fusions over expression trees and their effect on the memory requirement. They
+give an algorithm for finding the memory-optimal set of loop fusions based on dy-
+namic programming and pruning, with an exponential complexity in the number of
+index variables. Allam et al. [2] propose an alternative algorithm that reduces this
+problem to an integer linear programming formulation. Cociorva et al. [11] studied
+space-time trade-off optimization in this context, by allowing some recomputations
+for further loop fusion opportunities. In TSFC we have implemented a fast algorithm
+that may produce suboptimal results (subsections 4.3 and 4.4), rather than striving
+for optimality at the cost of high algorithmic complexity [33, 2].
+    5. Optimizations. This section discusses various optimizations in TSFC which
+are not essential for the understanding of the overall form compilation process, and
+whose proper effects are often only understood in composition with other optimiza-
+tions at various points of the form compilation pipeline.
+    5.1. Constant folding for zero tensors. Constant folding means replacing
+computations whose all operands are known at compile time with the result of the
+computation. This is a standard technique in modern optimizing compilers. TSFC
+implements a limited version of it at the GEM level: only computations involving
+zero tensors are folded. This limited version can still yield significant benefits since
+the application of 0 · X = 0 can eliminate an arbitrarily complex expression X. Zero
+tensors can arise, for example, as tabulation matrices for higher derivatives than the
+degree of the finite element.
+     5.2. Cellwise constant quantities. We saw in subsection 3.3 that the evalu-
+ation of arguments and coefficients involves a tabulation matrix Mq,r that contains
+the value of each basis function at each quadrature point. When an argument or a
+coefficient, or more commonly a derivative of it, is cellwise constant, then evaluation
+need not happen for every quadrature point. So instead of the matrix Mq,r we create
+a vector Mr which does not have the quadrature index as a free index. This change
+in combination with loop hoisting (see subsection 4.3) will hoist the evaluation of all
+cellwise constant subexpressions out of the quadrature loop.
+     5.3. Fast Jacobian evaluation for affine cells. The Jacobian of the coor-
+dinate transformation appears in virtually every form after preprocessing, even the
+simplest ones. In those cases an inefficient Jacobian evaluation may likely become the
+dominant cost of assembly. Consequently, FEniCS has, and Firedrake used to have,
+efficient hand-written code snippets for Jacobian evaluation on affine simplices. As
+described in subsection 3.3, we now implement Jacobian evaluation as coefficient eval-
+uation. This allows us to handle arbitrary order geometries with a single code path,
+but it also implies that each entry of the Jacobian is evaluated as a matrix-vector
+product. For affine cells, the Jacobian is cellwise constant, so this reduces to a dot
+product of two vectors (subsection 5.2). The code snippets evaluate each Jacobian
+entry with a single subtraction.
+     Since both approaches are correct and thus yield identical results, it follows im-
+mediately that the tabulation vector must have precisely two nonzero entries which
+are 1 and −1. Therefore, we introduced another optimization rule which applies to all
+coefficient evaluation: if the quantity is cellwise constant and the tabulation vector
+has at most two nonzero entries, then we expand the dot product that evaluates the
+coefficient. This, of course, composes with constant folding (subsection 5.1), so the
+22             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+multiplications with zeros vanish, and we obtain a formulation that is performance
+equivalent to the code snippets.
+     5.4. Unrolling short IndexSum loops. In most cases, unrolling short loops,
+which are typically geometric loops, improves performance. When this optimization
+is applied, the generated code for the Laplace operator becomes as in Algorithm 6.
+It also negates the code duplication around Jacobian inverses that was caused by the
+beta expansion step (subsection 4.2). This optimization is enabled by default in TSFC.
+However, as demonstrated, it is completely optional, and can be delayed to run after
+those optimizations that benefit from the tensor structure of the source expression.
+
+Algorithm 6 Generated code when unrolling applied, equivalent to Algorithm 3.
+ 1: for all j, k do                                14:   K (1,1) = J (2,2) ÷ d
+ 2:    A[j, k] ← 0                                 15:   K (1,2) = −J (1,2) ÷ d
+ 3: for all q do                                   16:   K (2,1) = −J (2,1) ÷ d
+ 4:    J (1,1) ← 0                                 17:   K (2,2) = J (1,1) ÷ d
+ 5:    J (1,2) ← 0                                 18:   for all k do
+                                                                            (1)       (2)
+ 6:    J (2,1) ← 0                                 19:       t1 [k] = K11 Eq,k + K21 Eq,k
+                                                                               (1)           (2)
+ 7:    J (2,2) ← 0                                 20:      t2 [k] = K12 Eq,k + K22 Eq,k
+ 8:    for all r do
+                          (1,1)                    21:   t5 = wq ∗ abs(d)
+ 9:         J (1,1) += Cq,r ∗ cr
+                          (1,2)                    22:   for all j do
+10:         J (1,2) += Cq,r ∗ cr                                       (1)        (2)
+                          (2,1)
+                                                   23:       t3 = K11 Eq,j + K21 Eq,j
+11:         J (2,1) += Cq,r ∗ cr                                         (1)           (2)
+                          (2,2)                    24:      t4 = K12 Eq,j + K22 Eq,j
+12:         J (2,2) += Cq,r ∗ cr                   25:      for all k do
+13:    d = J (1,1) ∗ J (2,2) − J (1,2) ∗ J (2,1)   26:       A[j, k] += t5 ∗(t1 [k]∗t3 +t2 [k]∗t4 )
+
+
+
+
+     5.5. COFFEE integration. Although we did not emphasize this, TSFC does
+not generate C code directly, but an abstract syntax tree (AST) for C, so that COFFEE
+can further optimize the kernel. Since this is just a different representation of C code,
+the discussions in section 4 are still completely valid. COFFEE performs both low-
+level optimizations, such as alignment and padding to facilitate vectorization by the
+host C compiler, and high-level optimizations to reduce the operation count. The
+latter require restructuring the loops and expressions. In essence, COFFEE seeks to
+determine the optimal trade-off amongst common subexpressions elimination, loop-
+invariant code motion and factorization. For this, it analyzes a transformation space
+which also includes the FFC tensor representation and many of the factorizations
+performed by UFLACS. For further details about COFFEE and for comparative per-
+formance evaluations, see Luporini, Ham, and Kelly [40].
+    6. Experimental evaluation. We experimentally evaluate and compare form
+compilation times with the following form compilers:
+      • FFC quadrature representation (supports affine cells only)
+      • Modified version of FFC quadrature representation, developed for Firedrake
+        to support non-affine cells.
+      • UFLACS
+      • TSFC
+We disabled optional optimizations, and also included in the form compilation times
+the time to compile the generated C or C++ code, using GCC 5.4.0 as C and C++
+                 TSFC: A STRUCTURE-PRESERVING FORM COMPILER                           23
+
+compiler at -O2 optimization level. FFC tensor representation is not included since
+its limitations are well known [45] (subsection 1.4), and it fails to compile our more
+difficult test problems due to missing features.
+     Our test problems consist of the left-hand sides of four elliptic PDEs of increasing
+complexity: the Helmholtz equation, linear elasticity, a simple hyperelastic model,
+and the Holzapfel-Ogden model as described in [7]. A full description is provided in
+supplement section SM4.
+     Figure 8 presents violin plots of the form compilation times, each made from 18
+samples. The measurements were run on an Intel R Xeon R E5–2620 (Sandy Bridge)
+2.00 GHz CPU. Due to the nature of development with Firedrake or FEniCS, the
+form compiler is frequently invoked in an interactive manner. Consequently, form
+compilation shall preferably take no more time than the fraction of a second; waiting
+for more than a couple of seconds is undesirable in a natural workflow.
+     To make the measurements as fair as possible, we configured FFC representations
+to skip element compilation, and for the C++ compilation we only kept the relevant
+tabulate tensor method from the generated UFC class. However, since we did
+not want to change the generated code, we had to include the relevant header files.
+FFC representations generate code that use functions from the standard C++ header
+<algorithm>, the compilation of which takes about 0.9 seconds on the test machine.
+Form compilers targeting Firedrake (fd bendy and TSFC) generate C code, and the
+inclusion of relevant header files induces much less overhead. This effect dominates
+the simplest test case, the Helmholtz equation. For further fairness, we also included
+TSFC as an FFC representation (shown as TSFC† ), including the same set of header
+files as for the other FFC representations.
+     All form compilers compile the Helmholtz equation quickly and perform tolerably
+on the elastic model. The modified version of FFC quadrature with non-affine support
+(fd bendy) demonstrates excessive compilation times on the simple hyperelastic model
+already. While non-affine support adds a huge toll to compile-time performance,
+even the base version of FFC quadrature becomes unmanageable as form complexity
+increases, as the data for Holzapfel-Ogden model demonstrate. UFLACS and TSFC,
+however, have tolerable compile-time performance in all cases, TSFC being somewhat
+faster, but typically within the same order of magnitude.
+     The overall compilation time of the most difficult case (Holzapfel-Ogden 3D) with
+TSFC can further be reduced from 3.7 to 2.2 seconds by disabling the optimization
+described in subsection 5.4. This configuration, however, did not yield significant
+benefits for the other test cases as long as C compilation times are also included.
+     For reproducibility, we cite archives of the exact software versions that were used
+to produce these results. The modified version of FFC with support for non-affine
+geometries requires custom branches of FFC [57] and UFL [64] which require older
+versions of COFFEE [54], FIAT [59], and Instant [62]. For all other form compilers
+and representations we used recent versions: COFFEE [55], dijitso [56], FFC [58],
+FIAT [60], FInAT [61], TSFC [63], and UFL [65]. The experimentation framework
+used to generate the violin plots is available in [21].
+
+    7. Conclusion. The experimental data demonstrate that the efficient traversal
+of expressions keeps the compilation time with TSFC acceptably low even for highly
+complicated forms. This was a crucial requirement for properly supporting non-
+simplicial cells as well as higher-order geometries in Firedrake.
+    A comprehensive analysis of run-time performance (of the generated code) is be-
+yond the scope of this paper. For such an analysis, we refer readers to Luporini, Ham,
+24                                      M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+                                                    2D                                          3D
+                                 1000
+
+                                  100
+
+
+
+
+                                                                                                                  Helmholtz
+                                   10
+
+                                    1
+
+                                  0.1
+                                 1000
+
+                                  100
+
+
+
+
+                                                                                                                   Elasticity
+                                   10
+     Form compilation time [s]
+
+
+
+
+                                    1
+
+                                  0.1
+                                 1000
+
+
+
+
+                                                                                                                   Hyperelasticity
+                                  100
+
+                                   10
+
+                                    1
+
+                                  0.1
+                                 1000
+                                                                                                                   Holzapfel-Ogden
+
+
+
+
+                                  100
+
+                                   10
+
+                                    1
+
+                                  0.1
+                                                            †                                           †
+                                              y        e   S C    C                   y            e   S C    C
+                                          en
+                                             d
+                                                    tur LAC SF TSF             en
+                                                                                  d
+                                                                                               t ur LAC SF TSF
+                                           b      ra F      T              b                 ra F       T
+                                        fd     uad    U               fd                  ad      U
+                                             q                                   qu
+
+Figure 8: Form compilation time for forms of increasing complexity with the following
+form compilers: modified version of FFC quadrature representation which supports
+non-affine cells (fd bendy), upstream FFC quadrature, UFLACS, TSFC as an FFC
+representation (TSFC† ), and standalone TSFC. 3D Holzapfel-Ogden data for fd bendy
+are missing because compilation ran out of memory after more than 6 hours on a
+machine with 64GB of memory.
+                  TSFC: A STRUCTURE-PRESERVING FORM COMPILER                                   25
+
+and Kelly [40] which compares the representations of FFC, UFLACS, and an earlier
+and a recent version of COFFEE. TSFC is compatible with COFFEE’s optimizations.
+     Acknowledgements. The authors would like to thank Andrew T. T. McRae for
+reviewing the manuscript of this paper. The integration of TSFC as an FFC represen-
+tation was undertaken by Jan Blechta. TSFC relies on several recent enhancements
+to UFL by Martin S. Alnæs and Andrew T. T. McRae.
+
+                                        REFERENCES
+
+ [1] M. Abadi, P. Barham, J. Chen, Z. Chen, A. Davis, J. Dean, M. Devin, S. Ghemawat,
+         G. Irving, M. Isard, M. Kudlur, J. Levenberg, R. Monga, S. Moore, D. G. Mur-
+         ray, B. Steiner, P. Tucker, V. Vasudevan, P. Warden, M. Wicke, Y. Yu, and
+         X. Zheng, TensorFlow: A system for large-scale machine learning, in Proceedings of
+         the 12th USENIX Conference on Operating Systems Design and Implementation, Berke-
+         ley, CA, USA, 2016, USENIX Association, pp. 265–283, https://www.usenix.org/system/
+         files/conference/osdi16/osdi16-abadi.pdf, https://arxiv.org/abs/1605.08695.
+ [2] A. Allam, J. Ramanujam, G. Baumgartner, and P. Sadayappan, Memory minimization
+         for tensor contractions using integer linear programming, in Proceedings 20th IEEE Inter-
+         national Parallel Distributed Processing Symposium, April 2006, https://doi.org/10.1109/
+         IPDPS.2006.1639717.
+ [3] M. S. Alnæs, J. Blechta, J. Hake, A. Johansson, B. Kehlet, A. Logg, C. Richardson,
+         J. Ring, M. E. Rognes, and G. N. Wells, The FEniCS Project Version 1.5, Archive of
+         Numerical Software, 3 (2015), pp. 9–23, https://doi.org/10.11588/ans.2015.100.20553.
+ [4] M. S. Alnæs, A. Logg, K. B. Ølgaard, M. E. Rognes, and G. N. Wells, Unified Form
+         Language: A Domain-Specific Language for Weak Formulations of Partial Differential
+         Equations, ACM Transactions on Mathematical Software, 40 (2014), pp. 1–37, https://
+         doi.org/10.1145/2566630, https://arxiv.org/abs/1211.4047.
+ [5] M. S. Alnæs and K.-A. Mardal, On the efficiency of symbolic computations combined with
+         code generation for finite element methods, ACM Transactions on Mathematical Software,
+         37 (2010), pp. 6:1–6:26, https://doi.org/10.1145/1644001.1644007.
+ [6] B. Bagheri and R. Scott, Analysa, http://people.cs.uchicago.edu/∼ridg/al/aa.html (ac-
+         cessed 2016-08-05).
+ [7] G. Balaban, M. S. Alnæs, J. Sundnes, and M. E. Rognes, Adjoint multi-start-based
+         estimation of cardiac hyperelastic material parameters using shear data, Biomechanics
+         and Modeling in Mechanobiology, 15 (2016), pp. 1509–1521, https://doi.org/10.1007/
+         s10237-016-0780-7, https://arxiv.org/abs/1603.03796.
+ [8] G. Baumgartner, A. A. Auer, D. E. Bernholdt, A. Bibireata, V. Choppella, D. Co-
+         ciorva, X. Gao, R. J. Harrison, S. Hirata, S. Krishnamoorthy, S. Krishnan, C.-
+         C. Lam, Q. Lu, M. Nooijen, R. M. Pitzer, J. Ramanujam, P. Sadayappan, and
+         A. Sibiryakov, Synthesis of high-performance parallel programs for a class of Ab Ini-
+         tio quantum chemistry models, Proceedings of the IEEE, 93 (2005), pp. 276–292, https:
+         //doi.org/10.1109/JPROC.2004.840311.
+ [9] C. Chiw, G. Kindlmann, and J. Reppy, EIN: An intermediate representation for compil-
+         ing tensor calculus, in Compilers for Parallel Computing, CPC 2016, July 2016, https:
+         //cpc2016.infor.uva.es/wp-content/uploads/2016/06/CPC2016 paper 21-compressed.pdf.
+[10] C. Chiw, G. Kindlmann, J. Reppy, L. Samuels, and N. Seltzer, Diderot: A parallel dsl for
+         image analysis and visualization, in Proceedings of the 33rd ACM SIGPLAN Conference
+         on Programming Language Design and Implementation, PLDI ’12, New York, NY, USA,
+         2012, ACM, pp. 111–120, https://doi.org/10.1145/2254064.2254079.
+[11] D. Cociorva, G. Baumgartner, C.-C. Lam, P. Sadayappan, J. Ramanujam, M. Nooijen,
+         D. E. Bernholdt, and R. Harrison, Space-time trade-off optimization for a class of
+         electronic structure calculations, in Proceedings of the ACM SIGPLAN 2002 Conference
+         on Programming Language Design and Implementation, PLDI ’02, New York, NY, USA,
+         2002, ACM, pp. 177–186, https://doi.org/10.1145/512529.512551.
+[12] T. H. Cormen, C. E. Leiserson, R. L. Rivest, and C. Stein, Introduction to Algorithms
+         (Second Edition), The MIT Press, 2001.
+[13] P. Dular, C. Geuzaine, F. Henrotte, and W. Legros, A general environment for the
+         treatment of discrete problems and its application to the finite element method, IEEE
+         Transactions on Magnetics, 34 (1998), pp. 3395–3398, https://doi.org/10.1109/20.717799.
+[14] E. Epifanovsky, M. Wormit, T. Kuś, A. Landau, D. Zuev, K. Khistyaev, P. Manohar,
+26             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+         I. Kaliman, A. Dreuw, and A. I. Krylov, New implementation of high-level corre-
+         lated methods using a general block tensor library for high-performance electronic struc-
+         ture calculations, Journal of Computational Chemistry, 34 (2013), pp. 2293–2309, https:
+         //doi.org/10.1002/jcc.23377.
+[15] F. Franchetti, Y. Voronenko, and M. Püschel, Formal loop merging for signal transforms,
+         in Proceedings of the 2005 ACM SIGPLAN Conference on Programming Language Design
+         and Implementation, PLDI ’05, New York, NY, USA, 2005, ACM, pp. 315–326, https:
+         //doi.org/10.1145/1065010.1065048.
+[16] G. Guennebaud, B. Jacob, et al., Eigen v3, 2010, http://eigen.tuxfamily.org (accessed 2017-
+         12-14).
+[17] A. Hartono, Q. Lu, X. Gao, S. Krishnamoorthy, M. Nooijen, G. Baumgartner, D. E.
+         Bernholdt, V. Choppella, R. M. Pitzer, J. Ramanujam, A. Rountev, and P. Sa-
+         dayappan, Identifying cost-effective common subexpressions to reduce operation count in
+         tensor contraction evaluations, in Computational Science – ICCS 2006, V. N. Alexandrov,
+         G. D. van Albada, P. M. A. Sloot, and J. Dongarra, eds., vol. 3991 of Lecture Notes in
+         Computer Science, Springer, 2006, pp. 267–275, https://doi.org/10.1007/11758501 39.
+[18] A. Hartono, A. Sibiryakov, M. Nooijen, G. Baumgartner, D. E. Bernholdt, S. Hirata,
+         C.-C. Lam, R. M. Pitzer, J. Ramanujam, and P. Sadayappan, Automated Operation
+         Minimization of Tensor Contraction Expressions in Electronic Structure Calculations, in
+         Computational Science – ICCS 2005, V. S. Sunderam, G. D. van Albada, P. M. A. Sloot,
+         and J. J. Dongarra, eds., vol. 3514 of Lecture Notes in Computer Science, Springer, May
+         2005, pp. 155–164, https://doi.org/10.1007/11428831 20.
+[19] F. Hecht, New development in freefem++, Journal of Numerical Mathematics, 20 (2012),
+         pp. 251–266, https://doi.org/10.1515/jnum-2012-0013.
+[20] A. Heinecke, G. Henry, M. Hutchinson, and H. Pabst, Libxsmm: Accelerating small matrix
+         multiplications by runtime code generation, in Proceedings of the International Conference
+         for High Performance Computing, Networking, Storage and Analysis, Piscataway, NJ, USA,
+         2016, IEEE Press, pp. 84:1–84:11, https://doi.org/10.1109/SC.2016.83.
+[21] M. Homolya, Experimentation framework for manuscript “TSFC: a structure-preserving form
+         compiler,” version 1, May 2017, https://doi.org/10.5281/zenodo.573371.
+[22] M. Homolya, R. C. Kirby, and D. A. Ham, Exposing and exploiting structure: optimal code
+         generation for high-order finite element methods, November 2017, https://arxiv.org/abs/
+         1711.02473. Submitted to ACM Transactions on Mathematical Software.
+[23] A. B. Kahn, Topological sorting of large networks, Communications of the ACM, 5 (1962),
+         pp. 558–562, https://doi.org/10.1145/368996.369025.
+[24] G. Kindlmann, C. Chiw, N. Seltzer, L. Samuels, and J. Reppy, Diderot: a domain-
+         specific language for portable parallel scientific visualization and image analysis, IEEE
+         Transactions on Visualization and Computer Graphics, 22 (2016), pp. 867–876, https:
+         //doi.org/10.1109/TVCG.2015.2467449.
+[25] R. C. Kirby, Algorithm 839: FIAT, A New Paradigm for Computing Finite Element Basis
+         Functions, ACM Transactions on Mathematical Software (TOMS), 30 (2004), pp. 502–516,
+         https://doi.org/10.1145/1039813.1039820.
+[26] R. C. Kirby, A general approach to transforming finite elements, 2017, https://arxiv.org/abs/
+         1706.09017.
+[27] R. C. Kirby and A. Logg, A compiler for variational forms, ACM Transactions on Mathemat-
+         ical Software (TOMS), 32 (2006), pp. 417–444, https://doi.org/10.1145/1163641.1163644,
+         https://arxiv.org/abs/1112.0402.
+[28] R. C. Kirby and A. Logg, Efficient Compilation of a Class of Variational Forms, ACM Trans-
+         actions on Mathematical Software (TOMS), 33 (2007), https://doi.org/10.1145/1268769.
+         1268771, https://arxiv.org/abs/1205.3014.
+[29] F. Kjolstad, S. Kamil, S. Chou, D. Lugato, and S. Amarasinghe, The tensor algebra
+         compiler, Proceedings of the ACM on Programming Languages, 1 (2017), pp. 77:1–77:29,
+         https://doi.org/10.1145/3133901.
+[30] D. E. Knuth, The Art of Computer Programming Vol. 1, Fundamental Algorithms, Addison-
+         Wesley, Reading, MA, 9 (1968).
+[31] F. R. Kschischang, B. J. Frey, and H.-A. Loeliger, Factor Graphs and the Sum-Product
+         Algorithm, IEEE Transactions on Information Theory, 47 (2001), pp. 498–519, https://doi.
+         org/10.1109/18.910572.
+[32] C.-C. Lam, D. Cociorva, G. Baumgartner, and P. Sadayappan, Memory-Optimal Eval-
+         uation of Expression Trees Involving Large Objects, in High Performance Computing –
+         HiPC’99, P. Banerjee, V. K. Prasanna, and B. P. Sinha, eds., vol. 1745 of Lecture Notes
+         in Computer Science, Springer, December 1999, pp. 103–110, https://doi.org/10.1007/
+                  TSFC: A STRUCTURE-PRESERVING FORM COMPILER                                   27
+
+         978-3-540-46642-0 15.
+[33] C.-C. Lam, D. Cociorva, G. Baumgartner, and P. Sadayappan, Optimization of Mem-
+         ory Usage and Communication Requirements for a Class of Loops Implementing Multi-
+         Dimensional Integrals, in Languages and Compilers for Parallel Computing, L. Carter and
+         J. Ferrante, eds., vol. 1863 of Lecture Notes in Computer Science, Springer, August 1999,
+         pp. 350–364, https://doi.org/10.1007/3-540-44905-1 22.
+[34] C.-C. Lam, T. Rauber, G. Baumgartner, D. Cociorva, and P. Sadayappan, Memory-
+         optimal evaluation of expression trees involving large objects, Computer Languages, Sys-
+         tems and Structures, 37 (2011), pp. 63–75, https://doi.org/10.1016/j.cl.2010.09.003.
+[35] C.-C. Lam, P. Sadayappan, and R. Wenger, Optimal reordering and mapping of a class
+         of nested-loops for parallel execution, in 9th International Workshop on Languages and
+         Compilers for Parallel Computing, Berlin, Heidelberg, 1996, Springer, pp. 315–329, https:
+         //doi.org/10.1007/BFb0017261.
+[36] C.-C. Lam, P. Sadayappan, and R. Wenger, On Optimizing a Class of Multi-Dimensional
+         Loops with Reduction for Parallel Execution, Parallel Processing Letters, 07 (1997),
+         pp. 157–168, https://doi.org/10.1142/S0129626497000176.
+[37] A. Logg, K.-A. Mardal, and G. Wells, eds., Automated Solution of Differential Equations by
+         the Finite Element Method: The FEniCS Book, vol. 84 of Lecture Notes in Computational
+         Science and Engineering, Springer, 2012, https://doi.org/10.1007/978-3-642-23099-8.
+[38] A. Logg, K. B. Ølgaard, M. E. Rognes, and G. N. Wells, FFC: the FEniCS form compiler,
+         in Logg et al. [37], pp. 227–238, https://doi.org/10.1007/978-3-642-23099-8.
+[39] K. Long, R. Kirby, and B. van Bloemen Waanders, Unified embedded parallel finite ele-
+         ment computations via software-based Fréchet differentiation, SIAM Journal on Scientific
+         Computing, 32 (2010), pp. 3323–3351, https://doi.org/10.1137/09076920X.
+[40] F. Luporini, D. A. Ham, and P. H. J. Kelly, An algorithm for the optimization of finite ele-
+         ment integration loops, ACM Transactions on Mathematical Software (TOMS), 44 (2017),
+         pp. 3:1–3:26, https://doi.org/10.1145/3054944, https://arxiv.org/abs/1604.05872.
+[41] F. Luporini, A. L. Varbanescu, F. Rathgeber, G.-T. Bercea, J. Ramanujam, D. A. Ham,
+         and P. H. J. Kelly, Cross-Loop Optimization of Arithmetic Intensity for Finite Element
+         Local Assembly, ACM Transactions on Architecture and Code Optimization (TACO), 11
+         (2015), pp. 57:1–57:25, https://doi.org/10.1145/2687415, https://arxiv.org/abs/1407.0904.
+[42] S. Müthing, M. Piatkowski, and P. Bastian, High-performance implementation of matrix-
+         free high-order discontinuous galerkin methods, Nov. 2017, https://arxiv.org/abs/1711.
+         10885. Submitted to SIAM Journal on Scientific Computing.
+[43] T. Nelson, A. Rivera, P. Balaprakash, M. Hall, P. D. Hovland, E. Jessup, and B. Nor-
+         ris, Generating Efficient Tensor Contractions for GPUs, in 44th International Conference
+         on Parallel Processing (ICPC), Sept 2015, pp. 969–978, https://doi.org/10.1109/ICPP.
+         2015.106.
+[44] K. B. Ølgaard, A. Logg, and G. N. Wells, Automated Code Generation for Discontinuous
+         Galerkin Methods, SIAM Journal on Scientific Computing, 31 (2008), pp. 849–864, https:
+         //doi.org/10.1137/070710032.
+[45] K. B. Ølgaard and G. N. Wells, Optimisations for quadrature representations of finite
+         element tensors through automated code generation, ACM Transactions on Mathemati-
+         cal Software (TOMS), 37 (2010), pp. 8:1–8:23, https://doi.org/10.1145/1644001.1644009,
+         https://arxiv.org/abs/1104.0199.
+[46] M. Puschel, J. M. F. Moura, J. R. Johnson, D. Padua, M. M. Veloso, B. W. Singer,
+         J. Xiong, F. Franchetti, A. Gacic, Y. Voronenko, K. Chen, R. W. Johnson, and
+         N. Rizzolo, Spiral: Code generation for dsp transforms, Proceedings of the IEEE, 93
+         (2005), pp. 232–275, https://doi.org/10.1109/JPROC.2004.840306.
+[47] F. Rathgeber, D. A. Ham, L. Mitchell, M. Lange, F. Luporini, A. T. T. McRae, G.-T.
+         Bercea, G. R. Markall, and P. H. J. Kelly, Firedrake: automating the finite element
+         method by composing abstractions, ACM Transactions on Mathematical Software (TOMS),
+         43 (2016), pp. 24:1–24:27, https://doi.org/10.1145/2998441, https://arxiv.org/abs/1501.
+         01809.
+[48] B. A. Sanders, R. Bartlett, E. Deumens, V. Lotrich, and M. Ponton, A Block-Oriented
+         Language and Runtime System for Tensor Algebra with Very Large Arrays, in 2010
+         ACM/IEEE International Conference for High Performance Computing, Networking, Stor-
+         age and Analysis, Nov 2010, pp. 1–11, https://doi.org/10.1109/SC.2010.3.
+[49] R. Sethi and J. D. Ullman, The Generation of Optimal Code for Arithmetic Expressions,
+         Journal of the Association for Computing Machinery (JACM), 17 (1970), pp. 715–728,
+         https://doi.org/10.1145/321607.321620.
+[50] E. Solomonik, D. Matthews, J. Hammond, and J. Demmel, Cyclops Tensor Framework:
+28             M. HOMOLYA, L. MITCHELL, F. LUPORINI, AND D. A. HAM
+
+
+         Reducing Communication and Eliminating Load Imbalance in Massively Parallel Con-
+         tractions, in 2013 IEEE 27th International Symposium on Parallel Distributed Processing
+         (IPDPS), May 2013, pp. 813–824, https://doi.org/10.1109/IPDPS.2013.112.
+[51] P. Springer and P. Bientinesi, Design of a high-performance gemm-like tensor-tensor mul-
+         tiplication, 2016, https://arxiv.org/abs/1607.00145.
+[52] G. Truter, Structure-preserving automatic differentiation and pull-backs in a language for
+         variational forms, master’s thesis, Imperial College London, 2017.
+[53] J. Xiong, J. Johnson, R. Johnson, and D. Padua, Spl: A language and compiler for dsp algo-
+         rithms, in Proceedings of the ACM SIGPLAN 2001 Conference on Programming Language
+         Design and Implementation, PLDI ’01, New York, NY, USA, 2001, ACM, pp. 298–308,
+         https://doi.org/10.1145/378795.378860.
+[54] Zenodo/COFFEE, COFFEE: a COmpiler for Fast Expression Evaluation, Feb. 2016, https:
+         //doi.org/10.5281/zenodo.573235.
+[55] Zenodo/COFFEE, COFFEE: a COmpiler for Fast Expression Evaluation, May 2017, https:
+         //doi.org/10.5281/zenodo.573267.
+[56] Zenodo/dijitso, A Python module for distributed just-in-time shared library building, May
+         2017, https://doi.org/10.5281/zenodo.573287.
+[57] Zenodo/FFC, FFC: The FEniCS Form Compiler, Apr. 2015, https://doi.org/10.5281/zenodo.
+         573237.
+[58] Zenodo/FFC, FFC: The FEniCS Form Compiler, May 2017, https://doi.org/10.5281/zenodo.
+         573270.
+[59] Zenodo/FIAT, FIAT: FInite Element Automated Tabulator, Feb. 2016, https://doi.org/10.
+         5281/zenodo.573238.
+[60] Zenodo/FIAT, FIAT: FInite Element Automated Tabulator, May 2017, https://doi.org/10.
+         5281/zenodo.573269.
+[61] Zenodo/FInAT, FInAT: a smarter library of finite elements, May 2017, https://doi.org/10.
+         5281/zenodo.573266.
+[62] Zenodo/Instant, Instant is a Python module that allows for instant inlining of C and C++
+         code in Python, May 2017, https://doi.org/10.5281/zenodo.573255.
+[63] Zenodo/TSFC, TSFC: The Two-Stage Form Compiler, May 2017, https://doi.org/10.5281/
+         zenodo.573271.
+[64] Zenodo/UFL, UFL: Unified Form Language, Apr. 2015, https://doi.org/10.5281/zenodo.
+         573236.
+[65] Zenodo/UFL, UFL: Unified Form Language, May 2017, https://doi.org/10.5281/zenodo.
+         573268.
+

@@ -1,0 +1,1766 @@
+                                          SPUMA: a minimally invasive approach to the GPU
+                                                    porting of OPENFOAM®
+                                          Simone Bnàa,∗, Giuseppe Giaquintoa,b , Ettore Fadigaa , Tommaso Zanellia ,
+                                                                    Francesco Bottaua
+                                         a
+arXiv:2512.22215v1 [cs.DC] 22 Dec 2025
+
+
+
+
+                                             Cineca Supercomputing Centre, Via Magnanelli 6/3, 40033 Casalecchio di Reno, Italy
+                                             b
+                                               Dipartimento di Ingegneria Industriale, Università degli Studi di Napoli Federico II,
+                                                                              80125 Napoli, Italy
+
+
+
+
+                                         Abstract
+                                         High Performance Computing (HPC) on hybrid clusters represents a signifi-
+                                         cant opportunity for Computational Fluid Dynamics (CFD), especially when
+                                         modern accelerators are utilized effectively. However, despite the widespread
+                                         adoption of GPUs, programmability remains a challenge, particularly in
+                                         open-source contexts. In this paper, we present SPUMA1 , a full GPU porting
+                                         of OPENFOAM®2 targeting NVIDIA and AMD GPUs. The implementation
+                                         strategy is based on a portable programming model and the adoption of a
+                                         memory pool manager that leverages the unified memory feature of modern
+                                         GPUs. This approach is discussed alongside several numerical tests con-
+                                         ducted on two pre-exascale clusters in Europe, LUMI and Leonardo, which
+                                         host AMD MI250X and NVIDIA A100 GPUs, respectively. In the perfor-
+                                         mance analysis section, we present results related to memory usage profiling
+                                         and kernel wall-time, the impact of the memory pool, and energy consump-
+                                         tion obtained by simulating the well-known DrivAer industrial test case.
+                                         GPU utilization strongly affects strong scalability results, reaching 65% ef-
+                                         ficiency on both LUMI and Leonardo when approaching a load of 8 mil-
+
+                                             ∗
+                                               Corresponding author.
+                                         E-mail address: simone.bna@cineca.it
+                                             1
+                                               SPUMA is a CFD software released by Cineca based on OpenFOAM technology. This
+                                         offering is not approved or endorsed by OpenCFD Limited, producer and distributor of
+                                         the OpenFOAM software via www.openfoam.com, and owner of the OPENFOAM® and
+                                         OpenCFD® trade marks.
+                                             2
+                                               OPENFOAM® is a registered trade mark of OpenCFD Limited, producer and dis-
+                                         tributor of the OpenFOAM software via www.openfoam.com.
+lion cells per GPU. Weak scalability results, obtained on 20 GPUs with the
+OpenFOAM native multigrid solver, range from 75 % on Leonardo to 85 %
+on LUMI. Notably, efficiency is no lower than 90% when switching to the
+NVIDIA AmgX linear algebra solver. Our tests also reveal that one A100
+GPU on Leonardo is equivalent 200-300 Intel Sapphire Rapids cores, pro-
+vided the GPUs are sufficiently oversubscribed (more than 10 million of cells
+per GPU). Finally, energy consumption is reduced by up to 82% compared
+to analogous simulations executed on CPUs.
+
+
+
+1. Introduction
+     Over the past few decades, computational fluid dynamics (CFD) has been
+increasingly applied to a wide range of engineering problems, emerging as
+an important tool in both industry and research. Today, both commercial
+and open-source CFD software play an important role in industries such
+as automotive, aerospace, turbomachinery, wind energy, and air pollutant
+dispersion, among others.
+     Industrial applications typically involve complex geometries, turbulent
+flows, and the need to accurately resolve several time and space scales. Con-
+sequently, these simulations often require huge amounts of computational
+resources, making CFD one of the main actors in the High Performance
+Computing (HPC) landscape, and also providing challenging tests to the
+scientific community involved in exascale computing developments.
+     OpenFOAM [1] is an open-source, Finite Volume (FV) CFD framework
+supported by a large international community of users, ranging from aca-
+demic institutions to private companies. Designed in the 1990s, OpenFOAM
+is inherently characterized by a software architecture that targets CPU-based
+hardware. This prevents it from fully exploiting the tremendous computing
+power of current hybrid supercomputers.
+     In high-performance computing, massively parallel architectures based on
+large numbers of general-purpose CPU cores became the norm in the 1990s,
+replacing previous vector machines. Graphics processing units (GPUs) were
+originally developed as specialized hardware to accelerate graphics-related
+tasks. Over the last two decades, they have played an increasingly impor-
+tant role in accelerating scientific computing applications thanks to their
+efficiency in handling large amounts of data. General-purpose GPU com-
+puting has made the current surge in machine learning and AI applications
+
+                                     2
+possible. The latter, in particular, is currently the main driving force behind
+further developments in GPU technology. As a result, GPUs are found in
+most supercomputers of the Top 500 list [2], and cloud computing providers
+are progressively increasing their offerings of GPU-accelerated computing
+services.
+    In the last ten years, many researchers have dedicated efforts to the
+GPU porting of the OpenFOAM code. However, most published works
+have adopted a hybrid approach, consisting in the GPU porting of the
+linear algebra part of the solution process of the Navier-Stokes equations
+[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]. Only a few attempts [17, 18, 19, 20]
+have focused on the full GPU acceleration of the entire Pressure-Implicit
+with Splitting of Operator (PISO) and Semi-Implicit Method for Pressure-
+Linked Equations (SIMPLE) solvers [21], which are the main algorithms
+implemented in OpenFOAM to decouple pressure and velocity.
+    Except for the recent publication by Bnà et al. [3], no other GPU develop-
+ment effort has been included in the official OpenFOAM repositories, leading
+to a plethora of deprecated projects based on old OpenFOAM versions that
+can be considered obsolete today. An exception is the promising work by
+Tandon et al. [20], which demonstrates the renewed willingness of major
+GPU manufacturers to invest resources into the full porting of OpenFOAM.
+    The hybrid approach can be easily implemented, but hardly justified in
+terms of cost-to-solution: OpenFOAM solves the Navier-Stokes equations
+with a segregated approach, which means that each linear system associated
+with a PDE has to be copied, converted, and finally solved on the GPUs. The
+assembly of the matrices is not included in the offloading process and can take
+up to 50 % of the entire simulation. In this scenario, due to Amdahl’s law, the
+speed-up cannot be higher than two. On the other hand, Amdahl’s law does
+not impose any limits on the acceleration of the entire solver. However, the
+complexity of a production code such as OpenFOAM (consisting of millions
+of lines of code) makes software integration a daunting task.
+    The few approaches proposed in the literature that target the entire Open-
+FOAM workflow are not completely satisfying: Miroslaw et al. [17, 18] have
+fully ported OpenFOAM to GPU using CUDA, while RapidCFD [19] relies
+on the Thrust library, a CUDA/C++ framework based on the Standard Tem-
+plate Library. The only approach that is portable to several architectures
+is based on OpenMP target offloading [20]. However, it has been designed
+for Accelerated Processing Units (APUs) such as the AMD MI300A, which
+leverage a hardware-unified memory space shared between CPUs and GPUs.
+
+                                          3
+As shown in [20], performance on discrete GPUs suffers a severe degrada-
+tion due to the overhead of page migrations: more than 65% of the time is
+spent updating GPU memory and copying data between host and device.
+Discrete GPUs are still present in the market and in the supercomputers of
+the TOP500 list (e.g., Leonardo, Mare Nostrum 5, LUMI), and HPC future
+hardware trends are not easy to predict.
+    In this work, we present SPUMA (Simulation Processing on Unified Mem-
+ory Accelerators), a portable version of OpenFOAM that targets modern
+heterogeneous hardware. Inspired by the Neko programming model [22],
+SPUMA supports many modern accelerator backends and does not rely on
+a single proprietary technology, as was the case in previous studies. The
+porting strategy described in this paper does not require a major refactor-
+ing of the framework, since only minor changes have been implemented in
+the core classes, reducing the maintainability issues, and it can be applied
+step-by-step to the entire software.
+    The paper is divided into 5 sections: in section 2 we briefly introduce
+OpenFOAM describing the critical aspects of the current architecture; in
+section 3 we present the programming model implemented in SPUMA, to-
+gether with inner implementation details, design aspects and portability; in
+section 4 we validate the software and present the performance of SPUMA,
+achieved in the pre-exascale supercomputers hosted in Europe (Leonardo and
+LUMI) running the DrivAer automotive benchmark. Finally, we draw the
+conclusions in section 5, together with future work directions.
+
+2. The OpenFOAM framework
+    OpenFOAM is a C++ numerical framework that facilitates the devel-
+opment and customization of solvers to perform simulations of fluid flow
+involving several possible physical phenomena.
+    With few exceptions, all solvers implemented in OpenFOAM are segre-
+gated, which means that every coupled problem (i.e., Navier-Stokes equa-
+tions) is turned into a sequence of decoupled problems (e.g., PISO, SIMPLE,
+PIMPLE). Each of them is discretized using the co-located finite volume
+method (FVM) over unstructured grids. The object-oriented programming
+features of C++ are exploited to develop a syntactical model of equation
+mimicking and algebra operations among scalar, vector, and tensor quanti-
+ties.
+
+
+                                     4
+   Space and time discretization are based on low-order (typically second-
+order) schemes, and a large set of preconditioners and iterative solvers for
+the solution of linear systems are available natively.
+   Finally, the OpenFOAM design is based on message passing parallelism
+(MPP) to implement the domain decomposition algorithm. MPP is inte-
+grated into the framework at a low level, providing high-level APIs that can
+be used without the need for any parallel-specific coding.
+
+2.1. Design aspects
+    OpenFOAM was designed in the 1990s, a period in which general-purpose
+accelerators did not yet exist and the amount of memory available was gener-
+ally low. OpenFOAM uses a lazy approach in the solution process of PDEs;
+if we do not consider the mesh and the solution fields, every quantity is al-
+located in heap memory on demand and destroyed as soon as it is no longer
+needed. Caching of is performed explicitly by the user and is possible only
+for a limited set of object types. For example, in the main time loop, the
+linear system and linear solver are created and destroyed at every time step
+for each scalar equation. Caching these objects as a whole is not allowed,
+although the user can cache the GAMG structure of the multigrid solver if
+specified. The process of requesting and releasing memory is governed by
+the operating system on CPUs (driver on GPUs) and not by the developer.
+This approach is inefficient on GPUs, as we show in section 4, but Open-
+FOAM does not provide more sophisticated memory allocation/deallocation
+strategies.
+    An additional important remark concerns the dependence of the Open-
+FOAM finite volume schemes and linear algebra solvers on a specific data
+structure represented by the classes fvMatrix and lduMatrix, addressed in
+[3] as LDUorderedCOO. These classes rely on an implicit degrees of freedom
+(DOF) map, which means that the mesh data structure reflects the spar-
+sity pattern of the matrix. This approach reduces the memory footprint of
+the algorithm, but reduces flexibility at the same time, allowing only for
+scalar problems to be solved. Consequently, the adoption of an alternative
+matrix data structure without an explicit conversion is impossible without
+radically changing the entire code. Although this is not the primary focus of
+the present paper, it is well known that several recent developments [23, 24]
+on matrix formats have focused on maximizing the performance on GPU
+accelerators and modern hardware in general.
+
+
+                                     5
+    Since all solvers, preconditioners and smoothers are native and rely on a
+specific data structure, designed for CPUs, we are able to exploit the runtime
+selection feature offered by the OpenFOAM framework to include new lin-
+ear solvers (e.g. algebraic multigrid) optimized for specific hardware. More
+details are provided in the next sub-section.
+    As mentioned earlier, OpenFOAM adopts a distributed approach to par-
+allelism: the computational mesh is decomposed into several subdomains
+during the setup phase, and each is assigned to a different parallel process
+during the simulation. All communication between processes is managed by
+OpenFOAM’s PStream library, which wraps API calls to whichever MPI im-
+plementation is available to the user, and is encapsulated into the high-level
+syntax of the framework. This abstraction layer hides all aspects related
+to parallelization and forces inter-process communication in OpenFOAM to
+be performed synchronously, favoring readability and maintainability over
+maximum performance, with the exception of sparse matrix–vector multipli-
+cation. Asynchronous communication overlapping with computational tasks
+is a promising avenue for improving OpenFOAM’s scalability, on both tradi-
+tional CPU-based architectures and accelerators, but would require substan-
+tial modifications to the code, not in line with the scope of this work.
+    On hybrid clusters, GPU-aware implementations of MPI are generally
+available. These can perform communication directly between GPUs, as long
+as pointers to GPU memory are provided, without requiring any modifica-
+tion to the API calls. This avoids costly data transfers to host memory. Our
+porting efforts rely on managed memory, a hybrid approach that mirrors allo-
+cations on both GPU and host memory. Further details on this are provided
+in section 3.3. Unfortunately, direct GPU-to-GPU communication requires
+pure GPU memory pointers, and while managed memory pointers can be
+passed to a GPU-aware MPI implementation without modifying the API
+calls, this triggers implicit transfers between GPU and host memory. These
+implicit transfers negatively affect the scalability of our code across multiple
+GPUs. One possible solution is to allocate buffers residing exclusively on
+GPU memory for MPI communication; however, we have not implemented
+this yet. All results presented in this paper are affected by these implicit
+memory transfers.
+
+
+
+
+                                       6
+3. Programming model
+    OpenFOAM uses C++’s object-oriented features to define a high-level
+syntax for describing operations and manipulations of fields. For example,
+operator overloading is used to define algebraic operations between fields,
+while matrices are built to represent the discrete counterpart of differen-
+tial operators. This syntax, or Domain Specific Language (DSL), allows for
+implementing custom solvers, boundary conditions, and additional function-
+alities with relative ease. One of the main reasons for OpenFOAM’s success
+and longevity is the versatility provided by its DSL. Another reason is the
+use of C++ itself, a standardized language with very broad support. This,
+along with the small number of third-party libraries required by OpenFOAM,
+has historically ensured its compatibility with a wide range of platforms: the
+most important prerequisite is a working C++ compiler.
+    For GPUs, a vendor-agnostic standardized language like C++ does not
+yet exist. In the last decade, several approaches have emerged for accel-
+erated GPU programming: proprietary languages such as CUDA [25], open
+programming languages such as OpenCL [26] and HIP [27], standard libraries
+such as stdpar for C++, compiler directive-based APIs such as OpenMP [28]
+and OpenACC [29], external libraries such as Kokkos [30], the Oxford Par-
+allel DSLs: OP2 [31] and OPS [32], OCCA [33] and Thrust [34]. Each one
+of these approaches has its advantages and drawbacks. They have vary-
+ing degrees of support for different GPU vendors (i.e., NVIDIA, AMD, and
+INTEL) and for the most used programming languages in computational sci-
+ence (i.e., C, C++, and Fortran), with none of them supporting all possible
+combinations of the above. CUDA, for example, ensures high performance
+on NVIDIA platforms but lacks support from other vendors. A library like
+Kokkos, which works as an abstraction layer between the software and the
+hardware, enables support for multiple platforms but lacks native Fortran
+support. Since abstraction layers of this kind require specific data types,
+they either force developers to adopt the same programming language (C++
+in the case of Kokkos) or to maintain a mixed-language source code, at con-
+siderably more effort. Also, tying core parts of a code to a third-party library
+brings additional risks, as the library maintainers may decide to stop sup-
+porting features crucial to the code.
+    When it comes to GPU development, no perfect solution exists. A com-
+promise adopted by Nek5000’s developers [22] for its GPU-porting is a sepa-
+ration between the high-level interface of the code, which can be maintained
+
+                                       7
+in a standardized language (Fortran 2008 in their case), and the low-level
+numerical backend, for which multiple implementations tailored to specific
+hardware can be implemented using the most efficient tool available for each
+one. This approach may be considered sustainable if it reduces as much as
+possible the size of the hardware-specific portions of the code. If one were to
+adopt a similar approach in OpenFOAM, the first observation to be made is
+that its high-level syntax can be left mostly untouched, since explicit loops
+are rare and mostly contained in overloaded operators for the Field and the
+GeometricField classes. However, implementing GPU-ready parallel versions
+of each of these low-level loops, for several different platforms, is a daunt-
+ing task that would severely increase the maintenance effort. Section 3.1
+presents a portable programming abstraction that reduces the number of
+hardware-specific kernels required by a full porting of OpenFOAM to GPU.
+
+3.1. Portable programming abstraction
+    OpenFOAM is based on a coarse-grained, distributed memory approach
+to parallelism: the computational domain is divided into a series of subdo-
+mains, and each one is assigned to a different instance of the entire solver.
+The various solver instances, or processes, communicate through a message
+passing paradigm at specific points in the solution process, but otherwise
+operate independently. This approach is effective on CPU-based distributed
+systems, where each process can run sequentially on a different CPU core.
+GPUs are inherently parallel devices, but they implement a shared-memory
+architecture more adapted to a fine-grained approach to parallelism. The
+message passing framework that OpenFOAM is based on can still be ex-
+ploited to divide the computational load over multiple GPUs, but two levels
+of parallelism are now required. To exploit the parallel nature of each GPU
+itself, algorithms that would run sequentially on a single CPU core should
+be adapted for parallel execution. This is a complex task since any loop
+where the result depends on the order of the operations cannot be trivially
+parallelized, often requiring the adoption of a different algorithm.
+    Another problem emerging from the parallelization of algorithms origi-
+nally developed for sequential execution is the presence of race conditions:
+different parallel threads may attempt to access the same memory location at
+the same time, creating undefined behavior. This is particularly relevant in
+OpenFOAM, where many algorithms loop over cell faces, accessing memory
+locations corresponding to each adjacent cell. Two threads may attempt to
+access the same cell at the same time, resulting in a race condition. This
+
+                                      8
+can be prevented using atomic operations wherever a race condition may oc-
+cur. Atomic operations are thread-safe implementations of basic operations
+that check whether a memory location is in use before accessing it, with
+some additional overhead. The alternative to atomic operations is the adop-
+tion of different algorithms and data structures that avoid the occurrence of
+race conditions in the first place. In OpenFOAM, this might mean the use
+of nested loops over the faces of each cell instead of a simple loop over all
+faces, as explored in [35], and the adoption of a different data structure for
+matrices (e.g., CSR). This approach, while avoiding the overhead of atomic
+operations, would require an in-depth refactoring, while this work aims to
+explore the performance gains that can be achieved by porting OpenFOAM
+to GPUs without significantly altering its overall structure.
+    To investigate whether OpenFOAM can be ported effectively to GPU
+without radical refactoring, Cineca started working on a proof-of-concept
+reimplementation of some of OpenFOAM’s core functionalities named zepto-
+FOAM [36]. In zeptoFOAM, each parallelizable loop was replaced with a
+custom-made GPU-executable kernel, while keeping the overall data struc-
+ture of OpenFOAM. This showed that considerable performance gains can
+indeed be achieved without a radical refactoring, thanks, in no small part, to
+the advancements made in recent years by hardware vendors in optimizing
+atomic operations on GPUs. It also showed that writing a different kernel
+for each loop (and repeating the process for every target hardware) would
+be a time-consuming, error-prone, and tedious process. Applying the same
+approach to the entirety of OpenFOAM would be impractical.
+    The more efficient approach used in SPUMA was developed observing
+that, while a wide variety of parallelizable algorithms appear throughout
+OpenFOAM, they can broadly be divided into three categories:
+  1. for-loop: the repetition of a block of code N times on N different por-
+     tions of data (e.g., any algebraic operation between two arrays that is
+     performed for each of their elements).
+  2. reduction summation: an algorithm that operates on one or more arrays
+     to produce a single result as the sum of contributions from each of their
+     elements (e.g., the scalar product returns the sum of products between
+     all the components of two arrays).
+  3. reduction comparison: an algorithm that operates on one array to pro-
+     duce a single result by applying a comparison operation to each of its
+     elements (e.g., min/max functions that return the minimum or maxi-
+
+                                      9
+           mum value of an array).
+     It is possible to define an abstract class, named executor, that contains in-
+     terfaces for these three categories of parallelizable algorithms, leaving the
+     operation to be performed N times in parallel as a yet-to-be-defined lambda
+     function (see listing 1). The executor itself is a template class that, using
+     the Curiously Recurring Template Pattern (CRTP) [37], provides a static
+     interface and accepts one of its derived classes as a template argument. The
+     derived classes of the executor contain hardware-optimized kernels that im-
+     plement the three categories of parallelizable algorithms defined above. In
+     this way, the amount of hardware-specific code is limited to three kernels in
+     these derived classes, while the rest of the code can call the relevant parallel
+     algorithms through the hardware-agnostic interface provided by the parent
+     executor class. The user can then select the desired backend at compile-time.
+1      namespace Foam
+2      {
+3        template < typename T >
+4        class executor
+5        {
+6          public :
+7          executor () = default ;
+8          ~ executor () = default ;
+9
+
+10           // No copy constructor
+11           executor ( executor <T > & other ) = delete ;
+12
+13           template < typename F >
+14           void parallelFor ( F & lambda , const label & size )
+15           {
+16              ( static_cast < T * >( this ) ) -> _backendFor ( lambda , size ) ;
+17           };
+18
+19          template < typename F , typename resultT >
+20          void reductionSum ( F & lambda , resultT * result , const
+         label & size )
+21          {
+22             ( static_cast < T * >( this ) ) -> _ b ac k e n d R e d u c t i o n S u m ( lambda ,
+          result , size ) ;
+23          };
+24
+25          template < typename F , typename Op , typename resultT >
+26          void reductionCompare ( F & lambda , Op & op , resultT * result
+         , const label & size )
+
+
+                                                  10
+27           {
+28             ( static_cast < T * >( this ) ) -> _ b a c k e n d R e d u c t i o n C o m p a r e (
+         lambda , op , result , size ) ;
+29          };
+30        }
+31
+32        ...
+33
+34        class cudaExecutor
+35        :
+36        public executor < cudaExecutor >
+37        {
+38          public :
+39          template < typename F >
+40          void _backendFor ( F & lambda , const label & size ) ;
+41
+42          template < typename F , typename resultT >
+43          void _ b a c k en d R e d u c t i o n S u m ( F & lambda , resultT * const
+         __restrict__ result , const label & size ) ;
+44
+45           template < typename F , typename Op , typename resultT >
+46           void _ b a c k e n d R e d u c t i o n C o m p a r e ( F & lambda , Op & op ,
+         resultT * const __restrict__ result , const label & size ) ;
+47        };
+48
+
+                 Listing 1: Application of the CRT pattern to the executor class.
+
+         Once this executor infrastructure is set up, the porting of OpenFOAM
+     to accelerators can be realized progressively by looking for portions of code
+     that can be parallelized and wrapping them in a lambda function, which
+     is then passed to the parallel executor corresponding to its category (e.g.
+     parallelFor ). As an example, listing 2 shows an application of this concept
+     to the mag function.
+1         template < class Type >
+2         void mag
+3         (
+4         Field < typename typeOfMag < Type >:: type >& result ,
+5         const UList < Type >& f1
+6         )
+7         {
+8           typedef typename typeOfMag < Type >:: type resultType ;
+9           if ( result . usePool () && f1 . usePool () )
+10          {
+11            /* Check fields have same size */
+
+
+                                                     11
+12                checkFields ( result , f1 , " f1 = mag ( f2 ) " ) ;
+13                auto rp = result . begin () ;
+14                auto f1p = f1 . cbegin () ;
+15                auto Lambda = [=]( label i ) { rp [ i ] = mag ( f1p [ i ]) ;};
+16                foamExecutor exec ;
+17                exec . parallelFor ( Lambda , result . size () ) ;
+18            }
+19        }
+20
+
+                         Listing 2: Porting to GPU of the mag function.
+
+
+     3.2. Memory pool
+         An efficient memory management on NUMA and GPU architectures is
+     crucial when the amount of memory is limited. Memory pools are algorithms
+     that rely on pre-allocated blocks of memory to efficiently manage dynamic
+     memory allocation. Pools avoid memory fragmentation and increase perfor-
+     mance by reusing the allocated memory [38, 20].
+         As we reported in section 2, OpenFOAM uses a lot of temporary arrays
+     that require allocation and deallocation in a short period of time: memory
+     pools are a valid tool to reduce the overhead associated with these opera-
+     tions. The impact of memory pools is further examined in Section 4.3, where
+     different allocation strategies are compared.
+         We defined a semi-automatic policy to determine which arrays are allo-
+     cated in the pool: every Field object, or instance of a class derived from
+     Field, is automatically allocated in the pool, while for List objects this
+     must be specified manually. This strategy avoids cluttering the memory
+     pool with small objects that do not participate in GPU-accelerated compu-
+     tations. Since memory allocation mechanisms differ across hardware vendors,
+     we developed a small interface that exposes a few APIs to several hardware-
+     specific backends. On top of this interface, we implemented three algorithms
+     to orchestrate the allocation and deallocation of several memory blocks: the
+     dummy pool, the fixed-size pool, and the dynamic-size pool.
+         The dummy pool, useful for debugging and profiling, allocates resources
+     in a standard way, using the vendor APIs. The fixed-size pool is a slightly
+     more sophisticated algorithm, where a single block of constant size and
+     large enough to contain all the fields used during the simulation is allocated
+     through the vendor APIs. Whenever the program asks for a new memory
+     space, the pool manager checks if the required amount of memory is avail-
+     able. If the answer is positive, no allocation is performed, but a pointer to
+
+                                              12
+Figure 1: Fixed-size pool: one contiguous memory block of fixed size is divided in many
+sub-blocks; allocation and deallocation of a new memory space involves only pointer han-
+dling.
+
+
+a position in the pool is stored in a list and returned. At the same time,
+the available size is reduced accordingly. If such an amount of memory is
+not available, a fatal error stops the simulation. When a memory space is
+no longer required, the pool manager does not perform any deallocation, it
+simply deletes the pointer from the list and increases the amount of available
+space. This mechanism is visually represented in Figure 1.
+    As a third option, more complicated pooling strategies to manage dynamic-
+size pools are contained in the Umpire library. Dynamic-size pools do not
+require evaluating the maximum memory needed for the simulation; instead,
+only an estimate is enough. In this work, the only original contribution re-
+garding Umpire is the development of an interface between SPUMA and this
+third-party library. We refer to [38] for more details on the implementation
+side.
+
+3.3. Unified memory
+    Unified memory (or managed memory) is a vendor technology that allows
+applications to allocate data that can be accessed or modified from code
+running on either CPUs or GPUs. When the application is accessing data
+allocated on managed memory, the driver and/or the hardware take care of
+migrating the missing memory pages to the memory of the accessing device.
+
+
+                                          13
+    If unified memory is combined with a pool strategy, allocation and data
+migration are completely transparent to the developer, considerably reducing
+the effort spent in the porting process. The approach described in section
+3.1 owes its efficiency to the fact that the developer can offload to the GPU
+different portions of the code incrementally, without caring about explicit
+memory management. Since the data can be moved from CPUs to GPUs
+automatically, the developer can focus only on the verification of the results
+once a new algorithm is ported to the accelerator.
+    The porting to GPUs is completed as soon as data processed by GPUs
+are not moved back and forth during the simulation. At the end of this
+process, only a small amount of data is copied from GPU to CPU, e.g.,
+scalar parameters that are printed on screen or used to determine whether
+to proceed or not in the simulation workflow. Intensive data movement only
+remains present at the beginning of the simulation due to the offloading of
+mesh quantities and solution fields, read by CPUs from disk, and other I/O
+operations.
+
+3.4. External solvers: amgx4foam
+    The development of GPU-specific linear algebra features (e.g., precondi-
+tioners, smoothers, and multigrid algorithms like AMGs) can be seen as a
+further step in the GPU porting strategy presented in this work. However,
+such algorithms are necessary to solve CFD problems, and the absence of
+an efficient implementation complicates the evaluation of the actual benefits
+of accelerating the numerical solution of the Navier-Stokes equations with
+GPUs.
+    One of the solutions presented is linking SPUMA with third-party li-
+braries implementing state-of-the-art linear solvers on GPUs. In particular,
+NVIDIA maintains a vendor-optimized library targeting distributed algebraic
+multigrid algorithms (among other linear preconditioners and solvers) [39].
+This library, called AmgX, can be easily plugged into SPUMA by exploit-
+ing the runtime selection features offered by the OpenFOAM framework, as
+highlighted in section 2.
+    A side product of this work is a new implementation of amgx4foam, which
+is an external library that extends the number of linear solvers and precon-
+ditioners that are natively ported to GPUs in SPUMA. This library is a
+refactoring of previous developments, described in [3, 5, 6]. Contrary to
+the hybrid approaches described in these studies, in this case, the matrices
+
+
+                                     14
+already reside in the GPU memory and no offloading from CPUs to accelera-
+tors is performed. Therefore, only a conversion from the OpenFOAM native
+format to the CSR format is now required. The conversion is implemented
+using the same strategy proposed in [5, 6], based on a map computed by the
+Radix sort algorithm applied to the OpenFOAM arrays representing the spar-
+sity pattern of the matrix. The same methodology can be applied to other
+external linear algebra libraries such as HYPRE [40], PETSc [41], Ginkgo
+[42], rocALUTION [43], Paralution [44], BootCMatchG ([45]), Chronos [46],
+SParSH-AMG [47]—all implementing a GPU-accelerated algebraic multigrid
+linear solver such as HYPRE’s BoomerAMG and PETSc’s GAMG—to ex-
+tend the list of GPU-ready linear solvers available in SPUMA.
+
+4. Performance evaluation
+4.1. Experimental setup
+    The numerical experiments presented in this section have been conducted
+with SPUMA and OpenFOAM-v2412 on Leonardo and LUMI, two European
+pre-exascale supercomputers that respectively host NVIDIA A100 and AMD
+MI250X GPU cards. The hardware characteristics of the two clusters are
+reported in Tables 1 and 2. As reported in Table 2 AMD MI250X GPU cards
+contain two Graphics Compute Dies (GCDs), each functioning as a discrete
+GPU. In the remainder of the paper, references to AMD GPUs pertain to
+the individual GCDs. The software stacks are reported in Table 3.
+    Validation, profiling, and performance tests have been performed using
+the DrivAer industrial test case, a popular automotive benchmark described
+in [48]. The vehicle has been simulated in two configurations, the fastback
+geometry and the open-closed cooling version (see Figure 2). Table 4 reports
+the acronyms used in the paper associated with the different meshes and
+configurations used in the simulations. The complete setup of the two test
+cases is included in references [49] and [50], associated with the fastback
+version and the open-closed cooling version respectively. In both cases, the
+original problem was simplified by adopting static wheels and static ground.
+    Throughout the paper, CPU-only runs were performed in the CPU cluster
+partition (i.e. Leonardo-DCGP or LUMI-C) while GPU runs were executed
+in the GPU cluster partition (i.e. Leonardo-Booster or LUMI-G).
+
+
+
+
+                                    15
+                   (a)                                             (b)
+
+    Figure 2: DrivAer model in the notchback (a) and fastback (b) configuration.
+
+Partition/spec                        Booster                               DCGP
+                        Atos BullSequana X2135 "Da Vinci"            Atos BullSequana X2140
+Model
+                                single-node GPU blade                 three-node CPU blade
+Nodes                         3456 single socket 32 cores           1536 dual socket 56 cores
+                                  Intel Ice Lake CPU               Intel Sapphire Rapids CPU
+Processors                  1 x Intel Xeon Platinum 8358,       2 x Intel Xeon Platinum 8480+,
+                                 2.60GHz TDP 250W                     2.00 GHz TDP 350W
+                       4 x NVIDIA A100 DaVinci GPUs/node
+Accelerators                                                                     -
+                   64GB HBM2e (1640 GB/s) NVLink 3.0 (200GB/s)
+Cores                                32 cores/node                        112 cores/node
+RAM                        512 (8x64) GB DDR4 3200 MHz         512 (16 x 32) GB DDR5 4800 MHz
+Peak performance                    306.31 PFlop/s                         9.43 PFlop/s
+Internal network           2 x dual port HDR100 per node          single port HDR100 per node
+
+                     Table 1: Leonardo hardware characteristics.
+
+Partition/spec                      LUMI-G                               LUMI-C
+Nodes                      2978 single socket 64 cores             2048 dual socket 64 cores
+                     1 x AMD EPYC 7A53 CPU (Trento),         2 x AMD EPYC 7763 CPU (Milan),
+Processors
+                                     3.5GHz                     2.45 GHz base, 3.5 GHz boost
+                            4 x AMD MI250X GPUs
+Accelerators           2nd Gen AMD CDNA architecture                           -
+                    2 x 64GB HBM2e (3200 GB/s) per GPU
+Cores                             64 cores/node                         128 cores/node
+RAM                           512 (8x64) GB DDR4                 256 (8 x 32) GB (or higher)
+Peak performance                 531.51 PFlop/s                          7.63 PFlop/s
+Internal network                   1 x 200 GB/s HPE Cray Slingshot-11 interconnect
+
+                         Table 2: LUMI hardware characteristics.
+
+
+
+
+                                           16
+                    Cluster                 Package                   Version
+                                             CUDA                       12.1
+                  Leonardo               NVCC Compiler                 23.11
+             (Intel + NVIDIA)              OpenMPI                     4.1.6
+                                             AmgX                        2.5
+                                      HIP Compiler (ROCm)              6.0.3
+                LUMI (AMD)             AMD clang Compiler              17.0.0
+                                          Cray-MPICH                   8.1.29
+                                 Table 3: Software stack.
+
+      Name                     Configuration                   # of Cells       # of Faces
+   DrivAer22M                     fastback                    22.555.718         68.559.955
+ occDrivAer65M          open-closed cooling notching          65.334.765        203.271.868
+ occDrivAer120M         open-closed cooling notching          120.899.906       374.098.306
+ occDrivAer235M         open-closed cooling notching          235.741.179       726.263.835
+Table 4: DrivAer configurations: DrivAer22M is taken from [49] while occDrivAer config-
+urations are taken from [50].
+
+
+4.2. Validation results
+    An important requirement for SPUMA is the ability to replicate the re-
+sults of its CPU reference, OpenFOAM-v2412. The RANS DrivAer22M test
+case was adopted to validate the results, using the setup reported in Ap-
+pendix A. Simulations were run with SPUMA and OpenFOAM-v2412 for
+100 SIMPLE iterations, starting from the flow field at Time=2000 obtained
+with OpenFOAM-v2412.
+
+                                                Cd               Cl
+                                        Leonardo LUMI Leonardo LUMI
+  OpenFOAM-v2412 (GAMG)                  0.28498 0.28498 0.01816 0.01817
+      SPUMA (GAMG)                       0.28498 0.28498 0.01816 0.01816
+      SPUMA (AMGX)                       0.28498    -    0.01816    -
+   OpenFOAM-v2412 (PCG)                  0.28498 0.28498 0.01817 0.01817
+       SPUMA (PCG)                       0.28498 0.28498 0.01817 0.01817
+Table 5: DrivAer22M. Mean drag and lift coefficients using different solvers for the pressure
+equation. The average procedure is performed in the interval [Ti = 2000, Tf = 2100].
+
+
+
+                                             17
+    A comparison between mean Cd and Cl obtained with different pressure
+solvers is presented in Table 5, showing good agreement between SPUMA
+and OpenFOAM-v2412. Good agreement is also evident from the visual
+comparison of the flow fields. The velocity, pressure and eddy viscosity fields
+on the symmetry plane of the car after T = 2100 time steps are shown in
+Figure 3.
+
+
+
+
+              (a) U-SPUMA                             (b) U-OpenFOAM-v2412
+
+
+
+
+              (c) p-SPUMA                             (d) p-OpenFOAM-v2412
+
+
+
+
+         (e) eddy viscosity-SPUMA                (f) eddy viscosity-OpenFOAM-v2412
+
+Figure 3: DrivAer22M. Comparison of velocity field (top), pressure field (middle) and
+eddy viscosity (bottom) at T=2100 between SPUMA and OpenFOAM-v2412 with PCG
+as pressure solver.
+
+    Another set of simulations was performed analyzing the RANS occDri-
+vAer65M test case with OpenFOAM-v2412 (800 cores) and SPUMA (8 GPUs),
+running the case in parallel up to 2000 iterations. The last 1500 pseudo-time
+iteration window was used to evaluate the mean force coefficients. The drag
+
+
+                                         18
+                   (a)                                         (b)
+
+        Figure 4: occDrivAer65M. Drag (a) and lift (b) coefficient comparison
+
+                                             Cd              Cl
+                                     Leonardo LUMI Leonardo LUMI
+  OpenFOAM-v2412 (GAMG)               0.27847 0.28017 0.07793 0.07822
+      SPUMA (GAMG)                    0.28031 0.28167 0.07812 0.07881
+Table 6: occDrivAer65M. Mean drag and lift coefficients using different hardware. The
+average procedure is performed in the interval [Ti = 500, Tf = 2000]
+
+
+and lift coefficients are plotted as a function of time in Figure 4, while the
+average values are shown in Table 6. The relative difference is less than 1%
+for both the drag and lift coefficients. This small discrepancy is due to the
+absence of a stationary solution and a strong dependence of the solution on
+the error propagation. Throughout hundreds of iterations, the time history
+of mean force coefficients diverges, showing a chaotic nature, see Figure 4.
+Since floating point algebra is not associative and distributive up to machine
+precision, results can be slightly influenced by the order in which operations
+are performed. These small perturbations are amplified in the wake and in
+the underside regions of the car, affecting the force coefficients. Any change
+to the case setup, such as a different domain partitioning or compiler opti-
+mization flags, will produce different results to some extent. On GPUs, the
+order in which parallel operations are performed is random, further reducing
+reproducibility.
+
+
+
+
+                                         19
+4.3. Profiling
+    A profiling of the application’s low-level routines and memory utilization
+is carried out using the CUDA backend, both in serial and in parallel (2
+GPUs). In Table 7 we report the percentage time breakdown of the CUDA
+kernels and memory operations relative to the total CUDA context time
+spent in five SIMPLE iterations of the DrivAer22M test case (from itera-
+tion 2 to iteration 6, ignoring the first iteration). Approximately 83% of the
+time is spent in kernel execution (i.e. reduction and parallel_for ), while the
+remaining part is left to memory operations (i.e. memset and host-device
+memcopy). Additional time percentages are provided for memcopy opera-
+tions and parallel_for kernels. For the latter, all computationally intensive
+kernels—primarily Sparse Matrix-Vector Multiplications (SpMVM) and gra-
+dient evaluations—are included, except those contributing less than 0.1%
+each. Among memcopy operations, the most significant cost is the device-
+to-device transfer, which accounts for approximately 53% of the total time.
+ Operation     Pool Type    Time [%]   Total Time [ms]   Count   Average [µs]   Median [µs]   Total size    Average    Median
+ memset          dummy        28.0%          3757         6526     575.652        1.729       66.34 GiB    10.41 MiB     232 B
+ unified H2D     dummy         0.0          3.044         1207      2.521         2.272       12.13 MiB    10.29 KiB   4.00 KiB
+ unified D2H     dummy         0.0          2.508         1205      2.081         1.728       12.13 MiB    10,31 KiB   4,00 KiB
+ H2D             dummy         0.0          85.081        4244     20.047         4.640        49.95 KiB      12 B        8B
+ D2H             dummy         0.0          10.907        3156      3.455         3.264        24.66 KiB       8B         8B
+ D2D             dummy         71.0          9455         3602      2625         185.807      230.75 GiB   65.60 MiB   2.72 MiB
+ memset         fixedSize      11.0         56.411        6526      8.644         1.696       66.34 GiB    10.41 MiB     232 B
+ unified H2D    fixedSize      0.0          2.764         1101      2.510         2.335       10.84 MiB    10.08 KiB   4.00 KiB
+ unified D2H    fixedSize      0.0          2.513         1300      1.932         1.727       10.84 MiB     8.54 KiB   4.00 KiB
+ H2D            fixedSize      8.0          40.846        4244      9.624         4.032        49.95 KiB      12 B        8B
+ D2H            fixedSize      2.0          10.603        3156      3.359         3.264        24.66 KiB       8B         8B
+ D2D            fixedSize      77.0        387.542        3602     107.590        8.704       230.75 GiB   65.60 MiB   2.72 MiB
+
+
+Table 8: Memory transfer statistics for five iterations (Tf − Ti , Tf = 6, Ti = 1) of
+simpleFoam, running the DrivAer22M test case with SPUMA using 1 GPU. Both dummy
+and fixedSize memory pools are tested.
+
+
+
+
+                                                            20
+                     Task            Time %   Item                                         Time %
+                                              SpMVM (Amul + Tmul)                           21.79
+                                              gaussGrad::gradf                              15.06
+                                              cellLimitedGrad                               13.94
+                     parallel for     79.27
+                                              aDILUPreconditioner                            9.07
+                                              multiply                                       5.16
+                                              surfaceInterpolationScheme::dotInterpolate     4.05
+                                              -=                                             3.26
+                                              surfaceIntegrate                               3.22
+                                              /=                                             2.84
+                                              PBiCG::solve                                   2.13
+                                              +=                                             2.10
+                                              RichardsonSmoother::smooth                     1.88
+                                              subtract                                       1.23
+                                              lduMatrix::sumA                                1.06
+                                              lduMatrix::negSumDiag                         1.04
+                                              lduMatrix::H + lduMatrix::H1                  0.83
+                                              fvPatch::patchInternalField                    0.82
+                                              add                                           0.80
+                                              Field::negate                                  0.66
+                                              GAMGSolver::scale                             0.64
+                                              divide                                        0.55
+                                              GAMGAgglomeration::restrictField               0.55
+                                              lduMatrix::sumMagOffDiag                       0.48
+                                              GAMGSolver::intefaceInternalField              0.46
+                                              *=                                             0.42
+                                              component                                     0.41
+                                              Field::replace                                 0.40
+                                              T                                              0.40
+                                              dev2                                          0.39
+                                              linearUpwind                                   0.38
+                                              lduInterfaceField::addToInternalField          0.32
+                                              GAMGSolver::prolongField                       0.32
+                                              GAMGSolver::agglomerateMatrix                  0.30
+                                              mag                                            0.27
+                                              max                                            0.25
+                                              symm                                           0.24
+                                              devTwoSymm                                    0.23
+                                              min                                            0.23
+                                              dot                                            0.22
+                                              GAMGSolver::Vcycle                              0.2
+                                              pos0                                           0.18
+                                              dotdot                                         0.17
+                                              outer                                          0.14
+                                              fvMatrix::setValuesFromList                    0.14
+                                              sqr                                            0.14
+                                              sqrt                                          0.11
+                                              snGradScheme::snGrad                           0.10
+                                              lduMatrix::faceH                               0.10
+                                              other (< 0.1% each)                            0.27
+                     reduction        4.18
+                     custom memset    9.88
+                                              D2D                                           52.70
+                                              H2D                                           18.62
+                                              D2H                                           15.44
+                     memory ops       6.67
+                                              memset                                         11
+                                              unified H2D                                   1.24
+                                              unified D2H                                     1
+
+
+Table 7: Percentage time breakdown of the CUDA kernel computation and memory op-
+erations relative to the total CUDA context time. This run is performed on Leonardo,
+using the DrivAer22M test case for five iterations (Tf − Ti , Tf = 6, Ti = 1) with 2 GPUs,
+GAMG as pressure solver (coarsestSolver=DIC+PCG) and the fixedSize memory pool.
+
+
+
+
+                                                       21
+ API                     Pool Type    Time [%]   Total Time [ms]   Count   Average [µs]   Median [µs]   Min [µs]   Max [µs]
+ cudaDeviceSynchronize     dummy        72.8%         54542        53259      1024          8.218        1.584      326289
+ cudaMemcpy                dummy        12.7%          9536         6758      1411          14.144       9.888      31060
+ cudaFree                  dummy        8.8%           6574        27192     241.761        9.962        5.464      13300
+ cudaMemset                dummy        5.1%           3812         6526     584.154        10.041       8.006      31982
+ cudaMallocManaged         dummy        0.3%         233.885       27192      8.601         6.529        1.499     367.717
+ cudaLaunchKernel          dummy        0.2%         164.042       53259      3.080         2.756        2.266      35.659
+ cudaMemcpyAsync           dummy        0.0%          28.521        4244      6.720         5.876        4.391      24.201
+ cudaDeviceSynchronize    fixedSize     92.0%          8403        53259     157.784        7.788        1.566      112744
+ cudaMemcpy               fixedSize     5.0%         460.657        6758     68.164         13.144       9.437     859.092
+ cudaLaunchKernel         fixedSize     1.6%         144.224       53259      2.708         2.550        2.278     241.593
+ cudaMemset               fixedSize     1.2%         106.062        6526     16.252         9.304        8.094     383.221
+ cudaMemcpyAsync          fixedSize     0.3%          24.014        4244      5.658         5.203        4.179      41.653
+
+
+Table 9: CUDA API statistics for five iterations (Tf − Ti , Tf = 6, Ti = 1) of simpleFoam,
+running the DrivAer22M test case with SPUMA using 1 GPU. Both dummy and fixedSize
+memory pools are tested. Since every kernel invocation in SPUMA is followed by a call to
+cudaDeviceSynchronize, this API collects the time spent in the kernel execution and the
+overhead associated to synchronization.
+
+    Memory operations are further analyzed from a statistical point of view
+in Tables 8 and 9, using one GPU and the fixedSize and dummy memory
+pools. The analysis shows the dramatic impact of adopting the memory pool
+in reducting the time-to-solution: the cost associated with memsets, device-
+to-device copies and kernel execution (wrapped into cudaDeviceSynchronize)
+is reduced by one order of magnitude or more, due to the less fragmented
+memory strongly reducing non-contiguous memory accesses. The overhead
+of memory copies from host to device and vice versa is only slightly re-
+duced. The memory pool also reduces the cost associated with allocation
+and deallocation of objects by removing tens of thousands of invocations to
+cudaMallocManaged and cudaFree, as shown in Table 9.
+
+                Case                             no pool dummy                     fixedSize Umpire
+        DrivAer22M-200 Cores                     154.43 s 145.18 s                  144.64 s 154.37 s
+        DrivAer22M-400 Cores                      64.29 s 62.40 s                    61.25 s 63.97 s
+         DrivAer22M-1 GPU                            -    822.68 s                  141.40 s 140.63 s
+         DrivAer22M-2 GPU                            -    431.81 s                   77.14 s 77.55 s
+Table 10: Execution time spent in 100 iterations starting from T=10 with 3 different mem-
+ory pools (implemented in SPUMA) and without a memory pool (OpenFOAM-v2412).
+
+   The advantage with the memory pool is also highlighted by the results of
+Table 10, which reports the speed-up of SPUMA compared to OpenFOAM-
+v2412 using three different memory pool strategies. The speed-up is not
+limited to GPUs, where the performance gain is remarkable (about 4X) us-
+ing the fixedSize or the Umpire memory pool, but also CPU simulations
+
+                                                           22
+Figure 5: Coefficient of equivalence (COE) breakdown for a simpleFoam run using SPUMA
+on 2 GPUs and OpenFOAM-v2412 on 400 CPU cores. The GAMG solver is used for the
+pressure equation, with the PCG solver and DIC preconditioner for the coarsest level. The
+simulation is performed on the Leonardo HPC cluster using the DrivAer22M test case.
+
+
+show a reduction in the time-to-solution. A third-party library like Umpire,
+implementing a more sophisticated dynamic pool, is not providing any per-
+formance improvement compared to the fixedSize memory pool developed by
+the authors.
+     To compare performances between GPU and CPU runs, we used a Coef-
+ficient Of Equivalence (COE) defined as the ratio between the time of a CPU
+run multiplied by the number of cores and the time of a GPU run multiplied
+by the number of GPUs, as shown in equation 1.
+                                          Tcpu ∗ Ncores
+                                COE =                                                (1)
+                                          Tgpu ∗ Ngpus
+
+Figure 5 shows values of the COE obtained over 100 SIMPLE iterations
+starting from T = 1500, for six different main parts of the SIMPLE algorithm
+(e.g. assembly of the momentum equations). The plot is not uniform: a
+
+                                           23
+peak of 180 is achieved in the solution of the momentum equations and
+in the assembly process of the pressure linear system while a lower value
+of about 140 is obtained in the rhs evaluation of the momentum equations
+characterized by the gradient computation, a kernel containing several atomic
+operations. However, the lowest value, less than 100, is achieved in the
+pressure solution using the GAMG solver.
+    Effective GPU parallelization of the GAMG solver is not a trivial task,
+it depends on the coarsening algorithm and on the type of smoother. In
+this work, we implemented two parallel smoothers running completely on
+GPUs, namely Richardson (or weighted Jacobi) and two-stage Gauss-Seidel,
+as described in [51], but the coarsening algorithm has not been modified.
+The effect of changing the smoother only at the coarse level or in all levels
+of the hierarchy is reported in Table 11. The fastest solution is obtained
+using Richardson in all levels and diagonal at the coarsest one. Using a more
+effective CPU preconditioner as DIC, which involves data transfer, does not
+reduce the walltime. An extensive analysis on this topic is left to a future
+work.
+                                                    Coarse level preconditioner
+                                                      DIC          diagonal
+               Richardson (damped Jacobi)           122.59 s       115.76 s
+ Smoother
+                  two-stage-Gauss-Seidel            132.02 s        123.9 s
+Table 11: Walltimes for 100 SIMPLE iterations of the DrivAer22M test case, using different
+smoothers and coarse level preconditioners in the GAMG solver for the pressure equation.
+
+
+
+4.4. Scalability test
+    To assess parallel performance, both weak and strong scalability tests
+were performed on the occDrivAer benchmark [50] with OpenFOAM’s hier-
+archical decomposition method. Strong scaling tests were performed on the
+smallest mesh, the 65M case, while weak scaling tests were performed for all
+three meshes reported in Table 4. Because the maximum number of cores per
+node differs between the CPU partitions of Leonardo and LUMI (see Tables
+1 and 2), all simulations were run with 100 cores per node on both clusters.
+This choice is slightly below the maximum core count for both clusters but
+remains close to it. Under-subscribing these nodes—characterized by large
+caches and high core counts—is common practice, as it helps absorb back-
+ground system tasks and housekeeping without degrading job performance.
+
+                                           24
+Thus, using one hundred cores represents a good compromise between con-
+sistency across clusters, smooth execution, and divisibility for obtaining a
+regular domain decomposition (e.g. hierarchical).
+
+
+
+
+                                          (a)
+
+
+
+
+                                          (b)
+
+Figure 6: Strong and weak scaling performances of SPUMA, with AMGX (Leonardo only)
+and GAMG solvers for pressure, compared with OpenFOAM-v2412 on Leonardo (a) and
+LUMI (b). Speedup is measured relative to the smallest decomposition. The time reported
+is that required by 100 SIMPLE iterations using the occDrivAer test case.
+
+   Figure 6 shows weak and strong scaling performances (both speed-up and
+computational time) of the whole solver, while tables 12, 13, 14 and 15 offer
+a more detailed breakdown of the time spent in each section of the solver.
+Figure 7 shows the speed-up of the occDrivAer65M and occDrivAer235M
+cases relative to a base case run with OpenFOAM-v2412 on 200 cores (two
+nodes) of Leonardo’s data centric partition.
+   Regarding the strong scalability, the curve is the same for both Leonardo
+and LUMI using the GAMG solver. Efficiency is still good at four GPUs,
+
+
+                                          25
+but it starts to drop at 8 GPUs reaching a value of about 65%. Switching to
+AmgX as pressure solver (available on Leonardo only), the efficiency increases
+up to 80% at 8 GPUs due to the aggressive coarsening feature not available
+in the built-in GAMG solver.
+    Since AmgX is a pure algebraic multigrid solver and the matrix coeffi-
+cients are changing from one time step to the other in the SIMPLE loop, the
+coarse grids of the multigrid hierarchy cannot be cached (as GAMG does)
+and need to be recomputed every time. This justifies the slower time of
+the pressure solver at 2 GPUs with respect to GAMG (2.5 times slower).
+However, the better scalability properties of AmgX allow for a faster wall
+time at 8 GPUs, demonstrating that GAMG still has unrealized potential.
+The reason for this behavior is that the GAMG solver, with default settings,
+generates numerous multigrid levels, many of which contain too few cells
+to effectively utilize the GPU and to overlap communication and computa-
+tion. By contrast, AmgX’s aggressive coarsening generates far fewer levels
+and automatically switches to CPU when the number of cells becomes too
+low. Improving the scalability of the GAMG solver and identifying optimal
+default settings are left to a future work.
+    The performances of OpenFOAM-v2412 on CPU, computed to get a ref-
+erence for GPU simulations, are in line with the results shown in [52]: using
+few cores (i.e. 400) OpenFOAM-v2412 is slightly slower on LUMI with re-
+spect to Leonardo but it scales better and superlinearly, confirming that
+AMD CPUs behave better when the load per core is lower.
+                          SPUMA                  SPUMA
+                                                                  OpenFOAM-v2412
+                          GAMG                    AmgX
+                          # GPUs                 # GPUs                   # CPUs
+                      4      8     20        4       8    20       400      800   1600
+ # cells           65.3 M 121 M  236 M    65.3 M 121 M 236 M     65.3 M    121 M 236 M
+ # cells/process   16.3 M 15.1 M 11.8 M   16.3 M 15.1 M 11.8 M    163 k    151 k  147 k
+ T110-T10 [s]      172.41 169.79 162.79   187.13 169.47 150.65   378.85    391.6 469.31
+ SIMPLE loop [s]    1.748  1.735  1.696    1.894   1.721 1.530    3.844    3.994  4.792
+ U assembly [s]     0.377  0.339  0.269    0.375   0.337 0.269    0.460    0.413  0.439
+ U predictor [s]    0.022  0.019  0.015    0.022   0.019 0.015    0.034    0.029  0.023
+ U solve [s]        0.564  0.565  0.463    0.547   0.519 0.458    1.910    1.990  2.106
+ P assembly [s]     0.040  0.034  0.030    0.039   0.033 0.030    0.062    0.057  0.056
+ P solve [s]        0.124  0.253  0.475    0.304   0.302 0.317    0.355    0.527  1.148
+ Turbulence [s]     0.491  0.413  0.349    0.482   0.404 0.350    0.816    0.777  0.810
+
+Table 12: Detailed section breakdown of weak scaling performances of SPUMA, with
+AMGX and GAMG solver for pressure, compared with OpenFOAM-v2412, on Leonardo
+HPC system using the occDrivAer test case.
+
+
+
+                                          26
+                            SPUMA                  SPUMA
+                                                                    OpenFOAM-v2412
+                            GAMG                    AmgX
+                            # GPUs                 # GPUs                   # CPUs
+                      2        4      8        2       4      8      200      400    800
+  # cells           65.3M    65.3M 65.3M    65.3M   65.3M  65.3M   65.3M     65.3M 65.3M
+  # cells/process   32.7M    16.3M 8.17M    32.7M   16.3M  8.17M    327k      163k  81.7k
+  T110-T10 [s]      302.8   172.41 116.56   341.93 187.13 108.14   824.07    391.6 227.93
+  SIMPLE loop [s]   3.068    1.748  1.195    3.458   1.894 1.093    8.347    3.994  2.326
+  U assembly [s]    0.690    0.377  0.208    0.692   0.375 0.206    0.947    0.413  0.232
+  U predictor [s]   0.038    0.022  0.013    0.039   0.022 0.013    0.099    0.029  0.014
+  U solve [s]       1.095    0.564  0.338    1.102   0.547 0.316    4.180    1.990  1.115
+  P assembly [s]    0.065    0.040  0.024    0.064   0.039 0.023    0.149    0.057  0.043
+  P solve [s]       0.165    0.124  0.251    0.553   0.304 0.181    0.738    0.527  0.329
+  Turbulence [s]    0.806    0.491  0.284    0.802   0.482 0.280    1.786    0.777  0.465
+
+Table 13: Detailed section breakdown of strong scaling performances of SPUMA, with
+AMGX and GAMG solver for pressure, compared with OpenFOAM-v2412, on Leonardo
+HPC using the occDrivAer test case.
+
+                                    SPUMA                   OpenFOAM-v2412
+                                    # GPUs                      # CPUs
+                                4       8    20            400    800   1600
+  # cells                    65.3M    121M  236M          65.3M 121M    236M
+  # cells/process            16.3M   15.1M 11.8M           163k  151k   147k
+  T110-T10 [s]               250.18 244.66 216.5          394.7 374.96 379.57
+  SIMPLE Loop [s]             2.535   2.494 2.238         3.982  3.820  3.869
+  U assembly [s]              0.531   0.476 0.367         0.745  0.680  0.710
+  U predictor [s]             0.032   0.028 0.022         0.054  0.057  0.025
+  U solve [s]                 0.901   0.901 0.734         1.207  1.160  1.165
+  P assembly [s]              0.051   0.043 0.038         0.107  0.082  0.076
+  P solve [s]                 0.165   0.323 0.490         0.412  0.482  0.539
+  Turbulence [s]              0.693   0.581 0.471         1.156  1.067  1.062
+
+Table 14: Detailed section breakdown of weak scaling performances of SPUMA, with
+GAMG solver for pressure, compared with OpenFOAM-v2412, on LUMI HPC system
+using the occDrivAer test case.
+
+
+    A similar trend can also be observed in the weak scaling plots. SPUMA
+employing AmgX on Leonardo has an efficiency no lower than 90% in the
+range of 4-20 GPUs, while the scalability of SPUMA and OpenFOAM-v2412
+using GAMG decreases similarly to about 75% at 20 GPUs. On LUMI, the
+behavior of these two solvers is better in both cases, with an excellent effi-
+ciency of 95% of OpenFOAM-v2412 at 20 GPUs and about 85% of SPUMA.
+
+
+                                            27
+                                SPUMA                   OpenFOAM-v2412
+                                # GPUs                        # CPUs
+                            2      4      8              200     400   800
+  # cells                65.3M   65.3M 65.3M           65.3M 65.3M 65.3M
+  # cells/process        32.7M   16.3M 8.17M            327k    163k  81.7k
+  T110-T10 [s]           432.42 250.18 165.54          852.56 394.7 173.3
+  SIMPLE Loop [s]         4.376  2.535  1.691           8.605   3.982 1.758
+  U assembly [s]          0.951  0.531  0.298           1.551   0.745 0.358
+  U predictor [s]         0.055  0.032  0.018           0.154   0.054 0.027
+  U solve [s]             1.680  0.901  0.549           2.594   1.207 0.508
+  P assembly [s]          0.080  0.051  0.030           0.210   0.107 0.046
+  P solve [s]             0.228  0.165  0.303           0.937   0.412 0.185
+  Turbulence [s]          1.122  0.693  0.396           2.511   1.156 0.494
+
+Table 15: Detailed section breakdown of strong scaling performances of SPUMA, with
+GAMG solver for pressure, compared with OpenFOAM-v2412, on LUMI HPC system
+using the occDrivAer test case.
+
+
+4.5. Energy consumption
+    Most of the results presented in section 4 are focused on performance
+metrics regarding the time-to-solution of simulations. However, energy con-
+sumption and sustainability are becoming increasingly relevant in the HPC
+sector. For this reason, we have decided to include a preliminary study that
+focuses on comparing the energy consumption of OpenFOAM simulations
+run on CPUs and GPUs.
+    Three cases have been selected from the ones presented in the previous
+paragraphs:
+   • occDrivAer65M, 2 GPUs, GAMG: considering that GAMG simulations
+     are still far from optimal in terms of strong scalability, this case can be
+     considered as the most efficient GPU case presented in this work.
+   • occDrivAer65M, 4 GPUs, GAMG: this case is slightly less efficient than
+     the previous one, when considering strong scalability trends. However,
+     this is characterized by lower time to solution when compared to the
+     CPU reference.
+   • occDrivAer65M, 800 cores, GAMG: the fastest case on the CPU side.
+The selected cases were run while monitoring the energy consumption of the
+computing nodes. This analysis was conducted exclusively on Leonardo as it
+
+                                       28
+                                         (a)
+
+
+
+
+                                         (b)
+
+Figure 7: Strong scaling results of the occDrivAer65M test case (a) and of the occDri-
+vAer235M test case (b) : speedups relative to the 200 cores CPU run; SPUMA use AMGX
+as pressure solver.
+
+
+
+
+                                         29
+provided easier access to power monitoring tools, being the primary HPC sys-
+tem at the authors’ institution. Hardware power usage has been measured
+employing perf, a Linux performance analyzing tool, for the CPU energy
+contribution and nvidia-smi, the NVIDIA built-in System Management In-
+terface (SMI), for the GPU energy contribution.
+    An important remark regards the time-to-solution of the considered cases:
+the CPU one is approximately 25% faster than the 2 GPUs case. However,
+in this comparison, 1 GPU is equivalent to approximately 301 CPU cores.
+On the other hand, the case running on 4 GPUs is 24% faster than the CPU
+reference, and 1 GPU is equivalent to 264 CPU cores. This is translated into
+the results presented in Table 16.
+
+                    # of devices    Energy [Wh] TDP [W] Avg. Power [W]     Load
+ OpenFOAM-v2412 16 CPUs (800 cores)   281.81      350        346.5         99%
+                     2 GPUs            43.21      440         258          59%
+     SPUMA
+                 1 CPU (32 cores)      10.67      250        127.3         51%
+                     4 GPUs            44.12      440         232          53%
+     SPUMA
+                 1 CPU (32 cores)       6.54      250        137.6         55%
+
+Table 16: CPU and GPU energy consumptions of 100 SIMPLE iterations of the occDri-
+vAer65M test case. TDP refers to Thermal Design Power, the maximum amount of heat
+a chip can produce under typical heavy use.
+
+    Both GPU cases show a combined energy consumption (both the acceler-
+ators and the host CPU node are considered) that is significantly lower than
+the CPU counterpart. Quantitatively, running the case allows users to save
+more than 80% energy compared to the original CPU execution. While it is
+clear that CPUs and GPUs can be characterized by comparable execution
+times in medium-to-low-sized simulations (e.g., the 65M elements one pre-
+sented here), switching to GPUs has a huge impact on energy savings. On
+the other hand, GPU execution should represent a better choice for bigger
+analyses, considering both time-to-solution and energy consumption. It is in-
+teresting to highlight that the 4 GPUs case is not only faster, but also more
+efficient than the 2 GPUs one when considering the energy consumption.
+    SPUMA currently does not include specific optimizations that target
+GPUs, which could be included soon. In our opinion, this consideration
+adds even more value to the energy profiling results presented in this section.
+On the other hand, LUMI’s EPYC Milan CPUs are both faster and better
+in scaling than Leonardo’s Sapphire Rapids: a complete evaluation of the
+combined energy and time-to-solution performances would require a wider
+
+                                       30
+set of testing hardware and an extensive study, which is beyond the scope of
+the current work.
+
+5. Conclusions and future work
+   The software presented in this paper represents a crucial innovation in
+the CFD landscape, enabling the execution of the most adopted open-source
+simulation framework on modern heterogeneous hardware, characterized by
+a mix of CPU and GPU accelerators. The main features introduced in this
+work can be summarized in three points:
+
+   • Transparent memory management: The introduction of a memory pool
+     simplifies the complex interactions involved in memory management
+     between the CPU and the associated accelerators. The development
+     of an interface composed of a few APIs dedicated to memory-related
+     procedures allows all OpenFOAM developers to tackle the challenge of
+     porting new portions of the code to accelerators, even if they are not
+     experts in GPU programming. This is a significant advantage, as one
+     of OpenFOAM’s recognized strengths is the open source community
+     contributing to its development.
+
+   • Compatible programming model: The implementation of a portable pro-
+     gramming abstraction has enabled the isolation of GPU kernels in few
+     dedicated classes. Similar to memory management, this approach sim-
+     plifies the porting procedure. Additionally, it greatly improves main-
+     tainability and potential upgrades of the code, since the introduction
+     or deprecation of backends affects only a few classes.
+
+   • Incremental programming model: If the memory pool is allocated with
+     managed memory technologies, the only effect of an incomplete porting
+     procedure is the presence of slowdowns due to memory page migrations,
+     while the simulation still provides correct results. This allows new
+     features to be introduced incrementally, with profiling tools used to
+     identify slowdowns and replace code sections that cause migrations.
+
+    These three features allow us to consider SPUMA as a development sand-
+box, enabling both official maintainers and third-party developers to use it
+as a starting point for GPU-porting operations.
+
+
+                                    31
+    The findings of this article are not limited to the software features de-
+scribed above. The potential of SPUMA has been demonstrated by simulat-
+ing a recognized industrial test case, the DrivAer, on two major European
+supercomputers, Leonardo and LUMI. Some highlights of the DrivAer tests
+include:
+
+   • On Leonardo, one Nvidia A100 is equivalent to between 200 and 300
+     Intel Sapphire Rapids cores, resulting in excellent energy performance:
+     more than 80% of energy is saved when running on GPUs. On LUMI,
+     one AMD MI250x is equivalent to 100-150 AMD Epyc Milan cores. We
+     can expect to see better performance in the near future , driven by the
+     rapid evolution of GPU technology stimulated by the growth of the AI
+     market.
+
+   • Better scaling behavior for both OpenFOAM-v2412 and SPUMA was
+     observed on LUMI compared to Leonardo. Still, the OpenFOAM
+     GAMG implementation introduces some penalties when executed on
+     GPUs, on both supercomputers. This is confirmed by the higher ef-
+     ficiency obtained with NVIDIA AmgX, which performs considerably
+     better in weak and strong scalability analyses on Leonardo.
+
+    These results were achieved without adapting any of OpenFOAM’s algo-
+rithms and data structures to the characteristics of GPU hardware. Future
+developments could focus on specific improvements to the multigrid solver
+to reach further performance gains. These could include enhancements to
+coarsening algorithms, parallel smoothers, and MPI communications. Other
+important activities could involve loop-fusion techniques, caching of data
+and matrices, and, in general, favoring operations that increase computing
+intensity.
+    For horizontal developments—extending the number of OpenFOAM fea-
+tures that support GPU execution—we plan the inclusion of compressible
+solvers and domain interfaces, as well as multiphase and heat transfer solvers,
+which are currently not supported. Assuming similar hardware and a com-
+parable level of GPU memory oversubscription, similar performance gains to
+those found for the DrivAer test case can be expected for these solvers as well.
+In addition, SPUMA can be considered a developer-friendly project, meaning
+that the wide international OpenFOAM community will play an important
+role in further extending the amount of GPU-supported functionalities.
+
+
+                                      32
+6. Funding and acknowledgments
+    We acknowledge the EuroHPC Joint Undertaking for awarding us access
+to Leonardo at Cineca, Italy, and LUMI at CSC, Finland, under allocation
+EHPC-DEV-2025D01-014.
+    This work was co-funded by EuroCC 2. EuroCC 2 has received funding
+from the European High-Performance Computing Joint Undertaking (JU)
+under Grant Agreement No. 101101903 and from the Ministry of Enter-
+prises and Made in Italy Progn.P/050001/03/X65 under the National Re-
+covery and Resilience Plan (Mission 4, Component 2 – Investment 2.2 –
+Partnerships for Research and Innovation – Horizon Europe). The JU is
+supported by the European Union’s Digital Europe Programme and by Ger-
+many, Bulgaria, Austria, Croatia, Cyprus, Czech Republic, Denmark, Esto-
+nia, Finland, Greece, Hungary, Ireland, Italy, Lithuania, Latvia, Poland, Por-
+tugal, Romania, Slovenia, Spain, Sweden, France, the Netherlands, Belgium,
+Luxembourg, Slovakia, Norway, Türkiye, the Republic of North Macedonia,
+Iceland, Montenegro, Serbia, Bosnia and Herzegovina.
+    This research was conducted as part of the exaFOAM Project, which
+has received funding from the European High-Performance Computing Joint
+Undertaking (JU) under grant agreement No 956416.The JU received support
+from the European Union’s Horizon 2020 research and innovation programme
+and France, Germany, Spain, Italy, Croatia, Greece, and Portugal.
+
+References
+ [1] H. G. Weller, G. Tabor, H. Jasak, C. Fureby, A tensorial
+     approach to computational continuum mechanics using object-
+     oriented techniques, Computer in Physics 12 (6) (1998) 620–
+     631.    arXiv:https://pubs.aip.org/aip/cip/article-pdf/12/6/
+     620/7865493/620\_1\_online.pdf, doi:10.1063/1.168744.
+     URL https://doi.org/10.1063/1.168744
+ [2] https://top500.org/ (2024).
+ [3] S. Bnà, I. Spisso, M. Olesen, G. Rossi, Petsc4foam: A library to plug-in
+     petsc into the openfoam framework, PRACE White paper (2020).
+ [4] S. Zampini, S. Bnà, M. Valentini, I. Spisso, GPU-accelerated Open-
+     FOAM simulations using PETSc4FOAM, in: 8th ESI-OpenFOAM con-
+     ference, 2020.
+
+                                     33
+ [5] M. Martineau, S. Posey, F. Spiga, Amgx gpu solver developments for
+     openfoam, in: 8th ESI-OpenFOAM conference, 2020.
+
+ [6] M. Martineau, S. Bnà, S. Posey, F. Spiga, Openfoam with gpu solver
+     support, in: 9th ESI-OpenFOAM conference, 2021.
+
+ [7] G. Olenik, M. Koch, Z. Boutanios, H. Anzt, Towards a platform-portable
+     linear algebra backend for openfoam, Meccanica (2024). doi:10.1007/
+     s11012-024-01806-1.
+
+ [8] https://github.com/chegdan/cufflink-library, a library for link-
+     ing numerical methods based on CUDA C/C++ with OpenFOAM.27-
+     01-2016 (2011).
+
+ [9] J. Dyson, Gpu accelerated linear system solvers for openfoam
+     and their application to sprays, Phd thesis, Brunel University
+     London, Department of Mechanical, Aerospace and Civil Engi-
+     neering, College of Engineering, Design and Physical Sciences,
+     available at https://bura.brunel.ac.uk/bitstream/2438/16005/1/
+     FulltextThesis.pdf (2018).
+
+[10] A. Monakov, Efficient multi-gpu cuda linear solvers for openfoam, Tech.
+     rep., Institute for System Programming of Russian Academy of Sciences
+     (March 20, 2013).
+
+[11] A. Monakov, https://github.com/amonakov/ispm-sparse-lib, spm-
+     sparse-lib27-01-2016 (2011).
+
+[12] A. Alonazi, D. E. Keyes, A. L. Lastovetsky, V. Rychkov, Parcfd 2014
+     design and optimization of openfoam-based cfd applications for hybrid
+     and heterogeneous hpc platforms, 2018.
+     URL https://api.semanticscholar.org/CorpusID:265096037
+
+[13] Z. Koza, A. Kosinor, M. Matyka, J. Pola, L. Miroslaw, Multi-gpu simu-
+     lations in openfoam with speedit technologys, in: OpenFOAM workshop
+     7, 2012.
+
+[14] Z. Jamshidi, F. Khunjush, Optimization of openfoam’s linear solvers
+     on emerging multi-core platforms, in: Proceedings of 2011 IEEE Pacific
+     Rim Conference on Communications, Computers and Signal Processing,
+     2011, pp. 824–829. doi:10.1109/PACRIM.2011.6033001.
+
+                                    34
+[15] T. Rathnayake, S. Jayasena, M. Narayana, Openfoam on gpus using
+     amgx, in: Proceedings of the 25th High Performance Computing Sym-
+     posium, HPC ’17, Society for Computer Simulation International, San
+     Diego, CA, USA, 2017.
+
+[16] J. Williams, C. Sarofeen, H. Shan, M. Conley, An accelerated iterative
+     linear solver with gpus for cfd calculations of unstructured grids, Proce-
+     dia Computer Science 80 (2016) 1291–1300, international Conference on
+     Computational Science 2016, ICCS 2016, 6-8 June 2016, San Diego, Cal-
+     ifornia, USA. doi:https://doi.org/10.1016/j.procs.2016.05.504.
+     URL         https://www.sciencedirect.com/science/article/pii/
+     S1877050916309917
+
+[17] T. Tomczak, K. Zadarnowska, Z. Koza, M. Matyka, Łukasz Mirosław,
+     Complete piso and simple solvers on graphics processing units (2012).
+     arXiv:1207.1571.
+
+[18] K. Zadarnowska, Z. Koza, M. Matyka, L. Miroslaw, Acceleration of
+     iterative navier-stokes solvers on graphics processing units, Interna-
+     tional Journal of Computational Fluid Dynamics 27 (2013) 201–209.
+     doi:10.1080/10618562.2013.804178.UmUrmfl7KgY.
+
+[19] D. Jasiński, Adapting openfoam for massively parallel gpu architecture,
+     in: The 3rd OpenFOAM User Conference, Stuttgart - Germany, 2015.
+
+[20] S. Tandon, L. Grinberg, G.-T. Bercea, C. Bertolli, M. Olesen, S. Bnà,
+     N. Malaya, Porting hpc applications to amd instinct™ mi300a using
+     unified memory and openmp®, in: ISC High Performance 2024 Re-
+     search Paper Proceedings (39th International Conference), 2024, pp.
+     1–9. doi:10.23919/ISC.2024.10528925.
+
+[21] J. H. Ferziger, M. Perić, Computational Methods for Fluid Dynamics,
+     3rd Edition, Springer, Berlin, 2002. doi:10.1007/978-3-642-56026-2.
+     URL http://dx.doi.org/10.1007/978-3-642-56026-2
+
+[22] N. Jansson, M. Karp, A. Podobas, S. Markidis, P. Schlatter, Neko:
+     A modern, portable, and scalable framework for high-fidelity com-
+     putational fluid dynamics, Computers & Fluids 275 (2024) 106243.
+     doi:https://doi.org/10.1016/j.compfluid.2024.106243.
+
+
+                                      35
+[23] M. Kreutzer, G. Hager, G. Wellein, H. Fehske, A. R. Bishop, A uni-
+     fied sparse matrix data format for efficient general sparse matrix-vector
+     multiplication on modern processors with wide simd units, SIAM Jour-
+     nal on Scientific Computing 36 (5) (2014) C401–C423. doi:10.1137/
+     130930352.
+
+[24] G. Goumas, K. Kourtis, N. Anastopoulos, V. Karakasis, N. Koziris,
+     Performance evaluation of the sparse matrix-vector multiplication on
+     modern architectures, The Journal of Supercomputing 50 (2009) 36–77.
+     doi:10.1007/s11227-008-0251-8.
+
+[25] https://docs.nvidia.com/cuda/ (2024).
+
+[26] https://www.khronos.org/opencl/ (2024).
+
+[27] https://rocm.docs.amd.com/projects/HIP/en/latest/ (2024).
+
+[28] https://www.openmp.org/ (2024).
+
+[29] https://www.openacc.org/ (2024).
+
+[30] H. Carter Edwards, C. R. Trott, D. Sunderland, Kokkos: En-
+     abling manycore performance portability through polymorphic
+     memory access patterns, Journal of Parallel and Distributed
+     Computing 74 (12) (2014) 3202–3216, domain-Specific Languages
+     and High-Level Frameworks for High-Performance Computing.
+     doi:https://doi.org/10.1016/j.jpdc.2014.07.003.
+     URL      https://www.sciencedirect.com/science/article/pii/
+     S0743731514001257
+
+[31] G. Mudalige, M. Giles, I. Reguly, C. Bertolli, P. Kelly, Op2: An ac-
+     tive library framework for solving unstructured mesh-based applications
+     on multi-core and many-core architectures, in: 2012 Innovative Par-
+     allel Computing (InPar), 2012, pp. 1–12. doi:10.1109/InPar.2012.
+     6339594.
+
+[32] I. Z. Reguly, G. R. Mudalige, M. B. Giles, D. Curran, S. McIntosh-Smith,
+     The ops domain specific abstraction for multi-block structured grid com-
+     putations, in: Proceedings of the Fourth International Workshop on
+     Domain-Specific Languages and High-Level Frameworks for High Per-
+     formance Computing, WOLFHPC ’14, IEEE Press, 2014, p. 58–67.
+
+                                     36
+[33] D. S. Medina, A. St-Cyr, T. Warburton, Occa: A unified approach to
+     multi-threading languages (2014). arXiv:1403.0968.
+     URL https://arxiv.org/abs/1403.0968
+
+[34] https://nvidia.github.io/cccl/thrust/ (2024).
+
+[35] G. Malenza, Analysis of openfoam performance obtained using modern
+     c++ parallelization techniques, Master’s thesis, SISSA (2022).
+
+[36] S. Bnà, F. Bottau, E. Fadiga, G. Giaquinto, T. Zanelli, https:
+     //gitlab.hpc.cineca.it/openfoam/yoctoFOAM-herd/zeptoFOAM
+     (2024).
+
+[37] D. Abrahams, A. Gurtovoy, C++ Template Metaprogramming: Con-
+     cepts, Tools, and Techniques from Boost and Beyond (C++ in Depth
+     Series), Addison-Wesley Professional, 2004.
+
+[38] D. A. Beckingsale, M. J. McFadden, J. P. S. Dahm, R. Pankajak-
+     shan, R. D. Hornung, Umpire: Application-focused management and
+     coordination of complex hierarchical memory, IBM Journal of Research
+     and Development 64 (3/4) (2020) 00:1–00:10. doi:10.1147/JRD.2019.
+     2954403.
+
+[39] M. Naumov, M. Arsaev, P. Castonguay, J. Cohen, J. Demouth, J. Eaton,
+     S. Layton, N. Markovskiy, I. Reguly, N. Sakharnykh, V. Sellappan,
+     R. Strzodka, Amgx: A library for gpu accelerated algebraic multigrid
+     and preconditioned iterative methods, SIAM Journal on Scientific Com-
+     puting 37 (5) (2015) S602–S626. doi:10.1137/140980260.
+     URL https://doi.org/10.1137/140980260
+
+[40] R. D. Falgout, U. M. Yang, hypre: A library of high performance pre-
+     conditioners, in: P. M. A. Sloot, A. G. Hoekstra, C. J. K. Tan, J. J.
+     Dongarra (Eds.), Computational Science — ICCS 2002, Springer Berlin
+     Heidelberg, Berlin, Heidelberg, 2002, pp. 632–641.
+
+[41] R. T. Mills, M. F. Adams, S. Balay, J. Brown, A. Dener, M. Kne-
+     pley, S. E. Kruger, H. Morgan, T. Munson, K. Rupp, B. F. Smith,
+     S. Zampini, H. Zhang, J. Zhang, Toward performance-portable petsc
+     for gpu-based exascale systems, Parallel Computing 108 (2021) 102831.
+     doi:https://doi.org/10.1016/j.parco.2021.102831.
+
+
+                                   37
+    URL      https://www.sciencedirect.com/science/article/pii/
+    S016781912100079X
+
+[42] H. Anzt, T. Cojean, G. Flegar, F. Göbel, T. Grützmacher, P. Nayak,
+     T. Ribizel, Y. M. Tsai, E. S. Quintana-Ortí, Ginkgo: A modern lin-
+     ear operator algebra framework for high performance computing, ACM
+     Trans. Math. Softw. 48 (1) (Feb. 2022). doi:10.1145/3480935.
+     URL https://doi.org/10.1145/3480935
+
+[43] https://github.com/ROCm/rocALUTION (2024).
+
+[44] https://www.paralution.com/ (2024).
+
+[45] M. Bernaschi, P. D’Ambra, D. Pasquini, Bootcmatchg: An adaptive
+     algebraic multigrid linear solver for gpus, Software Impacts 6 (2020)
+     100041. doi:https://doi.org/10.1016/j.simpa.2020.100041.
+     URL        https://www.sciencedirect.com/science/article/pii/
+     S2665963820300324
+
+[46] G. Isotton, M. Frigo, N. Spiezia, C. Janna, Chronos: A general purpose
+     classical amg solver for high performance computing, SIAM Journal on
+     Scientific Computing 43 (5) (2021) C335–C357. arXiv:https://doi.
+     org/10.1137/21M1398586, doi:10.1137/21M1398586.
+     URL https://doi.org/10.1137/21M1398586
+
+[47] S. Ganesan, M. Shah, Sparsh-amg: A library for hybrid cpu-gpu alge-
+     braic multigrid and preconditioned iterative methods (06 2020). arXiv:
+     2007.00056, doi:10.48550/arXiv.2007.00056.
+
+[48] A. Heft, T. Indinger, N. Adams, Experimental and numerical investi-
+     gation of the drivaer model, in: proceedings of the Fluids Engineer-
+     ing Division Summer Meeting. American Society of Mechanical Engi-
+     neers, Vol. 44755, Rio Grande, PR, USA, 8–12 July 2012, pp. 41–51.
+     doi:10.1115/FEDSM2012-72272.
+
+[49] https://github.com/OpenFOAM/OpenFOAM-12/tree/master/
+     tutorials/incompressibleFluid/drivaerFastback.
+
+[50] https://develop.openfoam.com/committees/hpc/-/tree/develop/
+     incompressible/simpleFoam/occDrivAerStaticMesh.
+
+
+                                    38
+     [51] L. Berger-Vergiat, B. Kelley, S. Rajamanickam, J. Hu, K. Swirydow-
+          icz, P. Mullowney, S. Thomas, I. Yamazaki, Two-stage gauss–seidel pre-
+          conditioners and smoothers for krylov solvers on a gpu cluster (2021).
+          arXiv:2104.01196.
+          URL https://arxiv.org/abs/2104.01196
+
+     [52] F. C. C. Galeazzo, M. Garcia-Gasulla, E. Boella, J. Pocurull, S. Lesnik,
+          H. Rusche, S. Bnà, M. Cerminara, F. Brogi, F. Marchetti, D. Gregori,
+          R. G. Weiß, A. Ruopp, Performance comparison of cfd microbenchmarks
+          on diverse hpc architectures, Computers 13 (5) (2024). doi:10.3390/
+          computers13050115.
+          URL https://www.mdpi.com/2073-431X/13/5/115
+
+     Appendix A. simulation setup
+         The linear algebra solvers used in the validation runs are described in Ta-
+     ble A.17. Listing 3 contains the setup of linear algebra solvers, the SIMPLE
+
+      Equation solver       preconditioner/smoother          tolerance      relative tolerance
+          p    GAMG               Richardson                    1e-9               1e-3
+          p     PCG                diagonal                     1e-9               1e-3
+          p    AmgX                  Jacobi                     1e-9               1e-3
+       U, k, ω PBiCG                aDILU                       1e-8               1e-3
+                      Table A.17: Linear solvers setup - validation runs.
+
+     algorithm entries, and the relaxation factors (fvSolution dictionary in Open-
+     FOAM). Listing 4 contains the discretization schemes (fvSchemes dictionary
+     in OpenFOAM).
+1      solvers
+2      {
+3
+4         pcgAmgXJacobi
+5         {
+6           solver          AmgX ;
+7           matrixType      CSR ;
+8           dataLocation device ;
+9           mode dDDI ;
+10          AmgXconfig
+11          {
+
+
+                                              39
+12   config_version 2;
+13   determinism_flag 1;
+14   solver
+15   {
+16     preconditioner
+17     {
+18       print_grid_stats 0;
+19       print_vis_data 0;
+20       solver AMG ;
+21       smoother
+22       {
+23          scope smootherSolver ;
+24          solver BLOCK_JACOBI ;
+25          monitor_residual 0;
+26          prin t_solve_ stats 0;
+27          rela xation_f actor 0.75;
+28       }
+29       algorithm AGGREGATION ;
+30       selector SIZE_8 ;
+31       min_coarse_rows 20;
+32       pr int_solv e_stats 0;
+33       ag gressive _levels 2;
+34       presweeps 1;
+35       interpolator D2 ;
+36       max_iters 2;
+37       monitor_residual 0;
+38       st ore_res_ history 0;
+39       scope precondSolver ;
+40       max_levels 6;
+41       cycle V ;
+42       postsweeps 2;
+43       coarsest_sweeps 4;
+44     }
+45     solver PCG ;
+46     print_so lve_stat s 0;
+47     obtain_timings 0;
+48     max_iters 500;
+49     monitor_residual 1;
+50     store_re s_histor y 1;
+51     convergence C O M B IN E D _ R E L _ I N I _ A B S ;
+52     scope mainSolver ;
+53     alt_rel_ toleranc e 0.001;
+54     tolerance 1e -09;
+55     norm L1_SCALED ;
+56   }
+
+
+                                      40
+57            }
+58        }
+59
+60        pcgDiag
+61        {
+62          solver PCG ;
+63          preconditioner   diagonal ;
+64          tolerance        1e -9;
+65          relTol           0.001;
+66          maxIter        3000;
+67          minIter          1;
+68        }
+69
+
+70        pGAMG
+71        {
+72          solver GAMG ;
+73          smoother Richardson ;
+74          tolerance        1e -09;
+75          relTol           0.001;
+76          maxIter         300;
+77          minIter          1;
+78
+79        }
+80
+81        p
+82        {
+83            $pGAMG ;
+84            // $pcgDiag ;
+85            // $pcgAmgXJacobi ;
+86        }
+87
+
+88        " ( U | k | omega | nuTilda ) "
+89        {
+90            solver                  PBiCG ;
+91            preconditioner          aDILU ;
+92            tolerance               1e -08;
+93            relTol                  0.001;
+94            minIter                 1;
+95            maxIter                 1000;
+96        }
+97
+98    }
+99
+
+100   SIMPLE
+101   {
+
+
+                                                41
+102       residualControl
+103       {
+104           p 1e -02;
+105           U 1e -03;
+106           " ( k | omega | epsilon ) " 1e -03;
+107       }
+108       n N o n O r t h o g o n a l C o r r e c t o r s 0;
+109       consistent                      yes ;
+110       pRefCell                        0;
+111       pRefValue                       0;
+112   }
+113
+114
+
+115   relaxat ionFacto rs
+116   {
+117     fields
+118     {
+119       " ( p | pFinal ) "                                   0.3;
+120     }
+121
+122       equations
+123       {
+124         " ( U | UFinal ) "                                 0.7;
+125         " ( k | omega | nuTilda ) "                        0.7;
+126         " ( k | omega | nuTilda ) Final "                  0.7;
+127       }
+128   }
+129
+
+                               Listing 3: Validation test case - fvSolution.
+
+ 1    ddtSchemes
+ 2    {
+ 3      default                       steadyState ;
+ 4    }
+ 5
+
+ 6    gradSchemes
+ 7    {
+ 8      default                       Gauss linear ;
+ 9      limited                       cellLimited Gauss linear 1;
+10      grad ( U )                    $limited ;
+11      grad ( k )                    $limited ;
+12      grad ( omega )                $limited ;
+13    }
+14
+15    divSchemes
+
+
+                                                        42
+16     {
+17          default              none ;
+18          div ( phi , U )      bounded Gauss linearUpwind grad ( U ) ;
+19          div ( U )       Gauss linear ;
+20          turbulence          bounded Gauss upwind ;
+21          div ( phi , k )      $turbulence ;
+22          div ( phi , omega ) $turbulence ;
+23
+24          div (( nuEff * dev2 ( T ( grad ( U ) ) ) ) ) Gauss linear ;
+25     }
+26
+27     laplacianSchemes
+28     {
+29       default                      Gauss linear corrected ;
+30     }
+31
+32     i n te r p o l a t i o n S c h e m e s
+33     {
+34         default                        linear ;
+35     }
+36
+37     snGradSchemes
+38     {
+39       default                      corrected ;
+40     }
+41
+42     wallDist
+43     {
+44       method                       meshWave ;
+45     }
+46
+
+                               Listing 4: Validation test case - fvSchemes
+
+         The setup used in scalability tests can be retrieved from [50], except
+     for the linear solvers (Table A.18), and the convective discretization scheme
+     (linearUpwind in place of linearUpwindV).
+
+      Equation solver             preconditioner/smoother         tolerance       relative tolerance
+          p    GAMG                     Richardson                   1e-7                 0.1
+       U, k, ω PBiCG                      aDILU                      1e-6                 0.1
+                          Table A.18: Linear solvers setup - scalability tests.
+
+        z
+
+                                                     43
+

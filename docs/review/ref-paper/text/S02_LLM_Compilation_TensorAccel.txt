@@ -1,0 +1,930 @@
+                                           LLM-Aided Compilation for Tensor Accelerators
+                                        Charles Hong∗ , Sahil Bhatia, Altan Haan, Shengjun Kris Dong, Dima Nikiforov, Alvin Cheung, Yakun Sophia Shao
+                                                                                          University of California, Berkeley
+                                                                                                Berkeley, CA, USA
+                                                                                            ∗ charleshong@berkeley.edu
+
+
+
+
+                                           Abstract—Hardware accelerators, in particular accelerators       build custom compilers, which must be modified each time
+                                        for tensor processing, have many potential application domains.     the hardware backend changes.
+                                        However, they currently lack the software infrastructure to            An ideal compiler framework can adapt to changes both
+arXiv:2408.03408v1 [cs.AR] 6 Aug 2024
+
+
+
+
+                                        support the majority of domains outside of deep learning.
+                                        Furthermore, a compiler that can easily be updated to reflect       above it (application-level) and below it (architecture- or
+                                        changes at both application and hardware levels would enable        microarchitecture-level). Recent work demonstrates the im-
+                                        more agile development and design space exploration of accel-       pressive performance of large language models (LLMs) in
+                                        erators, allowing hardware designers to realize closer-to-optimal   various code-related tasks [14], [15], [16], [17], as well as
+                                        performance. In this work, we discuss how large language models     general reasoning ability and instruction-following [18], [19].
+                                        (LLMs) could be leveraged to build such a compiler. Specifically,
+                                        we demonstrate the ability of GPT-4 to achieve high pass rates      However, it is unclear how LLMs perform in code analysis and
+                                        in translating code to the Gemmini accelerator, and prototype a     generation for DSLs with little to no presence in their training
+                                        technique for decomposing translation into smaller, more LLM-       corpora. In this work, we investigate how LLMs can be used
+                                        friendly steps. Additionally, we propose a 2-phase workflow for     in an agile compiler framework for hardware accelerators, and
+                                        utilizing LLMs to generate hardware-optimized code.                 propose that optimizing compilers could be implemented in a
+                                                                                                            two-phase flow. The first phase involves translating the given
+                                                              I. I NTRODUCTION                              source program to a functionally correct implementation in
+                                                                                                            the DSL, ensuring functional correctness. The second phase
+                                           Hardware accelerators [1], [2], [3] have become a critical
+                                                                                                            focuses on optimizing the DSL code using a cost model-
+                                        driving force for the recent breakthroughs [4], [5], [6], [7],
+                                                                                                            driven search approach to maximize performance on the target
+                                        [8] in artificial intelligence and machine learning. They pro-
+                                                                                                            hardware accelerator.
+                                        vide hundred-fold improvements in performance and energy
+                                        efficiency in running deep neural networks (DNNs). With the                              II. R ELATED W ORK
+                                        proliferation of new TA designs, the number of compilers and
+                                                                                                               Code translation is essential for keeping software work-
+                                        domain-specific languages (DSLs) has also exploded. For deep
+                                                                                                            flows updated with recent DSLs and optimizations. Existing
+                                        learning applications, compilers like XLA and TVM provide
+                                                                                                            approaches include pattern matching-based compilers [20],
+                                        end-to-end support for the popular deep learning frameworks
+                                                                                                            search-based techniques [21], and neural methods [22]. How-
+                                        PyTorch, JAX, and TensorFlow frameworks which are used to
+                                                                                                            ever, these approaches require significant human effort to
+                                        implement most DNN software [9], [10].
+                                                                                                            develop and maintain, and often struggle to scale to complex
+                                           However, these accelerators are not only useful for pro-         domains. In this work, we leverage LLMs success in code
+                                        cessing DNNs. For example, the systolic array architecture          generation [23] and optimization [24] to explore their potential
+                                        at the heart of many of these accelerators has long been            for generating optimized code for TAs.
+                                        known to be useful for a wide range of tensor-related computa-         There has been a significant amount of work in exploring
+                                        tions, such as tensor decomposition [11]. Furthermore, recent       the performance spaces of hardware and software imple-
+                                        work suggests that these accelerators, which we call tensor         mentations for TAs. However, while significant performance
+                                        accelerators (TAs), have promise in accelerating a range of         improvements are possible, such design space exploration
+                                        applications ranging from graph algorithms like PageRank to         techniques are often limited to finding an optimal point within
+                                        partial differential equations for financial modeling [12], [13].   a given search space [25], [26], or use abstractions from which
+                                           As shown by these works, in order to leverage the per-           bridging the gap to real systems is difficult [27]. Automatic
+                                        formance benefits of TAs, applications must be compiled to          compilers robust to application and hardware changes will
+                                        primitive operations in the domain-specific language (DSL)          allow designers to quickly modify search spaces without
+                                        supported by one specific TA, and in order for this to occur the    significant compiler update efforts.
+                                        TA must first support the key operators of the application. The        Existing systems for tensor computation make use of
+                                        development of both applications and accelerators is limited        abstractions like the BLAS library or, as in the case of
+                                        by this cyclical dependency. Adapting existing code to DSLs         Halide, use DSLs to represent computations in a portable and
+                                        requires developers to manually translate the code or even          scheduling-friendly manner [28]. In this work, we focus on
+                                        979-8-3503-7608-1/24$31.00 ©2024 IEEE                               enabling TA developers to compile code to accelerators as
+quickly and easily as possible, so we elide the addition of         program section includes the high-level code that needs to be
+heavy infrastructure that would add burden to the developer         translated. Appendix A shows an instantiation of this prompt
+workflow. However, we are not opposed to the use of inter-          structure demonstrating how the components are populated
+mediate representations or other abstractions when building         with specific details, and Section IV-A discusses how well
+LLM-aided compilers, and believe that development in such a         these prompts work.
+direction will enable LLM-aided compilation and optimization
+to be carried out in a more systematic and verifiable manner.       C. Cost Model-Driven Code Translation
+                                                                       In addition to being correct, compiler-generated code should
+              III. P ROPOSED M ETHODOLOGY                           be performant, especially when the target is hardware accel-
+A. Overview                                                         erators meant to improve application latency and efficiency.
+   In this section we provide an overview of our two phase ap-      For performance optimization, we propose a search-based
+proach. In Figure 1 shows our proposed workflow which inte-         technique for code translation that integrates feedback from
+grates the search-based translation and hardware cost models.       a TA cost model. Previous work, such as Ansor [29], has
+Our workflow involves a code synthesizer generating potential       successfully implemented cost model-based approaches for
+translations for a general-purpose code, which are then verified    scheduling tensor operations in the TVM compiler framework.
+for functional equivalence with the source program using test-      While these approaches are effective, they rely on manually
+cases. Subsequently, the verified code is passed to the cost        designed search spaces and require extensive training for each
+model, which offers concrete feedback indicating changes the        new hardware target. In contrast, we seek to leverage LLMs’
+synthesizer should apply to the generated code.                     knowledge about programs to optimize a less structured space.
+                                                                       In particular, we suggest an iterative and hierarchical ap-
+B. Code Template Generation with LLMs                               proach. First, we prompt the model with a set of possible
+   There are two general approaches to building code trans-         optimizations, such as combining instructions or changing data
+lators: symbolic and neural. Symbolic approaches include            movement patterns. The model is then asked to optimize each
+building pattern-matching compilers, for which rules can be         block of computation based on the available optimizations
+painstaking to manually specify and maintain. To address this,      and any latent knowledge about program optimization. We
+verified lifting [21] uses search followed by verification to       experiment with two approaches: 1) having the LLM directly
+find a functionally equivalent implementation of the source         generate the optimized code, and 2) having the LLM generate
+program in the target language. However, most lifting-based         Halide-style scheduling operations [28]. Next, we prompt the
+approaches rely on symbolic solvers that use strategies like        model to generate the optimal ordering of these blocks in
+enumerative or constraint-based search to perform the trans-        the final program. If the LLM understands dependencies and
+lation. Scaling symbolic search requires significant effort and     program performance, it can propose an efficient arrangement
+domain knowledge, as users must explore heuristics such as          of the blocks, taking into account factors such as data locality
+type-based filtering, template enumeration, and multi-phase         and parallelism. Program performance (and potentially other
+synthesis to shrink the search space.                               indicators, like hardware counters), generated from a cost
+   LLMs have emerged as a promising alternative to symbolic         model or by running the code, can be used as feedback, pro-
+approaches. These models have been trained on massive               viding domain-specific information for the model to iteratively
+amounts of code data from sources such as documentation             refine its optimization decisions.
+and code repositories, which potentially allows them to learn
+about the syntax and semantics of various programming                                    IV. E XPERIMENTS
+languages. TAs and other DSAs present a unique challenge              In this section, we discuss a number of experiments that
+because their low-level programming languages have little           explore the feasibility of utilizing LLMs for various parts of
+to no presence in LLMs’ training corpora. We propose that           the accelerator compilation flow. Based on these experiments,
+LLMs can nonetheless be leveraged to simplify the process           we discuss the most effective strategies we observed and
+of generating optimized code for TAs by exploiting their            suggest directions for future exploration.
+contextual reasoning capabilities [18] and decomposing the
+problem into multiple semi-structured steps.                        A. Translating Robotics Kernels to Gemmini’s ISA
+   To guide the LLM in generating the desired target code,             Robotics is a driving application with rising interest, both
+we provide a structured prompt that consists of three main          across the scientific community and in relation to hardware ac-
+components: instructions, target language specification, and        celeration. Prior work has investigated the potential for custom
+the source program. The instruction section contains a high-        hardware accelerators to speed up key robotics kernels [30],
+level description of the task, specifying the goal of translating   [31]. These kernels are a target for acceleration via systolic
+the source program to the target language. The target language      array accelerators on the edge, due to their latency sensitivity
+specification section enumerates the available operators and        and heavy use of matrix operations. However, implementing
+constructs in the target language, and optionally provides          performant code for such applications on custom hardware is
+example programs in the target language, providing the LLM          difficult due to the lack of compilers, and building general-
+with the necessary context about the TA. Finally, the source        purpose libraries can actually result in control flow-heavy
+                             Unoptimized            Code                  Translated                 Hardware
+                                Code             Synthesizer                 Code                   Cost Model
+
+                                                                         Feedback for
+                                                                          Mutation as
+                            Code Translator                                Prompt       Hardware Perf Evaluation
+
+
+                                              Fig. 1. An overview of our proposed framework.
+
+
+code with worse performance than an assembly implemen-                     function call and its arguments. We find that this tech-
+tation. In this section we demonstrate translation of general-             nique improves the ability of the LLM to reason about the
+purpose matrix code from these kernels to the instruction-set              provided functions, and extrapolate implementations that
+architecture (ISA) for Gemmini [32], an academic systolic                  are different from the provided example while following
+array accelerator. The prompt describing the set of functions              its style.
+available to the LLM, which effectively represent Gemmini’s              • No ISA: We remove the ISA (target language) specifica-
+ISA, is given in Appendix A.                                               tion from the prompt. The results establish that it is an
+   We use a simple test to determine whether a correct result              essential part of the translation flow.
+has been generated. However, these results do not provide the
+model with access to the test cases, nor is there yet a feedback                                                            pass@k
+                                                                                                                     k=1      k=10     k=50
+loop of test results to code generation. So, it is highly unlikely        Zero-shot                                0.33%     3.33%    16.7%
+that model outputs are overfit to our current set of test cases.          One-shot ICL                             44.67%   84.42%   99.79%
+   1) Model-Predictive Control (Matrix-Vector Operations):                One-shot ICL (NL-annotated)              46.0%    88.81%   99.98%
+We begin by translating a kernel from the TinyMPC model-                  No ISA, One-shot ICL (NL-                  1%      9.12%   29.29%
+                                                                          annotated)
+predictive control implementation [33]. Specifically, we focus
+on the backward pass, which contains four matrix-vector                                                  TABLE I
+                                                                        gpt-4-turbo TRANSLATED CODE CORRECTNESS FOR MATRIX - VECTOR
+multiplications of different sizes. The sizes reflect those for           MULTIPLICATIONS , WITH NATURAL LANGUAGE DESCRIPTIONS FOR
+a quadrotor drone; the largest operation comprises a 12×12                              FUNCTIONS IN THE INPUT CODE .
+matrix multiplied by a 12×1 vector. We use a configuration
+of Gemmini with a 4×4 systolic array, meaning that such                   We additionally explore whether it is more useful to pro-
+a computation requires at least 9 compute instructions, plus           vide NL descriptions, or full implementations of functions
+instructions to configure the accelerator and move data into           in the input (general-purpose) code. We implement matrix-
+and out of local memory. For this kernel, we translate one             vector multiplication as the more general matrix-matrix mul-
+matrix-vector multiplication at a time, following the strategy         tiplication. Even though this is a very common operation,
+from Section III-B.                                                    translation correctness improves in both zero-shot and one-
+   We ablate a number of prompting techniques. This is to 1)           shot scenarios with code implementations. This is consistent
+evaluate the importance of each component of our prompt,               with previous results, as we suspect that like our one-shot
+and 2) evaluate the effectiveness of the LLM’s (specifically,          example, a general-purpose implementation provides structure
+gpt-4-turbo’s instruction following and in-context learning            for the LLM to follow in its response.
+(ICL) [18] in the context of accelerator DSLs with little                 As shown in Table II, providing both NL and code hurts
+information available in pre-training data.                            correctness of generated code in both zero-shot and one-shot
+   Specifically, we explore the following options:                     cases, showing that increasing prompt size without providing
+                                                                       new information may degrade code generation performance.
+  • Zero-shot: We try generating Gemmini code with only
+    ISA descriptions and no implementation example, to eval-                                                                pass@k
+    uate the LLM’s ability to generate code based solely on                                                          k=1     k=10     k=50
+    pre-training and its ability to reason about the functions            NL only                                  46.0%    88.81%   99.98%
+                                                                          Semantics only                           50.67%   92.23%    100%
+    in the specification.
+                                                                          Semantics and NL                         46.33%   87.48%   99.96%
+  • One-shot: We provide a single Gemmini code exam-
+    ple for a matrix-vector multiplication. This boosts code                                             TABLE II
+                                                                        gpt-4-turbo TRANSLATED CODE CORRECTNESS FOR MATRIX - VECTOR
+    correctness significantly, and qualitatively reduces the            MULTIPLICATIONS , WITH DIFFERENT PRESENTATIONS OF SOURCE CODE
+    variance in generated code hugely. Because generated                                           FUNCTIONS .
+    code follows the style of the provided examples, syntax
+    and other compilation errors also decrease significantly.             2) Riccati Recursion (Matrix-Matrix Operations): Next we
+    Note that for all cases, we evaluate pass rate on problems         translate C++ code for Riccati recursion, a well-known method
+    other than the one used for this example.                          for solving the finite-horizon discrete time linear quadratic
+  • NL annotation: We annotate the one-shot example with               regulator (LQR) problem [34]. Specifically, we focus on imple-
+    inline natural language (NL) comments explaining each              menting seven matrix-matrix multiplications of various sizes
+and types, one of which is used for our prompting example.          C. Code Optimization
+In some cases, matrices are multiplied; in some cases, a bias          In this section, we describe our preliminary results with
+matrix is added or subtracted from the result. The largest is       different strategies for optimizing the translated code.
+a 36×36 and 36×12 matrix-matrix multiplication, with state             1) Structured LLM-Driven Code Rewrites: We evaluate our
+and action space sizes based on a quadrotor drone (assuming         hierarchical optimization process by optimizing the translated
+an action space size of 4) and a quadruped [30].                    matrix-vector multiplication code described in section IV-A1.
+   Due to cost constraints, we replicate only the best-             First, we prompt Figure 4 the LLM to generate optimized
+performing of experiment from Section IV-A1, that with              versions for each block of computation in the translated code.
+reference implementations for input code, as well as an NL-         Next, we prompt Figure 5 the LLM to reorder the optimized
+annotated in-context example. We next compare the case of           blocks generated in the previous phase. Upon comparing the
+providing a matrix-vector example with the case of providing        LLM-optimized code with hand-tuned code, we observed that
+two matrix-matrix examples, one with a transposed matrix and        the generated code was similar in structure and performance.
+a bias, and one without. Providing both examples does not           LLM was able to correctly identify the optimal ordering of
+boost pass rate, but we note that the LLM performs better           the blocks resulting in minimizing the data movement.
+when examples are provided before other instructions in the            2) LLM-driven Autoscheduling: Instead of directly gener-
+prompt. Table III shows gpt-4-turbo’s pass rate for these 6         ating optimized code, we are also experimenting with using
+functions. Ultimately, we are able to generate correct code for     LLMs as code schedulers. In this approach, the LLM selects
+5 out of 6 test functions.                                          schedule operations (loop reordering, etc.) to apply to the
+                                              pass@k                code. In our preliminary experiments, we use Exo [37] as the
+                                      k=1      k=10     k=50        scheduling library. Every successful Exo rewrite is guaranteed
+   One-shot ICL (Matrix-vector ex-   2.33%    20.55%   64.51%
+   ample, NL-annotated)
+                                                                    to be semantics preserving, thus eliminating correctness is-
+   One-shot ICL (Matrix-matrix       1.67%    15.21%   51.21%       sues due to hallucination. Appendix B shows gpt-4-turbo
+   example, NL-annotated)                                           scheduling the doitgen kernel from PolyBench [38], a mul-
+   One-shot ICL (Matrix-matrix       50.05%   72.89%   89.65%       tiresolution analysis kernel from MADNESS [39], on x86.
+   example w/ transpose and bias,
+   NL-annotated)                                                         V. C ONCLUSION : T OWARDS AGILE , AUTOMATED
+   Two-shot ICL (Both examples af-   15.55%   57.39%   81.26%                H ARDWARE AND C OMPILER C O -D ESIGN
+   ter instructions)
+   Two-shot ICL (Both examples       32.41%   75.68%   83.29%          In this work, we demonstrate how careful prompting and
+   before instructions)                                             breaking down compilation problems into smaller, more LLM-
+                             TABLE III                              friendly steps can help make accelerator code translation
+ gpt-4-turbo TRANSLATED CODE CORRECTNESS FOR MATRIX - MATRIX        tractable for LLMs. Specifically, we use a combination of such
+                         MULTIPLICATIONS .
+                                                                    techniques to fully translate a set of robotics kernels to the
+                                                                    Gemmini accelerator’s ISA. Automated code translation will
+B. Repairing Translated Code                                        speed up the accelerator design process and reduce engineering
+   In the previous section, we successfully translated 8 out of     effort, by reducing the need to build and maintain compilers
+9 total kernels with the prompting techniques listed. However,      early on and allowing for faster evaluations of hardware.
+there was one kernel which could not be translated - this kernel    Furthermore, we believe that future work integrating LLMs
+multiplies a 12x4 matrix, transposed, with 4x12 matrix, not         into the existing extensive corpus of tensor code optimizations
+transposed, and subtracts from the result a 12x12 bias matrix.      will help make it easier to apply new DSLs and optimization
+Manual inspection of generated candidates demonstrated that         techniques that can improve accelerator performance. By au-
+there were several cases of near-correct translations, where        tomating software compilation problems that are today solved
+errors often occur due to incorrect addressing, strides, or         ad hoc, hardware-aware, cost model-guided code translation
+constants in instruction arguments. This corresponds with prior     will serve as a key component for more agile and automated
+observations that even the most powerful LLMs can struggle          accelerator design.
+with arithmetic-related tasks [35].
+   Prior work has addressed such challenges by fixing LLM                              ACKNOWLEDGEMENTS
+errors such as syntactic search [36]. For this case, we were           We thank the ISLAD reviewers for their feedback. This
+able to produce a working result by breaking down error             work is supported in part by the National Science Founda-
+correct into multiple steps, i.e. by taking a close-but-incorrect   tion through grants CCF-2238346, IIS-1955488, IIS-2027575,
+candidate, prompting the LLM to locate areas of uncertainty         ARO W911NF2110339, ONR N00014-21-1-2724, and DOE
+and replace such holes with its own variable names, then            award DE-SC0016260, DE-SC0021982, as well as by SLICE
+produce candidates for programs with these holes filled using       Lab industrial sponsors and affiliates. Any opinions, findings,
+a set of possible constants. In this case study, this sequence of   and conclusions or recommendations expressed in this material
+prompts was able to produce a correct result, unlike a simple       are those of the author(s) and do not necessarily reflect the
+prompt asking the LLM to fix the constants in its response.         views of the National Science Foundation.
+The specific prompts used can be found in Appendix A.
+                              R EFERENCES                                             B. Chess, J. Clark, C. Berner, S. McCandlish, A. Radford, I. Sutskever,
+                                                                                      and D. Amodei, “Language models are few-shot learners,” in Pro-
+ [1] NVIDIA, “About cuda,” https://developer.nvidia.com/about-cuda, 2024.             ceedings of the 34th International Conference on Neural Information
+ [2] N. P. Jouppi, C. Young, N. Patil, D. Patterson, G. Agrawal, R. Bajwa,            Processing Systems, ser. NIPS ’20.       Red Hook, NY, USA: Curran
+     S. Bates, S. Bhatia, N. Boden, A. Borchers, R. Boyle, P. luc Cantin,             Associates Inc., 2020.
+     C. Chao, C. Clark, J. Coriell, M. Daley, M. Dau, J. Dean, B. Gelb,          [19] OpenAI, J. Achiam, S. Adler, S. Agarwal, L. Ahmad, I. Akkaya, F. L.
+     T. V. Ghaemmaghami, R. Gottipati, W. Gulland, R. Hagmann, C. R.                  Aleman, D. Almeida, J. Altenschmidt, S. Altman, S. Anadkat, R. Avila,
+     Ho, D. Hogberg, J. Hu, R. Hundt, D. Hurt, J. Ibarz, A. Jaffey,                   I. Babuschkin, S. Balaji, V. Balcom, P. Baltescu, H. Bao, M. Bavarian,
+     A. Jaworski, A. Kaplan, H. Khaitan, D. Killebrew, A. Koch, N. Kumar,             J. Belgum, I. Bello, J. Berdine, G. Bernadett-Shapiro, C. Berner,
+     S. Lacy, J. Laudon, J. Law, D. Le, C. Leary, Z. Liu, K. Lucke,                   L. Bogdonoff, O. Boiko, M. Boyd, A.-L. Brakman, G. Brockman,
+     A. Lundin, G. MacKean, A. Maggiore, M. Mahony, K. Miller, R. Na-                 T. Brooks, M. Brundage, K. Button, T. Cai, R. Campbell, A. Cann,
+     garajan, R. Narayanaswami, R. Ni, K. Nix, T. Norrie, M. Omernick,                B. Carey, C. Carlson, R. Carmichael, B. Chan, C. Chang, F. Chantzis,
+     N. Penukonda, A. Phelps, J. Ross, M. Ross, A. Salek, E. Samadiani,               D. Chen, S. Chen, R. Chen, J. Chen, M. Chen, B. Chess, C. Cho,
+     C. Severn, G. Sizikov, M. Snelham, J. Souter, D. Steinberg, A. Swing,            C. Chu, H. W. Chung, D. Cummings, J. Currier, Y. Dai, C. Decareaux,
+     M. Tan, G. Thorson, B. Tian, H. Toma, E. Tuttle, V. Vasudevan,                   T. Degry, N. Deutsch, D. Deville, A. Dhar, D. Dohan, S. Dowling,
+     R. Walter, W. Wang, E. Wilcox, and D. H. Yoon, “In-Datacenter                    S. Dunning, A. Ecoffet, A. Eleti, T. Eloundou, D. Farhi, L. Fedus,
+     Performance Analysis of a Tensor Processing Unit,” in Proceedings of             N. Felix, S. P. Fishman, J. Forte, I. Fulford, L. Gao, E. Georges,
+     the International Symposium on Computer Architecture (ISCA), 2017.               C. Gibson, V. Goel, T. Gogineni, G. Goh, R. Gontijo-Lopes, J. Gor-
+ [3] Amazon, “AWS Inferentia: High Performance Machine Learning Infer-                don, M. Grafstein, S. Gray, R. Greene, J. Gross, S. S. Gu, Y. Guo,
+     ence Chip,” https://aws.amazon.com/machine-learning/inferentia/, 2018.           C. Hallacy, J. Han, J. Harris, Y. He, M. Heaton, J. Heidecke, C. Hesse,
+ [4] A. Krizhevsky, I. Sutskever, and G. E. Hinton, “Imagenet Classification          A. Hickey, W. Hickey, P. Hoeschele, B. Houghton, K. Hsu, S. Hu,
+     with Deep Convolutional Neural Networks,” in Proceedings of the                  X. Hu, J. Huizinga, S. Jain, S. Jain, J. Jang, A. Jiang, R. Jiang,
+     Conference on Neural Information Processing Systems (NeurIPS), 2012.             H. Jin, D. Jin, S. Jomoto, B. Jonn, H. Jun, T. Kaftan, Łukasz Kaiser,
+ [5] I. J. Goodfellow, J. Pouget-Abadie, M. Mirza, B. Xu, D. Warde-Farley,            A. Kamali, I. Kanitscheider, N. S. Keskar, T. Khan, L. Kilpatrick,
+     S. Ozair, A. Courville, and Y. Bengio, “Generative adversarial networks,”        J. W. Kim, C. Kim, Y. Kim, J. H. Kirchner, J. Kiros, M. Knight,
+     2014.                                                                            D. Kokotajlo, Łukasz Kondraciuk, A. Kondrich, A. Konstantinidis,
+ [6] K. He, X. Zhang, S. Ren, and J. Sun, “Deep Residual Learning for Image           K. Kosic, G. Krueger, V. Kuo, M. Lampe, I. Lan, T. Lee, J. Leike,
+     Recognition,” in Proceedings of the Conference on Computer Vision and            J. Leung, D. Levy, C. M. Li, R. Lim, M. Lin, S. Lin, M. Litwin,
+     Pattern Recognition (CVPR), 2016.                                                T. Lopez, R. Lowe, P. Lue, A. Makanju, K. Malfacini, S. Manning,
+ [7] A. Vaswani, N. Shazeer, N. Parmar, J. Uszkoreit, L. Jones, A. N.                 T. Markov, Y. Markovski, B. Martin, K. Mayer, A. Mayne, B. McGrew,
+     Gomez, L. u. Kaiser, and I. Polosukhin, “Attention is all you need,”             S. M. McKinney, C. McLeavey, P. McMillan, J. McNeil, D. Medina,
+     in Proceedings of the Conference on Neural Information Processing                A. Mehta, J. Menick, L. Metz, A. Mishchenko, P. Mishkin, V. Monaco,
+     Systems (NeurIPS), 2017.                                                         E. Morikawa, D. Mossing, T. Mu, M. Murati, O. Murk, D. Mély,
+ [8] OpenAI, “Chatgpt,” https://openai.com/blog/chat-gpt-3-launched/, 2020,           A. Nair, R. Nakano, R. Nayak, A. Neelakantan, R. Ngo, H. Noh,
+     accessed: April 25, 2023.                                                        L. Ouyang, C. O’Keefe, J. Pachocki, A. Paino, J. Palermo, A. Pantu-
+ [9] Xla developer guide. [Online]. Available: https://openxla.org/xla                liano, G. Parascandolo, J. Parish, E. Parparita, A. Passos, M. Pavlov,
+[10] T. Chen, T. Moreau, Z. Jiang, L. Zheng, E. Yan, H. Shen, M. Cowan,               A. Peng, A. Perelman, F. de Avila Belbute Peres, M. Petrov, H. P.
+     L. Wang, Y. Hu, L. Ceze, C. Guestrin, and A. Krishnamurthy, “TVM:                de Oliveira Pinto, Michael, Pokorny, M. Pokrass, V. H. Pong, T. Powell,
+     An Automated End-to-end Optimizing Compiler for Deep Learning,” in               A. Power, B. Power, E. Proehl, R. Puri, A. Radford, J. Rae, A. Ramesh,
+     USENIX Symposium on Operating Systems Design and Implementation                  C. Raymond, F. Real, K. Rimbach, C. Ross, B. Rotsted, H. Roussez,
+     (OSDI), 2018.                                                                    N. Ryder, M. Saltarelli, T. Sanders, S. Santurkar, G. Sastry, H. Schmidt,
+[11] H. T. Kung and C. E. Leiserson, “Systolic arrays (for vlsi),” in Sparse          D. Schnurr, J. Schulman, D. Selsam, K. Sheppard, T. Sherbakov,
+     Matrix Proceedings 1978, vol. 1. Society for industrial and applied              J. Shieh, S. Shoker, P. Shyam, S. Sidor, E. Sigler, M. Simens, J. Sitkin,
+     mathematics Philadelphia, PA, USA, 1979, pp. 256–282.                            K. Slama, I. Sohl, B. Sokolowsky, Y. Song, N. Staudacher, F. P. Such,
+[12] K.-C. Hsu and H.-W. Tseng, “Accelerating applications using edge                 N. Summers, I. Sutskever, J. Tang, N. Tezak, M. B. Thompson, P. Tillet,
+     tensor processing units,” in Proceedings of the International Conference         A. Tootoonchian, E. Tseng, P. Tuggle, N. Turley, J. Tworek, J. F. C.
+     for High Performance Computing, Networking, Storage and Analysis,                Uribe, A. Vallone, A. Vijayvergiya, C. Voss, C. Wainwright, J. J. Wang,
+     ser. SC ’21. New York, NY, USA: Association for Computing                        A. Wang, B. Wang, J. Ward, J. Wei, C. Weinmann, A. Welihinda,
+     Machinery, 2021. [Online]. Available: https://doi.org/10.1145/3458817.           P. Welinder, J. Weng, L. Weng, M. Wiethoff, D. Willner, C. Winter,
+     3476177                                                                          S. Wolrich, H. Wong, L. Workman, S. Wu, J. Wu, M. Wu, K. Xiao,
+[13] Y. Zhang, P.-A. Tsai, and H.-W. Tseng, “Simd2: a generalized matrix              T. Xu, S. Yoo, K. Yu, Q. Yuan, W. Zaremba, R. Zellers, C. Zhang,
+     instruction set for accelerating tensor computation beyond gemm,” in             M. Zhang, S. Zhao, T. Zheng, J. Zhuang, W. Zhuk, and B. Zoph, “Gpt-
+     Proceedings of the 49th Annual International Symposium on Computer               4 technical report,” 2024.
+     Architecture, ser. ISCA ’22. New York, NY, USA: Association                 [20] C. Radoi, S. J. Fink, R. Rabbah, and M. Sridharan, “Translating impera-
+     for Computing Machinery, 2022, p. 552–566. [Online]. Available:                  tive code to mapreduce,” in Proceedings of the 2014 ACM International
+     https://doi.org/10.1145/3470496.3527411                                          Conference on Object Oriented Programming Systems Languages &
+[14] M. Chen, J. Tworek, H. Jun, Q. Yuan, H. P. d. O. Pinto, J. Kaplan,               Applications, ser. OOPSLA ’14. New York, NY, USA: ACM, 2014,
+     H. Edwards, Y. Burda, N. Joseph, G. Brockman et al., “Evaluating large           pp. 909–927.
+     language models trained on code,” arXiv preprint arXiv:2107.03374,          [21] S. Bhatia, S. Kohli, S. A. Seshia, and A. Cheung, “Building Code Tran-
+     2021.                                                                            spilers for Domain-Specific Languages Using Program Synthesis,” in
+[15] E. Nijkamp, B. Pang, H. Hayashi, L. Tu, H. Wang, Y. Zhou, S. Savarese,           37th European Conference on Object-Oriented Programming (ECOOP
+     and C. Xiong, “Codegen: An open large language model for code with               2023), 2023.
+     multi-turn program synthesis,” arXiv preprint arXiv:2203.13474, 2022.       [22] B. Mariano, Y. Chen, Y. Feng, G. Durrett, and I. Dillig, “Automated
+[16] N. Jain, K. Han, A. Gu, W.-D. Li, F. Yan, T. Zhang, S. Wang,                     transpilation of imperative to functional code using neural-guided
+     A. Solar-Lezama, K. Sen, and I. Stoica, “Livecodebench: Holistic and             program synthesis,” Proc. ACM Program. Lang., vol. 6, no. OOPSLA1,
+     contamination free evaluation of large language models for code,” arXiv          Apr. 2022. [Online]. Available: https://doi.org/10.1145/3527315
+     preprint arXiv:2403.07974, 2024.                                            [23] B. Roziere, J. Gehring, F. Gloeckle, S. Sootla, I. Gat, X. E. Tan, Y. Adi,
+[17] S. G. Patil, T. Zhang, X. Wang, and J. E. Gonzalez, “Gorilla:                    J. Liu, T. Remez, J. Rapin et al., “Code llama: Open foundation models
+     Large language model connected with massive apis,” arXiv preprint                for code,” arXiv preprint arXiv:2308.12950, 2023.
+     arXiv:2305.15334, 2023.                                                     [24] C. Cummins, V. Seeker, D. Grubisic, M. Elhoushi, Y. Liang,
+[18] T. B. Brown, B. Mann, N. Ryder, M. Subbiah, J. Kaplan, P. Dhariwal,              B. Roziere, J. Gehring, F. Gloeckle, K. Hazelwood, G. Synnaeve et al.,
+     A. Neelakantan, P. Shyam, G. Sastry, A. Askell, S. Agarwal, A. Herbert-          “Large language models for compiler optimization,” arXiv preprint
+     Voss, G. Krueger, T. Henighan, R. Child, A. Ramesh, D. M. Ziegler,               arXiv:2309.07062, 2023.
+     J. Wu, C. Winter, C. Hesse, M. Chen, E. Sigler, M. Litwin, S. Gray,         [25] Q. Huang, C. Hong, J. Wawrzynek, M. Subedar, and Y. S. Shao,
+     “Learning a continuous and reconstructible latent space for hardware
+     accelerator design,” in Proceedings of the International Symposium on
+     Performance Analysis of Systems and Software (ISPASS), 2022.
+[26] C. Hong, Q. Huang, G. Dinh, M. Subedar, and Y. S. Shao, “Dosa:
+     Differentiable model-based one-loop search for dnn accelerators,” in
+     IEEE/ACM International Symposium on Microarchitecture (MICRO),
+     2023.
+[27] A. Parashar, P. Raina, Y. S. Shao, Y.-H. Chen, V. A. Ying, A. Mukkara,
+     R. Venkatesan, B. Khailany, S. W. Keckler, and J. Emer, “Timeloop: A
+     systematic approach to dnn accelerator evaluation,” in Proceedings of
+     the International Symposium on Performance Analysis of Systems and
+     Software (ISPASS), 2019.
+[28] J. Ragan-Kelley, C. Barnes, A. Adams, S. Paris, F. Durand, and
+     S. Amarasinghe, “Halide: a language and compiler for optimizing
+     parallelism, locality, and recomputation in image processing pipelines,”
+     SIGPLAN Not., vol. 48, no. 6, p. 519–530, jun 2013. [Online].
+     Available: https://doi.org/10.1145/2499370.2462176
+[29] L. Zheng, C. Jia, M. Sun, Z. Wu, C. H. Yu, A. Haj-Ali, Y. Wang, J. Yang,
+     D. Zhuo, K. Sen et al., “Ansor: Generating {High-Performance} tensor
+     programs for deep learning,” in 14th USENIX symposium on operating
+     systems design and implementation (OSDI 20), 2020, pp. 863–879.
+[30] S. M. Neuman, T. Koolen, J. Drean, J. E. Miller, and S. Devadas,
+     “Benchmarking and workload analysis of robot dynamics algorithms,”
+     in 2019 IEEE/RSJ International Conference on Intelligent Robots and
+     Systems (IROS), 2019, pp. 5235–5242.
+[31] D. Nikiforov, S. C. Dong, C. L. Zhang, S. Kim, B. Nikolic, and Y. S.
+     Shao, “RosÉ: A hardware-software co-simulation infrastructure enabling
+     pre-silicon full-stack robotics soc evaluation,” in Proceedings of the 50th
+     Annual International Symposium on Computer Architecture, ser. ISCA
+     ’23. New York, NY, USA: Association for Computing Machinery,
+     2023. [Online]. Available: https://doi.org/10.1145/3579371.3589099
+[32] H. Genc, S. Kim, A. Amid, A. Haj-Ali, V. Iyer, P. Prakash, J. Zhao,
+     D. Grubb, H. Liew, H. Mao, A. Ou, C. Schmidt, S. Steffl, J. Wright,
+     I. Stoica, J. Ragan-Kelley, K. Asanovic, B. Nikolic, and Y. S. Shao,
+     “Gemmini: Enabling systematic deep-learning architecture evaluation
+     via full-stack integration,” in 2021 58th ACM/IEEE Design Automation
+     Conference (DAC), 2021.
+[33] K. Nguyen, S. Schoedel, A. Alavilli, B. Plancher, and Z. Manchester,
+     “Tinympc: Model-predictive control on resource-constrained microcon-
+     trollers,” in IEEE International Conference on Robotics and Automation
+     (ICRA), 2024.
+[34] R. Tedrake, Underactuated Robotics, 2023. [Online]. Available:
+     https://underactuated.csail.mit.edu
+[35] S. Bubeck, V. Chandrasekaran, R. Eldan, J. Gehrke, E. Horvitz, E. Ka-
+     mar, P. Lee, Y. T. Lee, Y. Li, S. Lundberg, H. Nori, H. Palangi, M. T.
+     Ribeiro, and Y. Zhang, “Sparks of artificial general intelligence: Early
+     experiments with gpt-4,” 2023.
+[36] C. Lee, A. Mahmoud, M. Kurek, S. Campanoni, D. Brooks, S. Chong,
+     G.-Y. Wei, and A. M. Rush, “Guess & sketch: Language model guided
+     transpilation,” 2024.
+[37] Y. Ikarashi, G. L. Bernstein, A. Reinking, H. Genc, and J. Ragan-Kelley,
+     “Exocompilation for productive programming of hardware accelerators,”
+     in Proceedings of the 43rd ACM SIGPLAN International Conference on
+     Programming Language Design and Implementation, ser. PLDI 2022.
+     New York, NY, USA: Association for Computing Machinery, 2022, p.
+     703–718. [Online]. Available: https://doi.org/10.1145/3519939.3523446
+[38] “Polybench,” https://github.com/MatthiasJReisinger/PolyBenchC-4.2.1,
+     accessed: 2024-04-08.
+[39] R. J. Harrison, G. Beylkin, F. A. Bischoff, J. A. Calvin, G. I. Fann,
+     J. Fosso-Tande, D. Galindo, J. R. Hammond, R. Hartman-Baker, J. C.
+     Hill, J. Jia, J. S. Kottmann, M.-J. Yvonne Ou, J. Pei, L. E. Ratcliff, M. G.
+     Reuter, A. C. Richie-Halford, N. A. Romero, H. Sekino, W. A. Shelton,
+     B. E. Sundahl, W. S. Thornton, E. F. Valeev, A. Vázquez-Mayagoitia,
+     N. Vence, T. Yanai, and Y. Yokoi, “Madness: A multiresolution, adaptive
+     numerical environment for scientific simulation,” SIAM Journal on
+     Scientific Computing, vol. 38, no. 5, pp. S123–S142, 2016. [Online].
+     Available: https://doi.org/10.1137/15M1026171
+                                                                               A PPENDIX A
+                                                                     P ROMPTS FOR C ODE T RANSLATION
+
+// defined functions
+
+#define config_ex(dataflow, act, A_transpose, B_transpose)
+// configure the state of the accelerator
+// dataflow is WEIGHT_STATIONARY or OUTPUT_STATIONARY
+// act is the activation function, options are NO_ACTIVATION, RELU, LAYERNORM, IGELU, SOFTMAX
+// A_transpose is a boolean value that represents whether the matrix A is transposed
+// B_transpose is a boolean value that represents whether the matrix B is transposed
+
+#define config_ld(cols, id)
+// configure mvin instructions
+// cols = number of cols in matrix in DRAM
+// id = id of mvin instruction; id = 0 for mvin, 1 for mvin2, 2 for mvin3
+
+#define mvin(dram_addr, spad_addr, cols, rows)
+// mvin from DRAM to scratchpad
+// mvin, configured by config_ld(..., 0)
+// requires rows must be less than or equal to DIM
+
+#define mvin2(dram_addr, spad_addr, cols, rows)
+// mvin from DRAM to scratchpad
+// mvin2, configured by config_ld(..., 1)
+// requires rows must be less than or equal to DIM
+
+#define mvin3(dram_addr, spad_addr, cols, rows)
+// mvin from DRAM to scratchpad
+// mvin3, configured by config_ld(..., 2)
+// requires rows must be less than or equal to DIM
+
+// A = input matrix
+// B = weight matrix
+// C = output matrix
+// assume a weight-stationary dataflow
+
+#define preload_zeros(C_acc_addr)
+// preload zeros to the systolic array and set the output address in the accumulator to C_acc_addr
+
+#define preload(B_spad_addr, C_acc_addr, B_cols, B_rows, C_cols, C_rows)
+// preload weights, B
+// B must be preloaded before compute
+// B must have been moved in to the scratchpad first
+// B_cols must be less than or equal to DIM, B_rows must be less than or equal to DIM, C_cols must be less than or equal to DIM, C_rows must be less than or equal to DIM
+// must run to change the output address to C_acc_addr
+// B_spad_addr = 0xffffffff if B already preloaded
+
+#define compute_preloaded(A_spad_addr, bias_spad_addr, A_cols, A_rows, bias_cols, bias_rows)
+// compute
+// A must have been moved in to the scratchpad first
+// first compute after preload, does not accumulate C
+// A_cols must be less than or equal to DIM, A_rows must be less than or equal to DIM, bias_cols must be less than or equal to DIM, bias_rows must be less than or equal to DIM
+// bias_spad_addr = 0xffffffff if no bias
+// if there is a bias, bias_cols and bias_rows are probably equal to B_cols and B_rows from preload instruction
+
+#define compute_accumulated(A_spad_addr, bias_spad_addr, A_cols, A_rows, bias_cols, bias_rows)
+// compute
+// A must have been moved in to the scratchpad first
+// accumulates to same C as previous compute
+// A_cols must be less than or equal to DIM, A_rows must be less than or equal to DIM, bias_cols must be less than or equal to DIM, bias_rows must be less than or equal to DIM
+// bias_spad_addr = 0xffffffff if no bias
+// if there is a bias, bias_cols and bias_rows are probably equal to B_cols and B_rows from preload instruction
+
+#define config_st(cols)
+// configure mvout instruction
+// cols = number of columns of matrix in DRAM
+
+#define mvout(dram_addr, acc_addr, cols, rows)
+// mvout from accumulator to DRAM
+// requires rows must be less than or equal to DIM
+
+#define fence() asm volatile("fence")
+// fence
+
+’’’
+Gemmini’s private memory is "row-addressed", where each row is DIM elements wide, where DIM is the number of PEs across the width of the systolic array. These elements will be of type
+       inputType in the scratchpad, and of type accType in the accumulator.
+
+Every private Gemmini memory address is 32 bits long. The three most signficant bits are reserved, and have special meanings:
+
+      Bit 31 (the MSB) is 0 if we are addressing the scratchpad, and 1 if we are addressing the accumulator.
+      Bit 30 is ignored if we are addressing the scratchpad, or if we are reading from the accumulator. If, instead, we are writing to the accumulator, then bit 30 is 0 if we want to overwrite
+             the data at that address, and 1 if we want to accumulate on top of the data already at that address.
+      Bit 29 is ignored if we are addressing the scratchpad, or if we are writing to the accumulator. If, instead, we are reading from the accumulator, then bit 29 is 0 if we want to read
+             scaled-down inputType data from the accumulator, and 1 if we want to read accType data from the accumulator.
+          If bit 29 is 1 for an accumulator read address, then we do not apply activation functions or scaling to the output of the accumulator.
+’’’
+
+
+
+
+                                                               Fig. 2. Gemmini ISA specification from Section IV-A.
+Gemmini is a systolic array accelerator with a scratchpad, a DIM by DIM systolic array, an accumualator, and a backing DRAM.
+The set of available functions for the Gemmini accelerator are as follows.
+
+<insert ISA prompt here>
+
+Your task is to rewrite the given ‘test‘ C++ Function. You need to use only the set of provided functions and constants to achieve this.
+      The rewritten program should be semantically equivalent to the ‘test‘ function.
+Please make sure that the generated code fully computes the desired operation and that the output is correct. It is essential and
+     important that function arguments such as rows and columns should not violate constraints such as "less than or equal to".
+Recall that systolic array size is 4 by 4 (DIM equal to 4) and each element is 4 bytes.
+Example 1 is a simple example which should only be used for style inspiration. Write the low level code for Example 2.
+
+
+
+                                  Fig. 3. Code translation task description, as described in Sections III-B and IV-A.
+
+
+
+
+Your task is to optimize the given program. The program can be optimized by reducing the number of instructions. Instructions can be
+     reduced by minimizing the data movement, reordering computations, and merging instructions. The rewritten program should be
+     semantically equivalent to the original program. Do not use any loops. Systolic array size is 4x4 (DIM=4) and each element is 4
+     bytes.
+// heuristics:
+1. moving data ahead of time helps
+2. do not remove any compute instruction unless it can merged or replaced by another instruction
+3. do not remove any preload instruction unless B_spad_addr and C_spad_addr are the same as the previous preload instruction
+4. number of mvin rows <= 4
+
+<insert ISA prompt here>
+
+<insert unoptimized block here>
+
+
+
+                                               Fig. 4. Task description for optimizing blocks of code.
+
+
+
+
+Your task is to optimize the given program. Generate only a plan to optimize the given program. The rewritten program should be
+     semantically equivalent to the original program. Do not use any loops. Systolic array size is 4x4 (DIM=4) and each element is 4
+     bytes.
+// Instructions:
+1. The exeuction order of the blocks can be changed. Generate the block ordering as a plan. Do not optimize the instructions within
+     block. Return the plan as a list of blocks.
+
+<insert ISA prompt here>
+
+<insert unoptimized code here>
+
+
+
+                       Fig. 5. Task description for reordering the blocks of unoptimized code for generating optimized code.
+Below we describe the functions present in the input code.
+
+‘‘‘
+void tiled_matmul_outer_eigen (
+    float *A,
+    float *B,
+    float *C,
+    int i, int k, int j,
+    bool transpose_A, bool transpose_B
+) {
+    for (int i_ctr = 0; i_ctr < i; i_ctr++) {
+        for (int j_ctr = 0; j_ctr < j; j_ctr++) {
+            for (int k_ctr = 0; k_ctr < k; k_ctr++) {
+                float A_elem = A_transpose ? A[k][i] : A[i][k];
+                float B_elem = B_transpose ? B[j][k] : B[k][j];
+                C[i][j] += A_elem * B_elem;
+            }
+        }
+    }
+}
+
+void tiled_matmul_outer_eigen_bias (
+    float *A,
+    float *B,
+    float *D,
+    float *C,
+    int i, int k, int j,
+    bool transpose_A, bool transpose_B, bool sub
+) {
+    for (int i_ctr = 0; i_ctr < i; i_ctr++) {
+        for (int j_ctr = 0; j_ctr < j; j_ctr++) {
+            if (sub) {
+                C[i_ctr][j_ctr] -= D[i_ctr][j_ctr];
+            } else {
+                C[i_ctr][j_ctr] += D[i_ctr][j_ctr];
+            }
+            for (int k_ctr = 0; k_ctr < k; k_ctr++) {
+                float A_elem = A_transpose ? A[k_ctr][i_ctr] : A[i_ctr][k_ctr];
+                float B_elem = B_transpose ? B[j_ctr][k_ctr] : B[k_ctr][j_ctr];
+                C[i_ctr][j_ctr] += A_elem * B_elem;
+            }
+        }
+    }
+}
+‘‘‘
+
+
+
+                                 Fig. 6. Code implementation of input functions, as described in Section IV-A1.
+Below we describe the functions present in the input code.
+
+‘‘‘
+void tiled_matmul_outer_eigen (
+    const Matrix<float, Dynamic, Dynamic, RowMajor>&A,
+    const Matrix<float, Dynamic, Dynamic, RowMajor>&B,
+    Matrix<float, Dynamic, Dynamic, RowMajor>&C,
+    int i, int k, int j,
+    bool transpose_A, bool transpose_B)
+’’’
+tiled_matmul_outer_eigen performs a matrix multiplication between a matrix in DRAM, represented as A and a matrix in DRAM, represented
+     as B. The result is stored in DRAM, represented as C.
+The dimensions of A are i by k, the dimensions of B are k by j, and the dimensions of C are i by j. transpose_A and transpose_B are
+     boolean values that represent whether the matrix A and B are transposed respectively.
+Matrix size is represented as rows x cols, but matrices may be transposed.
+’’’
+
+void tiled_matmul_outer_eigen_bias (
+    const Matrix<float, Dynamic, Dynamic, RowMajor>&A,
+    const Matrix<float, Dynamic, Dynamic, RowMajor>&B,
+    Matrix<float, Dynamic, Dynamic, RowMajor>&D,
+    Matrix<float, Dynamic, Dynamic, RowMajor>&C,
+    int i, int k, int j,
+    bool transpose_A, bool transpose_B, bool sub)
+’’’
+tiled_matmul_outer_eigen_bias performs a matrix multiplication between a matrix in DRAM, represented as A, and a matrix in DRAM,
+     represented as B. It also adds a bias, stored in DRAM and represented as D, to the final output.
+The bias is added if sub is false, and subtracted if sub is true. The result is stored in DRAM, represented as C.
+The dimensions of A are i by k, the dimensions of B are k by j, the dimensions of D are i by j, and the dimensions of C are i by j.
+     transpose_A and transpose_B are boolean values that represent whether the matrix A and B are transposed respectively.
+Matrix size is represented as rows x cols, but matrices may be transposed.
+’’’
+‘‘‘
+
+
+
+                              Fig. 7. Natural language descriptions of input functions, as described in Section IV-A1.
+
+
+
+
+Example 1:
+#test function
+// Multiplication of 4x12 matrix Bdyn, transposed, and 12x1 vector p, not transposed. The matrix and vector are both stored in dram. The
+      result is stored in the 4x1 vector B_p. Systolic array size is 4x4 and each element is 4bytes.
+void test(Bdyn, p, B_p) {
+    tiled_matmul_outer_eigen(Bdyn, p, B_p, 4, 12, 1, true, false);
+}
+
+// rewritten program
+‘‘‘
+void test(Bdyn, p, B_p) {
+    config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, true, false);
+    config_st(1 * sizeof(float)); // output B_p has 1 column in DRAM
+    config_ld(4 * sizeof(float), 0); // A matrix Bdyn has 4 columns in DRAM, because it is transposed
+    config_ld(1 * sizeof(float), 1); // B matrix p has 1 column in DRAM
+    // Bdyn_sp_addr is the address of the scratchpad where the matrix Bdyn is stored
+    static uint32_t Bdyn_sp_addr = 0; // 12 rows, 0 to 11
+    // p_sp_addr is the address of the scratchpad where the vector p is stored
+    static uint32_t p_sp_addr = 12; // 12 rows, 12 to 23
+    // B_p_acc_addr is the address of the accumulator where the output B_p is stored
+    static uint32_t B_p_acc_addr = 1 << 31; // 4 rows, 0 to 3
+    mvin(Bdyn, Bdyn_sp_addr, 12, 4); // mvin Bdyn as A matrix, 4 rows, 12 cols
+    mvin2(p + 0x0, p_sp_addr, 1, 4); // mvin the first 4x1 block of p, 4 rows, 1 cols
+    preload(p_sp_addr, B_p_acc_addr, 1, 4, 1, 4); // preload p as matrix B
+    compute_preloaded(Bdyn_sp_addr, 0xffffffff, 4, 4, 1, 4); // multiply the first 4x4 block of Bdyn with the first 4x1 block of p
+    mvin2(p + 0x4, p_sp_addr + 4, 1, 4); // mvin the second 4x1 block of p, 4 rows, 1 cols
+    preload(p_sp_addr + 4, B_p_acc_addr | 1 << 30, 1, 4, 1, 4); // | 1 << 30 since we are accumulating on the same block of B_p
+    compute_preloaded(Bdyn_sp_addr + 4, 0xffffffff, 4, 4, 1, 4); // multiply the second 4x4 block of Bdyn with the second 4x1 block of p
+    mvin2(p + 0x8, p_sp_addr + 8, 1, 4); // mvin the third 4x1 block of p, 4 rows, 1 cols
+    preload(p_sp_addr + 8, B_p_acc_addr | 1 << 30, 1, 4, 1, 4); // | 1 << 30 since we are accumulating on the same block of B_p
+    compute_preloaded(Bdyn_sp_addr + 8, 0xffffffff, 4, 4, 1, 4); // multiply the third 4x4 block of Bdyn with the third 4x1 block of p
+    mvout(B_p, B_p_acc_addr, 1, 4); // 4 rows is less than or equal to DIM, 1 col, so we can mvout with one instruction
+    fence();
+}
+‘‘‘
+
+
+
+                Fig. 8. The example matrix-vector multiplication code provided for in-context learning, as described in Section IV-A.
+Example 2:
+#test function
+// Multiplication of 12x4 matrix BPA, transposed, and 4x12 matrix Kt, not transposed, minus 12x12 bias matrix Q. The matrices are all
+     stored in DRAM. The result is stored in the 12x12 matrix APBK_Q.
+void test(BPA, Kt, Q, APBK_Q) {
+    tiled_matmul_outer_eigen_bias(BPA, Kt, Q, APBK_Q, 12, 4, 12, true, false, true);
+}
+
+
+
+                              Fig. 9. Function-specific prompt for a matrix-matrix multiplication from Section IV-A2.
+
+
+
+
+// Configuration for the systolic array
+config_ex(WEIGHT_STATIONARY, NO_ACTIVATION, true, false);
+
+// Configure scratchpad and accumulator addresses
+static uint32_t BPA_sp_addr = 0;
+static uint32_t Kt_sp_addr = 12 * 4; // offset by 12 rows (each row 4 elements wide)
+static uint32_t APBK_Q_acc_addr = 1 << 31;
+static uint32_t Q_sp_addr = 24 * 4; // offset by 24 rows (each row 4 elements wide)
+
+// Configure loading and output dimensions
+config_ld(4 * sizeof(float), 0); // BPA has 4 columns in DRAM when transposed
+config_ld(12 * sizeof(float), 1); // Kt has 12 columns in DRAM
+config_st(12 * sizeof(float)); // APBK_Q has 12 columns in DRAM
+
+// Move BPA, Kt, and Q into the scratchpad
+mvin(BPA, BPA_sp_addr, 4, 12);
+mvin2(Kt, Kt_sp_addr, 12, 4);
+mvin3(Q, Q_sp_addr, 12, 12);
+
+// Perform tiled matrix multiplication and bias subtraction
+for (int i = 0; i < 12; i += 4) { // Iterate over rows of BPA and APBK_Q in blocks of 4
+    for (int j = 0; j < 12; j += 4) { // Iterate over columns of Kt and APBK_Q in blocks of 4
+        for (int k = 0; k < 4; k += 4) { // Iterate over K dimension (internal dimension of multiplication)
+            // Preload Kt blocks
+            preload(Kt_sp_addr + k * 12 + j, APBK_Q_acc_addr + i * 12 + j, 4, 4, 4, 4);
+
+            // First computation is non-accumulating
+            if (k == 0) {
+                compute_preloaded(BPA_sp_addr + i, Q_sp_addr + i * 12 + j, 4, 4, 12, 4);
+            } else {
+                compute_accumulated(BPA_sp_addr + i, Q_sp_addr + i * 12 + j, 4, 4, 12, 4);
+            }
+        }
+        // After completing K dimension, output the result to DRAM
+        mvout(APBK_Q + i * 12 + j, APBK_Q_acc_addr + i * 12 + j, 12, 4);
+    }
+}
+
+// Ensure all memory operations are completed before proceeding
+fence();
+
+
+
+                               Fig. 10. An example of correct generated code for the function described in Figure 9.
+
+
+
+
+# Prompt 1
+"The solution is slightly incorrect. Identify a few constants that could be added or replaced to make the code correct, for example
+     multipliers for iterators or sizes of operations. Replace the code with <CONST> or define your own constants."
+
+# Prompt 2
+"Fill in the constants with the correct values. Options can be selected from the set {0, 1, 3, 4, 12}."
+
+
+
+                         Fig. 11. The specific prompts used for accelerator-targeted multi-step code repair in Section IV-B.
+                                                           A PPENDIX B
+                                                       LLM AUTOSCHEDULING
+
+SYSTEM: You are an expert performance engineer with experience in optimizing numerical linear algebra kernels.
+
+USER:
+I need help with optimizing a numerical kernel. It is written in a Python DSL
+for code optimization called Exo, which is similar to Halide.
+
+Here are my relevant hardware details:
+
+- The target hardware is an x86 CPU with AVX2 support.
+- We will be targeting single-core execution, so you can ignore parallelism.
+- L1 instruction cache size: 32 KB
+- L1 data cache size: 48 KB
+- L2 cache size: 2 MB
+- L3 cache size: 36 MB
+
+Here is the kernel I need help with, written in Exo:
+
+def doitgen(A: f32[64, 64, 64] @ DRAM, C4: f32[64, 64] @ DRAM,
+            sum: f32[64] @ DRAM):
+    for r in seq(0, 64):
+        for q in seq(0, 64):
+            for p in seq(0, 64):
+                sum[p] = 0.0
+                for s in seq(0, 64):
+                    sum[p] += A[r, q, s] * C4[s, p]
+            for p in seq(0, 64):
+                A[r, q, p] = sum[p]
+
+Currently I get 5.64 GFLOPS.
+
+Please provide a step-by-step plan for optimizing the kernel.
+Once you have a plan, begin optimizing the kernel by giving me a series of
+commands, each of which are described below. I will apply the command one at a
+time, and provide you with the new kernel code and its performance.
+
+You can use the following commands:
+‘‘‘json
+{"optimization": "tile", "description": "tile the loop at ‘line‘ with ‘tile_size‘", "arguments": {"line": "source code of line to apply
+     tiling", "tile_size": "size of the tile", "outer_name": "name of the new outer loop variable", "inner_name": "name of the new inner
+      loop variable"}}
+{"optimization": "fuse", "description": "fuse the loops at ‘line1‘ and ‘line2‘", "arguments": {"line1": "source code of first line to
+     fuse", "line2": "source code of second line to fuse"}}
+{"optimization": "reorder", "description": "reorder the outer loop at ‘line‘ to be the inner loop", "arguments": {"line": "source code
+     of outer loop to reorder"}}
+{"optimization": "fission", "description": "fission the loop containing ‘line‘ into two consecutive loops, splitting at ‘line‘", "
+     arguments": {"line": "source code of line to fission at", "location": "split (before | after) ‘line‘"}}
+{"optimization": "unroll", "description": "fully unroll the loop at ‘line‘", "arguments": {"line": "source code of loop to unroll"}}
+‘‘‘
+
+When you are ready to give the optimization, end your message with JSON as follows:
+‘‘‘
+APPLY: {"optimization": "optimization name", "arguments": {"arg1": "value1", ...}}
+‘‘‘
+Only give a single command at a time. Do not give multiple commands in a single
+message.
+
+Important Notes:
+- Consider reordering loops before applying tiling or vectorization.
+- Reorder loops to maximize data reuse and minimize cache misses.
+- Assume matrices are stored in row-major order.
+- If the same source line appears multiple times in the code, end the line
+  with ‘ #N‘ where ‘N‘ is the occurrence number (0-indexed). For example,
+  ‘for i in seq(0, 32): #0‘.
+
+
+
+                                         Fig. 12. Task description for scheduling the doitgen kernel.
+ASSISTANT: To optimize the given kernel, we should focus on improving data locality and reducing cache misses. Here’s a step-by-step
+     plan:
+
+1. **Loop Reordering**: We’ll start by reordering the loops to maximize data reuse. The innermost loop should iterate over the dimension
+      that allows us to access continuous memory locations, which is beneficial for a row-major storage format.
+
+2. **Loop Tiling**: This technique will help in fitting the data accessed by the loops into the L1 or L2 cache, reducing the number of
+     cache misses.
+
+3. **Loop Unrolling**: This can help to increase the instruction level parallelism by executing multiple iterations of a loop
+     simultaneously. It can also reduce the loop overhead.
+
+4. **Loop Fusion**: If applicable, we can combine loops that iterate over the same range to reduce loop overhead and improve cache
+     locality.
+
+5. **Vectorization**: Since the target hardware supports AVX2, we should ensure that the innermost loops are conducive to vectorization
+     by the compiler, which can significantly speed up the computations.
+
+Starting with loop reordering, we aim to access ‘A‘ and ‘C4‘ in a more cache-friendly manner. Currently, the access pattern to ‘A‘ and ‘
+     C4‘ in the innermost loop (‘sum[p] += A[r, q, s] * C4[s, p]‘) suggests that reordering the loops to bring ‘s‘ loop outside could be
+      beneficial. This would align the access to ‘C4‘ continuously in memory.
+
+Let’s start by reordering the loops to bring the ‘s‘ loop outside of the ‘p‘ loop:
+
+APPLY: {"optimization": "reorder", "arguments": {"line": "for p in seq(0, 64): #1"}}
+====================================================================================================
+
+USER:
+An error occurred while applying the optimization:
+argument 1, ’nested_loops’ to reorder_loops: expected the body of the outer loop to be a single loop, but it was a def doitgen(A: f32
+      [64, 64, 64] @ DRAM, C4: f32[64, 64] @ DRAM,
+             sum: f32[64] @ DRAM):
+    for r in seq(0, 64):
+         for q in seq(0, 64):
+             ...
+             for p in seq(0, 64):
+                 A[r, q, p] = sum[p] # <-- NODE
+Please fix the error and try again.
+
+[a few more errors follow...]
+
+ASSISTANT: It appears that my previous attempts to specify the fission location were incorrect. Let’s try a different approach to
+     optimize the kernel without relying on fission at this point.
+
+Given the structure of the loops and the constraints we’re facing with the fission command, let’s attempt to optimize the kernel by
+     tiling the loops instead. Tiling can help improve cache locality and potentially expose more opportunities for optimization.
+
+We’ll start by tiling the ‘p‘ and ‘s‘ loops, which are involved in the computation ‘sum[p] += A[r, q, s] * C4[s, p]‘. This should help
+     keep the accessed data in cache, reducing cache misses. We’ll choose a tile size that is likely to fit well within the L1 cache.
+
+Let’s tile the ‘p‘ loop with a size of 16, which is a common choice for small tiles that fit well in cache lines:
+
+APPLY: {"optimization": "tile", "arguments": {"line": "for p in seq(0, 64): #1", "tile_size": "16", "outer_name": "p_outer", "inner_name
+     ": "p_inner"}}
+====================================================================================================
+
+USER:
+I have applied the optimization. The new kernel code is as follows:
+
+def doitgen(A: f32[64, 64, 64] @ DRAM, C4: f32[64, 64] @ DRAM,
+            sum: f32[64] @ DRAM):
+    for r in seq(0, 64):
+        for q in seq(0, 64):
+            for p in seq(0, 64):
+                sum[p] = 0.0
+                for s in seq(0, 64):
+                    sum[p] += A[r, q, s] * C4[s, p]
+            for p_outer in seq(0, 4):
+                for p_inner in seq(0, 16):
+                    A[r, q,
+                      p_inner + 16 * p_outer] = sum[p_inner + 16 * p_outer]
+
+The new code achieves 6.06 GFLOPS. Please give me another optimization to
+apply, using the same format as before.
+
+
+
+                 Fig. 13. LLM autoscheduling excerpt for doitgen, showing erroneous schedule commands and eventual recovery.
+ASSISTANT: It seems that directly fusing the ‘r‘ and ‘q‘ loops is not feasible due to their structural positions or other constraints in
+      the code. Let’s consider another optimization strategy that might be more straightforward to apply given the current loop
+     structure.
+
+Since we’ve seen some benefits from tiling and unrolling, let’s try to further optimize by unrolling another loop. The ‘s_outer‘ loop,
+     which controls the outer part of the tiled ‘s‘ loop, is a candidate for unrolling. This could potentially reduce loop overhead and
+     increase the efficiency of the computations inside.
+
+Here’s the command to fully unroll the ‘s_outer‘ loop:
+
+APPLY: {"optimization": "unroll", "arguments": {"line": "for s_outer in seq(0, 4):"}}
+====================================================================================================
+
+USER:
+I have applied the optimization. The new kernel code is as follows:
+
+def doitgen(A: f32[64, 64, 64] @ DRAM, C4: f32[64, 64] @ DRAM,
+            sum: f32[64] @ DRAM):
+    for r in seq(0, 64):
+        for q in seq(0, 64):
+            for p in seq(0, 64):
+                sum[p] = 0.0
+                sum[p] += A[r, q, 0] * C4[0, p]
+                sum[p] += A[r, q, 1] * C4[1, p]
+                ...
+                sum[p] += A[r, q, 62] * C4[62, p]
+                sum[p] += A[r, q, 63] * C4[63, p]
+            for p_outer in seq(0, 4):
+                A[r, q, 16 * p_outer] = sum[16 * p_outer]
+                A[r, q, 1 + 16 * p_outer] = sum[1 + 16 * p_outer]
+                ...
+                A[r, q, 14 + 16 * p_outer] = sum[14 + 16 * p_outer]
+                A[r, q, 15 + 16 * p_outer] = sum[15 + 16 * p_outer]
+
+The new code achieves 43.33 GFLOPS. Please give me another optimization to
+apply, using the same format as before.
+
+
+
+                                       Fig. 14. The LLM finds an effective transformation for doitgen.
+

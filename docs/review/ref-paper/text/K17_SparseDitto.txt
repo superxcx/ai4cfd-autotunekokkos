@@ -1,0 +1,1375 @@
+                                               SparseDitto: An Agentic Sparse Compilation
+                                         Framework through Architecture-Aware Synthesis on
+                                                               GPUs
+                                                         Shiyang Li                              Guangyan Sun                                   Jinwei Tang
+                                                     li004074@umn.edu                         sun01158@umn.edu                             tang0940@umn.edu
+                                                   University of Minnesota                   University of Minnesota                      University of Minnesota
+                                                   Minneapolis, MN, USA                      Minneapolis, MN, USA                         Minneapolis, MN, USA
+
+                                                       Yanzhi Wang                                Mingyi Hong                                  Caiwen Ding
+arXiv:2608.05033v3 [cs.DC] 10 Sep 2026
+
+
+
+
+                                                yanz.wang@northeastern.edu                     mhong@umn.edu                                 dingc@umn.edu
+                                                  Northeastern University                    University of Minnesota                      University of Minnesota
+                                                      Boston, MA, USA                        Minneapolis, MN, USA                         Minneapolis, MN, USA
+
+                                         Abstract                                                              padding makes much of the transferred data useless and re-
+                                         Sparse matrix computation performance on GPU depends on               moves that advantage. The 350× performance difference is
+                                         how representation and execution schedule match the input             caused only by the representation and its associated kernel.
+                                         structure and target hardware. No single implementation               This example exposes a basic challenge for sparse matrix
+                                         consistently dominates across sparsity patterns, operators,           computing on GPU. A high-performance sparse implementa-
+                                         and hardwares. Existing sparse compilers and specialized              tion needs to match its representation and execution strategy
+                                         systems cannot cover all of them simultaneously.                      to the structure of the input.
+                                            We present SparseDitto, an agentic sparse compilation                 Further fundamental challenge is that sparse GPU perfor-
+                                         framework for sparse matrix computation on GPUs. It jointly           mance depends on three coupled implementation choices
+                                         synthesizes representation, execution schedule, and hard-             (Figure 1a). The sparse representation determines the layout
+                                         ware mapping in a unified compilation plan. Structural anal-          of values and metadata. The execution schedule determines
+                                         ysis and a learned template-ranking prior guide architecture-         workload partitioning, thread mapping, and data movement.
+                                         aware synthesis. LLM-guided lowering realizes each plan               Hardware mapping further binds these choices to tile sizes,
+                                         as CUDA code, while target-GPU profiling drives plan re-              launch configurations, and on-chip resources on the target
+                                         finement. SparseDitto covers multiple operators, e.g., SpMV,          GPU.
+                                         SpMM, and SpGEMM, and various representations within                     Current state-of-the-art (SOTA) approaches follow three
+                                         one framework. It can also automatically adapt to different           main directions. First, specialized sparse libraries and kernels
+                                         hardwares. Across various SuiteSparse matrices, SparseDitto           encode expert-designed optimizations for particular opera-
+                                         achieves geometric-mean speedups over cuSPARSE of 2.68×               tors, sparsity patterns, or hardware features [4, 7, 30]. Second,
+                                         on an NVIDIA RTX PRO 6000 and 2.79× on an NVIDIA                      sparse compilers and design-space search systems expose
+                                         H200 (up to 146.61×). Its generated SpMM kernels accelerate           broader choices of representations and schedules [6, 12, 31].
+                                         full-batch GCN training by up to 3.39×.                               Third, using LLM-based CUDA programming agents to gen-
+                                                                                                               erate and optimize GPU kernels through iterative coding,
+                                         Keywords: sparse matrix computation, GPU kernel synthe-               compilation, profiling, and refinement [15, 22, 33]. These
+                                         sis, sparse compilation framework                                     directions provide optimization mechanisms, but they par-
+                                                                                                               tially addressed the challenges. The key missing capability is
+                                         1   Introduction                                                      to coordinate sparse-specific representation and scheduling
+                                         Sparse matrix operations are core building blocks in scientific       decisions with flexible code construction and target-specific
+                                         computing, graph analytics, and machine learning [12, 16,             hardware adaptation.
+                                         24, 28, 29]. Their performance on GPUs can change by orders              We study three representative operator-specialized sys-
+                                         of magnitude even when the matrix, operator, library, and             tems and one compiler-based system: CB-SpMV [4], DTC-
+                                         GPU remain unchanged. For one matrix with 355 K nonze-                SpMM [7], HSMU-SpGEMM [30], and SparseTIR [31]. We
+                                         ros, cuSPARSE completes SpMM in 37 𝜇s using CSR but re-               obtain two key observations. First, sparse optimization
+                                         quires 13 ms using Blocked-ELL. Blocked-ELL regularizes               is highly asymmetric. A compatible representation and
+                                         sparse computation by storing each block row with a com-              schedule can provide meaningful gains, while a poor match
+                                         mon number of blocks, which can expose efficient blocked              can cause orders-of-magnitude slowdowns. The best alterna-
+                                         execution. On this irregular matrix, however, the required            tive format improves SpMV by up to 1.47× and SpMM by up
+                                                                                                           1
+                                                                                                                                                                 Li et al.
+
+
+    Sparse matrix operator design space                                                                  structure. A general solution needs both structured sparse
+    CB-SpMV                       On-chip
+                                 resources
+                                                        DTC-SpMM                                         optimization and the ability to adapt to the target GPU.
+    Cache locality                              θH      Tensor Cores                                        Our target is to end the game of designing a separate
+                                        T3               CUDA core/                                      sparse optimization for every limited use case and hardware
+                                                         Tensor-core/
+                                                                             SparseDitto
+              L            T1                            CTA
+                                                                           Π = R, S, θH                  platform. We seek a framework that can combine existing
+                                                Π
+                                                                            R ↔ S ↔ θH                   sparse optimization strategies, use each where it fits, and
+          R
+                                                            Tile                                         adapt to new GPU platforms with minimal additional human
+                                                            shape
+                                                                           Joint synthesis               effort. This goal leads to three requirements. The framework
+               I           T2    Joint synthesis
+                                                                         across design space
+                                                        SparseTIR                                        must jointly reason about representation, execution schedule,
+    CSR5
+                                                     D Formats +                                         and hardware mapping. It must use structural analysis to
+    Tile descriptors                                    schedules
+                                P         S                                                              guide these choices. It must also incorporate target-GPU
+                           HSMU-SpGEMM
+                           Accumulator design
+                                                                                                         measurements when static analysis is insufficient.
+              Template                          Plan                                                        In this paper, we present SparseDitto, the first agentic
+                                                                                                         sparse compilation framework that automatically specializes
+              (a) Design space of sparse matrix operators
+                                                                                                         GPU kernels for a given sparse matrix, operator, and target
+            Offline
+          Measurement
+                                           Learned Cost                                                  GPU. As shown in Figure 1b, SparseDitto treats sparse kernel
+                                              Model
+            Corpus                                                                                       construction as a compilation problem. Architecture-aware
+     New Sparse
+                                                                                                         synthesis builds a unified plan for representation, execution
+                                       Architecture-Aware
+      Workload
+      Sparse matrix data
+                                          Synthesizer
+                                                                                      Specialized
+                                                                                                         schedule, and hardware mapping. Agentic lowering realizes
+      SpMV / SpMM /                                                      Agentic
+      SpGEMM
+      Dense width K
+                                    Compilation Plan                    Lowering
+                                                                                     Sparse Kernel       the plan as a specialized CUDA implementation for repeated
+                                                                                                         execution. Subsequent calls reuse it for the same sparsity
+  New Target GPU                                                        Validation
+   SM count                                                                  &
+                                                                                                         structure and operator configuration on the target GPU.
+   Cache size (L1/2)                    Profile-grounded refinement
+                                                                         Profiling
+   On-chip resource                                                                                         In summary, this paper makes the following contributions:
+                                                                                                              • A unified sparse kernel compilation framework
+                                 (b) SparseDitto workflow                                                        on GPUs. We formulate sparse GPU kernel compi-
+                                                                                                                 lation as the joint choice of data representation, ex-
+Figure 1. SparseDitto’s design space and compilation work-
+                                                                                                                 ecution schedule, and target-specific hardware map-
+flow. Prior-work annotations in (a) highlight representative
+                                                                                                                 ping. The formulation captures the major implementa-
+mechanisms.
+                                                                                                                 tion decisions shared by SpMV, SpMM, and SpGEMM
+                                                                                                                 within one framework.
+to 2.8×, while a poor pairing loses up to 350×. Second, no                                                    • Structure-guided and architecture-aware synthe-
+fixed implementation consistently dominates across                                                               sis. A structural analysis computes 36 features that
+sparsity patterns, operators, and GPUs. CB-SpMV works                                                            describe the sparsity pattern, representation overhead,
+well on cache-friendly blocked inputs. DTC-SpMM benefits                                                         and operator-dependent intermediate work. An inter-
+matrices that keep enough useful work inside compressed                                                          pretable additive energy model serves as a learned cost
+Tensor-Core blocks. HSMU-SpGEMM performs well when                                                               model and ranks established optimization templates
+its hash accumulator matches the intermediate-product dis-                                                       from an offline measurement corpus. An architecture-
+tribution. Their relative performance also changes with the                                                      aware synthesis stage combines this ranking with
+GPU architecture and CUDA runtime version.                                                                       static workload bounds and target-GPU constraints
+   The three SOTA directions leave complementary gaps.                                                           to construct candidate compilation plans.
+Specialized kernels cover only the sparsity patterns, oper-                                                   • LLM-guided lowering with profile-guided opti-
+ators, and hardware assumptions for which they were de-                                                          mization. SparseDitto lowers each compilation plan
+signed. Sparse compilers and design-space search systems                                                         into CUDA using an LLM-guided coding stage and
+broaden the optimization space, but their coverage is still                                                      a set of supported sparse optimization mechanisms.
+bounded by developer-provided static rules. Search can also                                                      Compilation and numerical validation check each can-
+be expensive. AlphaSparse [6], for example, can spend hours                                                      didate. Runtime measurements and profiling on the
+constructing a specialized SpMV implementation through of-                                                       target GPU guide later changes to the representation,
+fline search. General CUDA programming agents offer more                                                         schedule, and hardware mapping. The fastest valid
+flexible code construction, but they lack sparse-specific guid-                                                  implementation is retained for reuse.
+ance for choosing representations and execution schedules.                                                  We evaluate SparseDitto on 60 SuiteSparse matrices, cov-
+A functionally correct kernel can therefore remain ineffi-                                               ering SpMV, SpMM at four dense widths, and SpGEMM.
+cient when these high-level decisions do not match the input                                             SparseDitto reaches a geometric-mean speedup of 2.68× over
+                                                                                                         cuSPARSE on an RTX PRO 6000, with a maximum of 146.61×.
+                                                                                                     2
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+On an H200, it reaches 2.79×, with a maximum of 78.5×. The                   The observed spread follows the assumptions of each im-
+specialized SpMM kernels also accelerate full-batch GCN                   plementation. SELL-C wins by up to 1.47× on a stencil with
+training by up to 3.39×.                                                  only 0.08% slice padding. It loses 33× when uneven row
+                                                                          lengths inflate storage by 30×. BSR wins 1.25× when occu-
+2     Background and Motivation                                           pied 16×16 tiles are 87% dense. It falls to 0.04× on power-law
+2.1   Sparse Matrix Operators on GPUs                                     graphs because the occupied blocks contain mostly zeros.
+The sparsity pattern determines the distribution of nonzeros,             COO pays for explicit row metadata and reductions on regu-
+the memory a kernel traverses, and the workload assigned to               lar inputs. Under row imbalance, its nonzero-level decom-
+computing units. It also controls locality once the schedule              position makes it the most robust SpMM choice. COO wins
+is mapped to the GPU. The operator determines the work                    21 of 30 configurations and reaches 2.8×. Across the full
+                                                                          sweep, the best alternative gains at most 2.8× over CSR. A
+produced by each visited nonzero. As a result, the critical
+                                                                          mismatched design loses up to 350×.
+design choice changes across SpMV, SpMM, and SpGEMM.
+   SpMV computes 𝑦 = 𝐴𝑥 and performs only two floating-                      The operator context changes the same tradeoff. At 𝐾=32,
+point operations per nonzero. Its performance often depends               block-dense matrices can favor CUDA-Core blocked kernels.
+on sparse metadata traffic and the locality of gathers from               At 𝐾=128, Tensor-Core layouts replace them on some in-
+𝑥. Load imbalance among parallel units is another major                   puts. Blocked-ELL accelerates dense-tile arithmetic but pads
+                                                                          every block row to a common width. This padding can in-
+cost [8, 16, 17]. Row-based CSR avoids output reductions
+but inherits the row-length distribution. ELL and SELL use                crease transferred bytes by two orders of magnitude. For
+padding to regularize sparse traversal.                                   SpGEMM, the corresponding choices appear in row bucket-
+   SpMM computes 𝐶 = 𝐴𝐵 with a dense matrix 𝐵 of width                    ing and phase structure. The accumulator dataflow also de-
+𝐾. Each nonzero of 𝐴 drives 𝐾 multiply–adds, which cre-                   pends on the intermediate-work distribution [18, 19, 23, 30].
+ates another pattern dimension and more reuse of 𝐵. The                      Observation 1. The profitability of a sparse optimization
+                                                                          depends strongly on the input structure. Representation and
+sparse representation needs to be coordinated with the map-
+ping of rows or blocks to the GPU. The 𝐾-tile and output-                 execution schedule must therefore be coordinated rather
+accumulator placement also affect the dataflow. Dense sparse              than chosen independently. A poor match can be far more
+tiles can enable Tensor Cores when useful arithmetic out-                 costly than the gain from a good one.
+weighs compaction and fill-in costs [7, 29].                              2.3   Limitations of Existing Works
+   SpGEMM further discovers a sparse output. It computes
+                                                                          We next evaluate three recent operator-specialized systems
+𝐶 = 𝐴𝐵 for two sparse matrices inputs 𝐴 and 𝐵. In a row-wise
+algorithm, row 𝑖 generates                                                and one sparse compiler on the same NVIDIA RTX PRO
+                          ∑︁                                              6000 GPU platform. CB-SpMV [4] combines cache-friendly
+                 𝑢𝐵 (𝑖) =       𝑛𝑛𝑧 (𝐵 [𝑘, :]),           (1)             blocks with adaptive per-block formats. DTC-SpMM [7] com-
+                           𝑘 ∈𝐴[𝑖,:]                                      bines compressed block metadata with Tensor-Core execu-
+The distribution of 𝑢𝐵 (𝑖) affects row partitioning and tempo-            tion. HSMU-SpGEMM [30] uses a shared-memory hash ac-
+rary storage. It also determines the suitability of dense, hash,          cumulator for SpGEMM. SparseTIR [31] supports dynamic
+merge, or hybrid accumulators [18, 27, 30]. Design space                  format decomposition and scheduling for SpMM.
+now extends beyond input traversal because the kernel must                   Figure 3 shows how they perform. CB-SpMV achieves 1.7–
+construct output indices and intermediate state.                          2.5× while its blocked working set remains cache-friendly. It
+   Thus, the same pattern can produce different metadata                  loses on every matrix above 3 M nonzeros and falls to 0.32×.
+streams, processing units, and padding or fill costs. Figure 2            DTC-SpMM reaches 3.1× on block-structured inputs. It also
+shows these effects on a common matrix. They are coupled                  beats cuSPARSE’s padded Tensor-Core format by 26–106×
+to the parallel decomposition selected by the GPU kernel.                 on irregular matrices. However, under extreme row imbal-
+   These interactions motivate two questions. First, with the             ance DTC-SpMM falls to 0.04×. HSMU-SpGEMM surpasses
+operator and GPU fixed, how strongly does the profitable im-              cuSPARSE on three and loses on seven of ten matrices. None
+plementation depend on the sparsity pattern? Second, how                  of the three systems dominates the full set.
+much of this pattern-dependent optimization space is cov-                    The target platform changes the useful region further.
+ered by existing specialized systems and sparse compilers?                These systems were developed for earlier GPU and CUDA
+                                                                          generations. On Blackwell and CUDA 13.0, their fixed re-
+2.2   Sensitivity to Sparsity Patterns                                    source choices meet different hardware conditions, and they
+We first hold the library and platform fixed to cuSPARSE [20],            adapt poorly to the new platform. DTC-SpMM, for example,
+then vary the representation and SpMM width. The top panel                reports more than 1.5× over cuSPARSE on an RTX 4090 [7].
+of Figure 3 uses format names for brevity, but every bar                  Running the released artifact on our Blackwell GPU with
+measures a complete implementation.                                       CUDA 13.0, we measure it below cuSPARSE at every dense
+                                                                          width, from 0.73× at 𝐾=8 down to 0.58× at 𝐾=256.
+                                                                      3
+                                                                                                                                                                                                                                                  Li et al.
+
+
+                                                                                      Format                          Data layout and metadata                                          Workload imbalance and partition
+                                  Dense 8×8
+                                                            Dense col                                     row_ptr
+                                     tile                                                                                                                                       Row nnz distribution, coefficient of variation=0.31
+                                                                                                          0       7    13 20 27 33 40 46 51 55 60 66 71 76 81 81 86
+                        0                           7                           15
+           0                                                                                      r0 0 2 3 5 6 10 13
+                                                                                       CSR
+                                                                                                  r1 0 1 2 4 7 10
+
+
+
+
+                                                                                                                                                                                                                                    Empty row
+                                                                                                  r2 0 2 3 4 6 7 14
+
+
+
+
+                                                                                                                          ...
+                                                                                                          col_ptr
+                                                                                                          0       6    12 19 25 31 37 42 50 53 56 68 71 75 79 82 86             Col nnz distribution, coefficient of variation = 0.43
+
+                                                                                                  c0 0 1 2 4 6 12
+                                                                                       CSC        c1 1 3 4 5 7 10
+           7
+                                                                                                  c2 0 1 3 5 7 8 9
+
+
+
+
+                                                                                                                          ...
+                                                                                                              slice 0                       slice 1
+                                                                                                 r0                               r8
+
+                                                                                      SELL-c
+                                                                                                                                                      104 value slots                                                     7/6 slots per row
+                                                                                       (c=8)                                                           86 nonezeros                                                      slice local padding
+                                                                                                                                                        18 paddings
+
+                                                                                                 r7                               r15
+
+                                                                                                      12 9            3    3
+       15                                                                              BSR            8 11 3               2         16 occupied 4×4 blocks                                                              16 slots per block
+                                                                                      (4 x 4)         3       3 10 4              Block row ptr + block columns                                                       useful fill varies by block
+                                                                                                      2       2       5    6
+
+
+
+
+Figure 2. One 16 × 16 matrix exposes intrinsic pattern cues and format-induced costs. The matrix contains an irregular dense
+tile, a high-degree column, an empty row, and uneven row lengths. CSR and CSC traverse compressed rows and columns,
+respectively. SELL-C with 𝐶 = 8 introduces slice-local padding, while 4 × 4 BSR introduces block fill. The right column shows
+the resulting work granularity and imbalance for rows, columns, slice slots, and blocks.
+
+                                  (a) SpMV                                                                                                                   COO          CSC        SELL-32          SELL-512           BSR-4                  BSR-16
+                           1
+                         0.3
+                         0.1
+                        0.03
+ Speedup vs. cuSPARSE
+
+
+
+
+                                  (b) SpMM, K=128                                                                                              COO        CSC           BSR-4       BSR-16         BELL-16           BELL-32                    off scale
+                             3
+                             1
+
+                            0.1
+
+                        0.01
+                                  (c) Specialized systems               CB-SpMV (SpMV)                    DTC-SpMM (SpMM)                              HSMU-SpGEMM (SpGEMM)                      SparseTIR (SpMM)              incorrect result
+                              3
+                              1
+                            0.3
+                            0.1
+                                        bcsstk12            G5          wb-cs-stnfd             lhr14c                          nemeth09              Zd_Jac2            a0nsdsil          cnr-2000          Dubcova3            ecology1
+
+
+Figure 3. Sparse kernel performance sensitivity on ten SuiteSparse matrices [5]. Top: cuSPARSE implementations for different
+sparse representations in SpMV and SpMM at 𝐾=128. Bottom: three specialized systems and one sparse compiler. The best
+design changes with the pattern, while mismatched choices create severe slowdowns. All measurements use an NVIDIA RTX
+PRO 6000 Blackwell GPU with CUDA 13.0 and report the mean of ten timed iterations after warmup.
+
+   Sparse tensor compilers expose a broader space through                                                                                        support SpMV or SpGEMM, and it covers only a limited set
+dynamic format decomposition. They also provide schedul-                                                                                         of widths (𝐾 = 32, 128, 256) for SpMM.
+ing primitives. SparseTIR [31] beats cuSPARSE on 25 of 30                                                                                           Observation 2. No fixed implementation or developer-
+SpMM configurations. Its geometric-mean speedup is 1.40×                                                                                         defined optimization space consistently covers different spar-
+and its maximum is 5.0×. SparseTIR nevertheless falls to                                                                                         sity patterns, operators, and GPU architectures. The useful
+0.13–0.20× on the matrix behind the 350× format cliff be-                                                                                        optimization region changes with both the input structure
+cause long rows serialize execution. SparseTIR can express a                                                                                     and the target platform.
+bucketed hybrid layout, but a developer supplies the format                                                                                         Together, Observations 1 and 2 show that sparse kernel op-
+rewrite and schedule [31]. Its coverage therefore depends on                                                                                     timization is both pattern dependent and architecture depen-
+the implementations encoded in its rule set. It also does not                                                                                    dent. This motivates treating sparse kernel construction as a
+                                                                                                                                        4
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+per-workload compilation problem. Representation, execu-                   mean, maximum, and coefficient of variation (CV) of 𝑟𝑖 . It also
+tion schedule, and hardware mapping should be constructed                  records row-length quartiles and the fraction of empty rows.
+together for the input structure and target GPU.                           These statistics expose workload imbalance relevant to CSR5,
+                                                                           merge-based decomposition, and SELL-𝐶-𝜎 [13, 16, 17].
+3     SparseDitto Design                                                      SparseDitto also measures structure along the column di-
+SparseDitto treats sparse GPU kernel construction as a per-                mension. Column-degree statistics capture reuse and asym-
+workload compilation problem. A compilation task is speci-                 metry between rows and columns. Row span and normalized
+fied by a sparse input 𝑋 , an operator 𝑜, and a target GPU 𝐻 .             row span characterize access locality. We additionally record
+Given ⟨𝑋, 𝑜, 𝐻 ⟩, SparseDitto constructs a specialized CUDA                the mean gap between sorted column indices and the fraction
+implementation together with the sparse data structures                    of diagonal entries. To capture block structure, SparseDitto
+required by that implementation.                                           measures the coverage of occupied 16 × 16 tiles and the frac-
+   SparseDitto represents the main compilation decisions                   tion of nonzeros contained in them. This group contains 18
+with a compilation plan                                                    continuous features. SparseDitto also assigns the row-length
+                                                                           distribution to one of five shape classes: uniform, moderate,
+       Π = ⟨𝑅, 𝑆, 𝜃 𝐻 ⟩,      𝑅 = ⟨𝐿, 𝐼 ⟩,     𝑆 = ⟨𝑃, 𝐷⟩.       (2)
+                                                                           skewed, power-law, or bimodal.
+The representation 𝑅 consists of a data layout 𝐿 and sparse                Representation-induced overhead features. The repre-
+metadata 𝐼 . The layout specifies how sparse values are or-                sentation 𝑅 = ⟨𝐿, 𝐼 ⟩ changes both the working set size and
+ganized and stored, while the metadata supports traversal                  the metadata traversed by a kernel. SparseDitto computes
+of the resulting representation. The execution schedule 𝑆                  value-slot expansion for padded and blocked layouts:
+consists of a parallel decomposition 𝑃 and a dataflow 𝐷. The
+                                                                                             𝜌 ELL = 𝑚 max 𝑟𝑖 /nnz(𝑋 ),
+decomposition maps work to Cooperative Thread Arrays                                                    𝑖
+                                                                                                     Í
+(CTAs), warps, and threads, while the dataflow determines                               𝜌 SELL (𝑐) = 𝑠 |𝑠 | max𝑖 ∈𝑠 𝑟𝑖 /nnz(𝑋 ),
+operand movement and accumulation. Finally, 𝜃 𝐻 contains                                 𝜌 BSR (𝑏) = 𝑏 2 nnzb𝑏 /nnz(𝑋 ),               (4)
+target-specific choices such as tile sizes, launch configura-
+tion, and on-chip resource allocation. These decisions are                 where 𝑠 denotes a row slice and nnzb𝑏 counts occupied 𝑏×𝑏
+coupled. A change in any of them can impact others.                        blocks. These factors estimate padded computation and value
+   Figure 4 shows the overall compilation process. SparseDitto             traffic. The storage estimate also accounts for slice offsets
+first analyzes the sparse input and estimates the overhead. A              and block-column indices. Row permutations are included
+energy-based model then ranks reusable optimization tem-                   when required. SparseDitto evaluates ELL and three SELL
+plates. The architecture-aware synthesis stage combines this               slice heights. It also evaluates BSR with 𝑏 ∈ {4, 8, 16}. These
+ranking with the input analysis and target-GPU constraints                 choices produce eight continuous representation features.
+to construct candidate compilation plans. Finally, an agentic              Their values are recomputed when 𝐿, 𝐼 , or the format param-
+lowering stage realizes each plan as CUDA. Sanitizer, numer-               eters change during plan refinement.
+ical validation, and target-GPU profiling provide feedback                 Operator-induced features. Input statistics alone do not
+for subsequent plan refinement.                                            expose the intermediate iteration space of SpGEMM. From
+                                                                           Equation 1, SparseDitto computes the total, maximum, p95,
+3.1   Structural Features and Overhead Modeling                            and CV of 𝑢𝐵 (𝑖) for the requested product. It also computes
+SparseDitto performs a lightweight sparse analysis before                  the total and CV for 𝐵 = 𝑋 𝑇 . The accumulator-fit statistic
+compilation-plan synthesis. The analysis is guided by known                                          1 ∑︁
+                                                                                               𝐹ℎ =        1[𝑢𝐵 (𝑖) ≤ ℎ]                (5)
+sparse optimization mechanisms. For each mechanism, we                                              𝑚 𝑖
+identify the structural conditions that make it effective and              reports the fraction of rows below capacities ℎ = 512, 4K,
+estimate the overhead it can incurred, e.g., extra storage. The            and 32K. These thresholds distinguish accumulator regimes
+analysis produces three groups of continuous features:                     that a mean would hide. SparseDitto also computes
+                                                                                                   Í
+                 Φ(𝑋, 𝑜) = Φintr, Φrepr, Φop .               (3)                              𝛾𝐵 = 𝑖 𝑢𝐵 (𝑖)/nnz(𝐶),                (6)
+Φintr describes the input sparsity pattern. Φrepr estimates the            which measures the intermediate products merged into each
+overhead introduced by candidate sparse representations.                   output nonzero. The estimator uses stratified sampling in-
+Φop captures operator-dependent work that is not visible                   spired by dataflow analysis in [27]. The ten features in this
+from the input structure alone. Together, these groups con-                group capture intermediate work, imbalance, accumulator
+tain 36 continuous features.                                               demand, and output compression.
+Intrinsic pattern features. Let 𝑟𝑖 = nnz(𝑋 [𝑖, :]) denote the              Hardware and task context. Target-GPU properties are
+number of nonzeros in row 𝑖. Matrix size and density charac-               kept separate from the 36 sparse features. SparseDitto records
+terize the overall sparse working set. SparseDitto records the             the number of SMs and physical cache capacities in bytes.
+
+                                                                       5
+                                                                                                                                                                                                              Li et al.
+
+
+  1 Energy-based Model             2 Structure Feature Overhead Modeling                       3         Architecture-Aware Compilation-Plan                                   4 Profile-Guided Refinement
+    for optimization template                Analysis                                                                 Synthesis
+                                                                                                                                                                                          Verification
+                                                                                                                        Level 1: Scale Regime
+                                                                                                                 compare           vs      and
+  Offline Measurement Corpus
+                                    Input sparse matrix +             Target GPU                            cache-friendly              streaming/bandwidth-aware
+                                                                  L2 cache, SM count,                                                                                                                  numerical
+                                           operator                                                                                                                                 sanitizer          validation
+                                                                     thread/register/
+                                   SpMV / SpMM / SpGEMM
+  Matrices   templates   Logs                                      shared-mem limits                        Level 2: Algorithm + Data Representation
+                                                                                                   CSR/COO/SELL/BSR/adaptive 2D/tensor-core/hash accumulator
+
+                                     Structural Profiler         Static workload bounds
+     Template Selector                                              Representation                                Level 3: Kernel Configuration                                    benchmark           NCU profile
+                                        row-length stats
+                                                                                                            threads/block               registers
+                                                                      Workspace
+                                         empty-row ratio                                                                           tile/work decomposition
+                                                                                                               shared mem
+                                                                     Working Set D                                                                                               Target-platform measurements
+                                         column locality
+                                                                                                                                                                               refine scale regime, representation,
+                                                                 Resource constraint check
+                                        block occupancy                                                                                                                              and kernel configuration
+                                                                                                           A                      B                           N
+   Ranked template families
+                                             ...                                                                                                ...
+      SpMV: CSR/COO/SELL/                                                                          candidate strategy      candidate strategy         candidate strategy
+   1 BSR/adaptive 2D
+                                                                                                                                                                                     Fastest valid kernel
+                                    operator-specific features
+    2 SpMM: + blocked                                                                                                     Agentic Lowering                                                      cached with data
+        tensor-core strategy
+        SpGEMM: CSR-hash/shared-                                                                            specializes optimization mechanisms into CUDA kernels
+    3   memory accumulator
+                                                                                                                                                                                                structures for reuse
+
+
+
+
+Figure 4. Overview of SparseDitto. Sparse pattern analysis and a learned cost model identify promising optimization templates.
+Architecture-aware synthesis constructs compilation plans that coordinate representation, execution schedule, and hardware
+mapping. Agentic lowering and profiling realizes these plans as CUDA code.
+
+It also records per-CTA hardware limits on threads, regis-                                                 Each operator 𝑜 then has its own readout for every template
+ters, and shared-memory size. The operator and the dense                                                   𝑠 ∈ 𝑉𝑜 :                       ∑︁
+width 𝐾 for SpMM specify the task context. These values are                                                           𝐸𝑜 (𝑠 | 𝑥) = 𝛽𝑜,𝑠 +    ℎ 𝑗 (𝑥 𝑗 ) T𝑤 2,𝑜,𝑗,𝑠 . (8)
+used by the learned cost model when applicable and by the                                                                                                                  𝑗
+architecture-aware synthesis stage to construct and check                                                  Lower energy indicates a stronger recommendation. Sharing
+compilation plans.                                                                                         the basis across operators lets a single feature response be
+                                                                                                           estimated from all three tasks, while the operator-specific
+3.2 Energy-Based Model for Optimization Templates                                                          readouts capture the different effect of that feature on SpMV,
+The learned cost model provides a prior over reusable opti-                                                SpMM, and SpGEMM. The nonlinear basis can express thresh-
+mization templates. We adopt an additive parameterization                                                  old behavior, such as a sharp penalty once SELL padding
+so that each ranking can be decomposed into feature-level                                                  exceeds a level, without a hand-designed cutoff.
+contributions and passed to compilation-plan synthesis. It                                                    We train the energy directly from measured runtimes. For
+uses measured experience to rank template set 𝑉𝑜 , that has a                                              a training example, let 𝑀 ⊆ 𝑉𝑜 be the templates actually
+large effect on representation overhead, workload decompo-                                                 benchmarked and 𝑡𝑠 = log2 (baseline runtime/runtime of 𝑠)
+sition, or dataflow [4, 7, 20, 25, 30–32].                                                                 their measured log-speedups. The objective combines a list-
+   For SpMV, 𝑉𝑜 contains CSR, COO, SELL with slice heights                                                 wise likelihood [3] with a gap-weighted pairwise margin [2]:
+{16, 32, 512}, BSR with block sizes {4, 8, 16}, and adaptive 2D                                                           ∑︁           ∑︁
+blocking. The SpMM set contains CSR, COO, the same three                                                       L𝑜 =                −            𝑞𝑠 log 𝑝𝑜 (𝑠 | 𝑥)
+                                                                                                                          (𝑥,t)         𝑠 ∈𝑀
+BSR variants, Blocked-ELL-{16, 32}, and the DTC Tensor-                                                                                                                                                                  
+Core design [7]. The three SpGEMM templates are CSR-hash,
+                                                                                                                                            ∑︁
+                                                                                                                                                    (𝑡𝑠 − 𝑡𝑠 ′ ) softplus 𝐸𝑜 (𝑠 | 𝑥) − 𝐸𝑜 (𝑠 ′ | 𝑥)
+                                                                                                                                                                                                                     
+                                                                                                                                   + 𝜆𝑜
+shared-memory tiled hash, and hybrid accumulation. These                                                                                  𝑠,𝑠 ′ ∈𝑀
+                                                                                                                                          𝑡𝑠 >𝑡𝑠 ′
+templates draw on established GPU kernels [13, 27].
+                                                                                                                                                                     (9)
+   The learned cost model is a single additive energy model [11,                                                                                            
+                                                                                                           where 𝑝𝑜 (𝑠 | 𝑥) = softmax𝑠 ∈𝑀 − 𝐸𝑜 (𝑠 | 𝑥) and 𝑞𝑠 =
+14]. Its input 𝑥 concatenates the 36 sparse features, a one-hot
+                                                                                                           softmax𝑠 ∈𝑀 𝑡𝑠 /𝑇 are soft targets from the measured speedups.
+shape class, an operator indicator, and the tile width log2 𝐾
+                                                                                                           The listwise term keeps near-optimal alternatives ranked
+for SpMM. For each scalar coordinate 𝑥 𝑗 , a nonlinear basis
+                                                                                                           highly, while the margin term orders templates by measured
+shared across operators produces
+                                                                                                           speed with a penalty proportional to the speedup gap. The
+                    ℎ 𝑗 (𝑥 𝑗 ) = tanh(𝑥 𝑗 𝑤 1𝑗 + 𝑏 1𝑗 ) ∈ R16 .                              (7)           operator-specific weight 𝜆𝑜 controls the strength of the mar-
+                                                                                                           gin term. It is smaller for SpMV, whose template speedups
+                                                                                                           cluster more tightly, and larger for SpMM and SpGEMM.
+
+                                                                                                     6
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+                              1     Compilation Task                                                 be the representation footprint. 𝑀value multiplies the number
+     Input Sparse Matric
+                                    Target GPU                                                       of stored value slots by the bytes per value. 𝑀meta similarly
+                                  NVIDIA RTX PRO 6000
+                                  SM: 188
+                                                                     Operator                        accounts for the byte width of each metadata field. Let 𝑊 (Π)
+                                  L2 size: 128MB                     SpGEMM
+                                  SMEM per SM: 128KB                                                 denote temporary storage introduced by the dataflow, also
+                                  shared SMEM per block: 99KB
+                                  65,536 registers per SM                                            in bytes. The read-side and total working sets are
+                                  1,024 threads per block
+
+                                                                                                           𝑀𝑅 (Π) = 𝑀rep (Π) + 𝑊 (Π) + 𝐷 𝑅           (Bytes)       (11)
+                                                                                                           𝑀𝑇 (Π) = 𝑀𝑅 (Π) + 𝐷𝑆                      (Bytes)       (12)
+           2   Static structure and intermediate overhead analysis
+                                                                                                     where 𝐷 𝑅 and 𝐷𝑆 are the byte footprints of common input
+                                                                                                     and output operands. For SpMM, these terms include dense
+                                                                                                     𝐵 and 𝐶. For SpGEMM, 𝑊 (Π) includes the selected accumu-
+                                                                                                     lator and intermediate representation.
+                                  CSR working-set < L2 cache size
+                                  16×16 tile occupancy: Low                                              Let 𝐶 L2 denote the physical L2 capacity in bytes. The scale
+                                  ELL padding expansion: 1.9x                                        ratios are
+                                  BSR-16 expansion: 9.3x                                                                               𝑀𝑅 (Π)
+                                  nnz Block density: High                                                                     𝑞𝑅 (Π) =          ,
+                                  Mean nnz per tile: 27.5 < 32 (threads/warp)                                                            𝐶 L2
+                                                                                                                                                                    (13)
+                                                                                                                                       𝑀𝑇 (Π)
+                                                                                                                              𝑞𝑇 (Π) =          .
+                  3 Architecture-aware compilation synthesis                                                                             𝐶 L2
+                                                                                                     SparseDitto also reports the number of independent work
+                           Locality aware packed-strip Gustavson                                     units per SM, 𝑁 work (Π)/𝑁 SM . A work unit can be a row, slice,
+                            CSR rows packed by 4096-column windows                                   nonzero partition, or tile. These quantities are static scale
+     Representation R       Five output-column strips
+                            Store row-window offsets and packed (column, value) entries              indicators. They do not predict cache residency or achieved
+                            One CTA per output row and column strip                                  parallelism. Both depend on the lowered code and are deter-
+                            For output row i, traverse the nonzeros A[i,k]
+    Execution schedule S
+                            Read only the selected column-window segment of each A[k,:]
+                                                                                                     mined through target-GPU measurements.
+                            Run a symbolic pass to count unique output columns                       Joint representation-schedule synthesis. The second
+                           One 256-thread CTA processes one (row, window) pair                       stage uses these estimates and the learned template ranking
+   Hardware mapping        Each CTA handles at most 4,096 possible output columns
+                           Use a reusable 4,096-entry value-and-tag accumulator                      to construct 𝑅 and 𝑆 together. It selects a sparse algorithm
+                                                                                                     and specifies the layout, traversal metadata, parallel decom-
+                                                                                                     position, and dataflow needed to realize it. For example, a
+                                                                                                     SELL plan couples row slicing and slice offsets with a sched-
+                                      Agentic Lowering
+                                                                                                     ule that processes slices in parallel. A SpGEMM hash plan
+                                                                                                     couples row bucketing with the accumulator dataflow. These
+Figure 5. Architecture-aware synthesis of one SpGEMM                                                 choices determine both the work assigned to each computing
+compilation plan for Shen/e40r0100 on an RTX PRO 6000.                                               unit and the temporary storage it requires.
+                                                                                                     Hardware mapping. The third stage binds 𝑅 and 𝑆 to target-
+                                                                                                     specific parameters in 𝜃 𝐻 , including tile sizes, launch geome-
+   The additive form decomposes each score into per-feature
+                                                                                                     try, and on-chip resource allocation. For a hardware mapping
+terms ℎ 𝑗 (𝑥 𝑗 ) T𝑤 2,𝑜,𝑗,𝑠 , so the model is interpretable by con-
+                                                                                                     𝑡, let 𝐵𝑡 be its threads per CTA, 𝑟𝑡 its registers per thread, and
+struction [1]. The synthesis stage receives these terms as
+                                                                                                     𝑆𝑡 its shared-memory bytes per CTA. Let 𝑇max , 𝑅max , and 𝑆 max
+feature-level explanations for the template ranking. The
+                                                                                                     denote the corresponding hardware limits. A legal mapping
+model returns a ranked set of templates. The ranking there-
+                                                                                                     must satisfy
+fore guides the known part of the optimization space.
+                                                                                                              𝐵𝑡 ≤ 𝑇max,       𝑟𝑡 𝐵𝑡 ≤ 𝑅max,       𝑆𝑡 ≤ 𝑆 max .    (14)
+3.3 Architecture-Aware Compilation-Plan Synthesis
+                                                                                                        SparseDitto can generate multiple different compilation
+The synthesis stage combines three inputs: the sparse-analysis                                       plan candidates to expand its coverage of the design space.
+results, the learned template ranking, and the target-GPU                                            Each completed plan starts an independent search branch.
+specification, as shown in Figure 4. It expands promising tem-                                       Initial 5 iterations preserve optimization diversity, while
+plates into complete compilation plans. Each plan records 𝑅,                                         later iterations favor the fastest valid plans. Before lowering,
+𝑆, and 𝜃 𝐻 , together with storage estimates, representation                                         the synthesis stage checks the requested thread count and
+overhead modeling, and on-chip resource bounds.                                                      shared-memory allocation. After compilation with nvcc, the
+Workload-scale analysis. SparseDitto first estimates the                                             reported register count completes the check.
+storage and work exposed by a candidate design. Let                                                     Figure 5 illustrates the synthesis of one SpGEMM plan for
+          𝑀rep (Π) = 𝑀value (𝐿) + 𝑀meta (𝐼 )                         (Bytes)              (10)       Shen/e40r0100 on an RTX PRO 6000. Here, 𝐶 = 𝐴2 , 𝑚 = 𝑛 =
+                                                                                                     17,281, and nnz(𝐴) = 553,562. Scanning the CSR structure
+                                                                                                 7
+                                                                                                                            Li et al.
+
+
+gives max𝑖 𝑟𝑖 = 62 and nnzb16 = 20,130. Substituting these           4   Evaluation
+counts into Equation 4 gives 𝜌 ELL = 17,281×62/553,562 ≈ 1.9         Workloads. We use a stratified set of 60 matrices from the
+and 𝜌 BSR (16) = 162 × 20,130/553,562 ≈ 9.3. The same block          SuiteSparse Matrix Collection [5]. It covers regular stencils,
+count gives 553,562/20,130 ≈ 27.5 nonzeros per occupied tile,        finite-element matrices, circuit and process-simulation prob-
+below the 32 threads in a warp; only 20,130/⌈17,281/16⌉ 2 ≈          lems, power-law web graphs, road networks, and gene net-
+1.7% of all tiles are occupied. The two histograms show 𝑟𝑖           works, and includes the hardest cases from the evaluations of
+              Í
+and 𝑢𝐴 (𝑖) = 𝑘 ∈𝐴[𝑖,:] 𝑟𝑘 from Equation 1; the latter ranges         the specialized systems we compare against. For each matrix,
+from 102 to 2,187 intermediate products per row.                     we evaluate SpMV, SpMM with 𝐾 ∈ {8, 32, 128, 256}, and
+   With FP32 values and 32-bit indices, Equation 10 gives the        SpGEMM. For SpGEMM, we follow [30], computing 𝐴𝐴 for
+CSR input footprint as 8×553,562+4×(17,281+1) = 4,497,624            square matrices and 𝐴𝐴T otherwise.
+bytes, or 4.29MB. This explains the figure’s comparison with            The matrices have 359–16,777,216 rows and 817 to 101
+the GPU’s 128 MB L2 capacity. The complete plan’s working            million nonzeros. Their densities range from 1.78 × 10−7 to
+sets and scale ratios additionally include its workspace and         0.110. Mean row length ranges from 1.0 to 1,107.1 nonzeros,
+other operands through Equations 12 and 13.                          and the coefficient of variation of row length ranges from 0
+   These estimates guide a packed column-window design               to 12.2. Appendix C lists every matrix with these statistics.
+that preserves diagonal locality while avoiding dense-block          Platform and baselines. We evaluate on two GPU archi-
+padding. The 4,096-column window and 256-thread CTA                  tectures, NVIDIA RTX PRO 6000 Blackwell with CUDA 13.0
+are synthesis choices in 𝜃 𝐻 . The window width yields 5             and NVIDIA H200 Hopper with CUDA 12.9. We report the
+output-column strips in 𝑅, and 𝑆 assigns one CTA to each             main results on both. The ablation study and the cache and
+row–window pair.                                                     memory-traffic analysis run on the RTX PRO 6000. We use
+                                                                     the corresponding cuSPARSE implementation [20] as the
+3.4   Agentic Lowering and Refinement
+                                                                     per-task reference. We benchmark all applicable cuSPARSE
+Each compilation plan is realized as executable CUDA through         algorithms under the same numerical contract and use the
+an agentic lowering stage. The lowering stage receives the           fastest valid configuration as the baseline. For SpMV, we com-
+selected representation, execution schedule, and hardware            pare with CB-SpMV [4] and AlphaSparse [6], a auto-tuner
+mapping from Π. Its role is to realize these decisions using         that creates machine-designed SpMV formats and kernels.
+target-specific CUDA code.                                           For SpMM, we compare with DTC-SpMM [7] and Sparse-
+   SparseDitto provides conversion tools and metadata builders       TIR [31], a sparse compiler for SpMM. For SpGEMM, we
+for CSR, COO, ELL, SELL, and BSR. It also provides adap-             compare with HSMU-SpGEMM [30].
+tive 16×16 blocks inspired by CB-SpMV [4]. Packed column             LLM configuration. The agents used for plan synthesis,
+windows for SpMM follow Sextans [26]. SpGEMM support                 CUDA lowering, and verification call the same model: GPT-
+includes upper-bound analysis and row binning. Scans and             5.6-terra [21] with reasoning effort low and a budget of 8,192
+workspace management follow the row-wise structure of                tokens per call. All other parameters are left at the API de-
+MatRaptor [27]. These mechanisms implement 𝐿 and 𝐼 while             fault. Every task uses the same search budget. Three candi-
+providing building blocks for 𝑃 and 𝐷.                               date plans start independent branches, each with up to five
+   An LLM-based coding agent realizes the thread mapping,            lowering-and-evaluation iterations. The two fastest valid
+accumulator design, and 𝜃 𝐻 parameters specified by the plan         branches receive up to five additional iterations for profile-
+within a unified harness. Every generated implementation is          guided refinement.
+compiled and numerically validated. SparseDitto then mea-            Measurement protocol. We time the generated kernel and
+sures latency and profiles individual CUDA kernels with NCU          baselines with CUDA events. Each implementation has five
+on the target GPU. Profiling feedback is mapped back to the          warmup executions followed by ten timed executions, and we
+corresponding fields of Π. Excessive padding or metadata             report their arithmetic mean, excluding the one-time prepro-
+traffic triggers changes to 𝐿 or 𝐼 . Imbalance and synchro-          cessing. Aggregate speedups are geometric means over tasks,
+nization overhead trigger changes to 𝑃. Cache behavior and           reported with a 95% confidence interval obtained by boot-
+workspace traffic guide changes to 𝐷. Hardware resource              strapping the tasks (20,000 resamples of the log-speedups).
+pressure changes 𝜃 𝐻 . The synthesis stage updates the com-          Correctness validation. We use the corresponding FP32
+pilation plan before the coding agent revises the code.              cuSPARSE implementation as per-task correctness reference.
+   SparseDitto returns the fastest numerically valid imple-          SparseDitto and cuSPARSE receive identical input values.
+mentation across all branches. The cached result is identified       For SpMV and SpMM, a candidate is considered correct only
+by its sparsity pattern, operator, and target platform. For          if every output entry satisfies
+SpMM, the key also records 𝐾. Subsequent invocations with
+the same key execute the compiled implementation without                              𝑦b𝑖 − 𝑦𝑖ref ≤ 𝜖abs + 𝜖rel 𝑦𝑖ref ,        (15)
+repeating plan synthesis or lowering.
+
+                                                                 8
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+                            SparseDitto   CB-SpMV   DTC-SpMM   SparseTIR   HSMU-SpGEMM                                  SparseDitto   CB-SpMV   DTC-SpMM   SparseTIR   HSMU-SpGEMM
+              Geo-mean speedup                 (a) aggregate performance                                                                   (a) aggregate performance
+
+
+
+
+                                                                                                          Geo-mean speedup
+                                 4                                                                                           4
+                                 2                                                                                           2
+
+                                 0                                                                                   0
+                                                (b) per-matrix distribution                                        102
+                                                                                                                                            (b) per-matrix distribution
+                       102
+   Speedup (log)
+
+
+
+
+                                                                                               Speedup (log)
+                       101                                                                                         101
+                       100                                                                                         100
+                   10 1                                                                                        10 1
+                                     SpMV    SpMM     SpMM     SpMM SpMM SpGEMM                                                  SpMV    SpMM     SpMM     SpMM SpMM SpGEMM
+                                              K=8     K=32     K=128 K=256                                                                K=8     K=32     K=128 K=256
+
+Figure 6. Generated kernel performance for SpMV, SpMM,                                       Figure 7. The same measurement on the H200. Both panels
+and SpGEMM. (a) geometric-mean speedup over cuSPARSE;                                        follow Figure 6.
+whiskers are 95% bootstrap confidence intervals over tasks.
+(b) the per-matrix distribution on a logarithmic scale. The                                     AlphaSparse generates a customized SpMV implementa-
+dashed line is cuSPARSE.                                                                     tion for each matrix by searching a design space defined
+                                                                                             by static rules. With a nine-hour search budget per matrix,
+where 𝜖abs = 10−5 and 𝜖rel = 10−3 . Any runtime error, unex-                                 it produces a kernel that passes our validation rule on 13
+pected NaN or infinity, or violation of this bound causes the                                matrices. The remaining runs crash or return values outside
+candidate to fail validation.                                                                the error bound. On those 13 matrices, SparseDitto is 5.34×
+   For SpGEMM, correctness includes both the sparse out-                                     faster than AlphaSparse.
+put structure and the associated values. We canonicalize the                                 SpMM. Against cuSPARSE, SparseDitto achieves 4.46× at
+SparseDitto and cuSPARSE outputs by sorting column in-                                       𝐾 = 8, 2.81× at 𝐾 = 32, 1.92× at 𝐾 = 128, and 1.68× at
+dices within each row and coalescing duplicate entries. The                                  𝐾 = 256. The gain is largest at the small dense widths and
+output dimensions, number of nonzeros, row pointers, and                                     narrows as 𝐾 grows. The H200 follows the same trend, at
+column indices must match exactly. Every corresponding                                       4.18×, 2.81×, 1.96×, and 1.87×.
+nonzero value must additionally satisfy the same mixed ab-                                      For SpMM, we also compare with SparseTIR and DTC-
+solute and relative error bound above. We apply this single                                  SpMM. SparseTIR reaches 1.68× at 𝐾 = 32. Its speedup is
+predeclared validation rule uniformly to all matrices, gener-                                1.18× at both 𝐾 = 128 and 𝐾 = 256. DTC-SpMM achieves
+ated candidates, and comparison systems.                                                     0.73× at 𝐾 = 8 and 0.62×, 0.58×, and 0.58× at the three
+                                                                                             larger widths, so it stays below cuSPARSE at every width.
+4.1            Generated Kernel Performance                                                  Across the evaluated tasks, SparseDitto is 1.57× faster than
+We organize the results by operator and report each one on                                   SparseTIR and 3.99× faster than DTC-SpMM. On the H200,
+both GPUs. On seven of the largest matrices, the cuSPARSE                                    the corresponding speedups are 1.63× and 4.32×.
+SpGEMM implementation triggers an out-of-resources error,                                    SpGEMM. SparseDitto achieves 3.70× over cuSPARSE on
+so those tasks have no reference and are excluded. Each                                      the RTX PRO 6000 and 4.09× on the H200 (up to 146.61×).
+additional system is evaluated only for the operator and                                     HSMU-SpGEMM achieves 0.74× on the square matrices, and
+configurations supported by its released artifact. Aggregate                                 0.32× on the H200. On these matched inputs, SparseDitto
+speedups are geometric means over the validated tasks.                                       is 5.37× faster than HSMU-SpGEMM on the RTX PRO 6000
+   On the RTX PRO 6000, SparseDitto reaches 2.68× over                                       and 13.60× faster on the H200. SparseDitto also covers the
+cuSPARSE (95% CI [2.48, 2.89]). On the H200, the same com-                                   rectangular inputs that HSMU-SpGEMM does not support.
+pilation framework reads the new target’s device proper-                                        Panel (b) of both figures reports the per-matrix distribu-
+ties and regenerates every implementation from scratch. It                                   tion. At 𝐾 = 8 and 𝐾 = 32, the whole SpMM distribution
+reaches 2.79× (95% CI [2.61, 2.99]). Figures 6 and 7 break                                   sits above cuSPARSE on both GPUs. As 𝐾 grows, the box
+down the results by operator and dense width.                                                contracts toward the baseline. On the RTX PRO 6000, the
+SpMV. Against cuSPARSE, SparseDitto achieves 2.53× on the                                    interquartile range narrows from 3.28–5.57× at 𝐾 = 8 to
+RTX PRO 6000 and 2.68× on the H200. CB-SpMV achieves                                         1.27–2.22× at 𝐾 = 256. SpGEMM has the widest spread on
+1.35× and 1.70× on the two GPUs. On the same inputs,                                         both platforms, with maxima of 146.61× and 78.5×. This
+SparseDitto is 1.91× and 1.57× faster than CB-SpMV.
+
+                                                                                         9
+                                                                                                                                        Li et al.
+
+
+variation is consistent with its sensitivity to intermediate-                 DTC-SpMM illustrates the interaction between represen-
+product distributions and accumulator design, beyond the                   tation overhead and hardware mapping. It moves slightly
+input nonzero count alone.                                                 less data than SparseDitto, yet SparseDitto is 3.99× faster.
+                                                                           SparseDitto achieves 3.21× its occupancy and 5.03× its DRAM
+4.2 Cache and Memory-Traffic Analysis                                      bandwidth. DTC-SpMM’s Tensor-Core pipeline reaches only
+We use NVIDIA Nsight Compute to examine how the gener-                     1.5% of peak, and its 16 × 8 tiles have a median nonzero
+ated implementations use the memory hierarchy and GPU                      occupancy of 10.1% on these matrices. This low tile occu-
+resources. We profile the timed kernels of each winning im-                pancy leaves much of the blocked computation operating
+plementation, its cuSPARSE reference, and the specialized                  on padding. Low achieved warp occupancy further limits la-
+systems on the same inputs. The profiler replays each launch               tency hiding. SparseDitto’s advantage decreases from 6.40×
+with flushed caches and locked base clocks. When a compute                 at 𝐾 = 8 to 2.89× at 𝐾 = 256 as the dense width grows.
+phase launches several kernels, we pool the sector counters                   Together, these comparions reveal that higher cache hit
+over all launches. DRAM traffic is measured in bytes read                  rates or occupancy alone do not gurantee better performance.
+and written at device memory. Table 1 summarizes cache hit                 SparseDitto outperms baselines by covering broader opti-
+rates and request counts, together with achieved occupancy                 mization space insead of focusing on any single metrics.
+and DRAM bandwidth.
+                                                                           4.3   Ablation Study and Comparison with General
+Table 1. SparseDitto against each system on evaluated tasks.                     Agentic CUDA Coding Framework
+ΔL1 and ΔL2 are our hit rate minus theirs, in percentage                   We firstly compare with one SOTA general agentic CUDA
+points. The remaining columns are ours divided by theirs:                  coding framework StitchCUDA [15], whose workflow and
+L1 and L2 sector requests per operator invocation, achieved                prompts design are tailored for general CUDA tasks. It achieves
+occupancy, and achieved DRAM bandwidth.                                    1.53×, 1.76×, and 0.86× over cuSPARSE on three operators
+                                                                           seperately. Then we evaluate three configurations with pro-
+Comparison          ΔL1    L1 req.   ΔL2    L2 req.    Occ.    BW          gressively richer sparse-specific guidance. Learned Model
+vs. cuSPARSE        +4.7    1.09×    +3.6    0.77×    1.96×   1.98×        + Agentic Lowering generates implementations with guide
+vs. CB-SpMV         +1.6    0.63×    −7.3    0.57×    0.93×   1.03×        from our learned cost model. The third augments the task
+vs. SparseTIR      −18.6    0.85×    −2.2    1.03×    1.24×   1.80×        with static pattern analysis as input to agentic lowering stage.
+vs. DTC-SpMM        −5.1    1.44×    −1.3    1.13×    3.21×   5.03×
+                                                                           The full configuration adds architecture-aware synthesis of
+vs. HSMU-SpGEMM    −16.3    0.83×    +1.5    0.97×    0.88×   4.25×
+                                                                           compilation plans that coordinate representation, schedule,
+                                                                           and hardware mapping.
+Versus cuSPARSE. SparseDitto issues slightly more L1 re-                      Table 2 reports geometric-mean speedups for each config-
+quests but fewer L2 requests, with higher hit rates at both                uration. Learned Model + Agentic Lowering already outper-
+levels. Its achieved occupancy and DRAM bandwidth are                      forms cuSPARSE on average. Pattern Analysis raises SpMV
+both about twice those of cuSPARSE. The gains thus accom-                  speedup from 1.93× to 2.27× and SpMM speedup from 2.02×
+pany improvements in both memory access behavior and                       to 2.28×. The larger gain is on SpGEMM, from 1.22× to 2.24×.
+hardware utilization. The cache effects differ by operator.                The full configuration further improves all three operators,
+For SpMM, the median L1 hit-rate increase ranges from 8 to                 reaching 2.53×, 2.52×, and 3.70×, respectively. This pro-
+17 percentage points across dense widths. For SpGEMM, the                  gression supports sparse-specific guidance and architecture-
+improvement appears primarily in L2.                                       aware plan synthesis significantly contribute to generated
+Versus specialized systems. SparseTIR and HSMU-SpGEMM                      kernels’ performance.
+have higher L1 hit rates than SparseDitto, yet SparseDitto is
+1.57× and 5.37× faster on the same inputs. Against Sparse-                 Table 2. Ablation results by operator. Each cell reports the
+TIR, SparseDitto issues 0.85× as many L1 requests and 1.03×                geometric-mean speedup over cuSPARSE.
+as many L2 requests, while sustaining 1.80× the DRAM band-
+width. Against CB-SpMV, it reduces L1 and L2 requests to                    Configuration                             SpMV    SpMM    SpGEMM
+0.63× and 0.57×, despite a lower L2 hit rate.                               StitchCUDA [15]                           1.53×   1.76×     0.86×
+   Against HSMU-SpGEMM, SparseDitto achieves 0.88× the                      Learned Model + Agentic Lowering          1.93×   2.02×     1.22×
+occupancy but 4.25× the DRAM bandwidth. The profiled                        * + Pattern Analysis                      2.27×   2.28×     2.24×
+execution uses 5 kernels per SpGEMM, compared with 24 for                   * + Architecture-aware Synthesis (full)   2.53×   2.52×     3.70×
+HSMU-SpGEMM. Fewer stages reduce launch overhead and
+the number of inter-kernel dependencies. This comparison
+highlights the importance of the accumulation dataflow and                 4.4   Learned Cost Model
+kernel decomposition, beyond cache hit rates or occupancy.                 We next evaluate the learned cost model’s ability to rank opti-
+                                                                           mization templates and the structural features that influence
+                                                                      10
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+                                                                                                    d
+                                                                             len l deg 12 pa K
+                                                                                                                                                cuSPARSE    DTC-SpMM     SparseDitto
+
+                     ity                                                 w           o         5       2
+                  ens                      ws        ol C
+                                                          V         x ro         x c      L L -     <3                                                                                  0.83×
+              d                nnz       ro         c             ma          ma       SE        ub      K                             100
+
+
+
+
+                                                                                                                     Epoch time (ms)
+                                                                                                                                                                                            1.14×
+      SpMV   13            13        7          4             6           5          4        3                                         75
+                                                                                                                                                                         0.77×
+                                                                                                                                        50                                   1.01×
+
+   SpMM      15            6         13         3             3           1          6        3        10                                    1.00×         0.94×
+                                                                                                                                        25                      1.87×
+                                                                                                                                                 3.39×
+
+ SpGEMM      11            2         7          7             0           5         11        7                                          0
+                                                                                                                                             K=8           K = 32       K = 128        K = 256
+
+                   intrinsic             representation                operator-induced           context
+                                                                                                                  Figure 9. Full-batch GCN epoch time on Reddit across hid-
+Figure 8. Structural feature importance per operator. Each                                                        den widths. Horizontal marks inside bars denote SpMM time.
+cell gives a feature’s share of permutation importance in                                                         Labels above DTC-SpMM and SparseDitto report speedup
+percent; colors group the feature families, and a dash marks                                                      over cuSPARSE.
+a feature the operator does not use.
+                                                                                                                  target GPU. Changes to node features and model parame-
+its ranking. This ranking supplies a prior for compilation-                                                       ters do not require regenerating it. Each result averages 100
+plan synthesis; the final implementation is selected through                                                      epochs after 10 warmup epochs. Each epoch invokes four
+target-GPU measurements.                                                                                          sparse aggregations: two in the forward pass and two in the
+Training cost. The additive energy model has 15.9K pa-                                                            backward pass. Symmetry also lets the backward pass reuse
+rameters. Training on the full corpus of 400 matrices for                                                         the corresponding forward kernel. Only the sparse aggrega-
+600 epochs takes about two seconds on a single RTX PRO                                                            tion implementation is replaced; the rest of the training loop
+6000 or H200 GPU. At inference, ranking the templates takes                                                       is unchanged.
+well under a microsecond, a negligible cost relative to plan                                                         Figure 9 reports the result. At 𝐾 = 8, SparseDitto reduces
+synthesis and agentic CUDA lowering.                                                                              the average epoch time from 24.6 to 7.3 ms, yielding a 3.39×
+Ranking quality. Our corpus contains 400 SuiteSparse ma-                                                          end-to-end speedup over cuSPARSE. At 𝐾 = 32, it reduces the
+trices with measured template runtimes. It does not overlap                                                       epoch from 25.2 to 13.5 ms and achieves 1.87×. The advan-
+with the evaluation set in Section 4.1. It also outperformes                                                      tage narrows as the dense dimension grows, but SparseDitto
+multilayer perceptron or gradient-boosted trees [9], while                                                        remains faster than cuSPARSE. It reaches 1.01× at 𝐾 = 128
+retaining an additive score decomposition. Full protocols,                                                        and 1.14× at 𝐾 = 256. DTC-SpMM matches cuSPARSE only
+metric definitions, and per-operator results are provided in                                                      at 𝐾 = 8. Its speedups fall to 0.94×, 0.77×, and 0.83× at the
+Appendix D.                                                                                                       other widths. SparseDitto is therefore 1.31×–3.38× faster
+Which features matter. Figure 8 reports permutation im-                                                           than DTC-SpMM across the sweep.
+portance, which measures the model’s sensitivity to per-
+turbing each feature across inputs. Matrix density, nonzero                                                       4.6 Compilation and Lowering Cost
+count, and row count are influential across all three operators.                                                  We report the one-time cost of constructing a specialized im-
+Operator-specific features also matter: the dense width 𝐾 for                                                     plementation, including plan synthesis, lowering, and target-
+SpMM and intermediate-product upper bounds for SpGEMM.                                                            GPU evaluation. SparseDitto takes about 30 minutes per
+These results support using both intrinsic pattern features                                                       matrix on average under the generation budget described
+and operator-dependent work estimates to rank templates.                                                          above. LLM inference dominates this compilation time. Each
+For an individual input, the additive score decomposition                                                         task runs at most a few dozen compile-and-measure cycles,
+provides feature-level guidance to synthesis. Appendix B re-                                                      with each cycle taking seconds to tens of seconds depending
+ports the complementary model-native importance measure.                                                          on matrix size. The API cost for the main evaluation is about
+                                                                                                                  $20 per matrix. These construction costs are separate from
+                                                                                                                  the execution times reported in Section 4.1.
+4.5    End-to-End Application Evaluation                                                                             AlphaSparse [6] similarly treats specialized kernel gen-
+We evaluate whether SparseDitto’s specialized implementa-                                                         eration as an offline construction task. We allow its SpMV
+tions improve application performance in a two-layer full-                                                        search a nine-hour budget per matrix. On Gset/G31, a graph
+batch GCN on Reddit [10], following DTC-SpMM’s proto-                                                             matrix with 99% sparsity, it compiles and runs 730 candidate
+col [7]. We use an unweighted symmetric adjacency and                                                             kernels within that budget. Its best kernel reaches 1.35× over
+sweep 𝐾 ∈ {8, 32, 128, 256}. For each graph and dense width,                                                      cuSPARSE. SparseDitto reaches 4.46× on the same matrix in
+SparseDitto generates the aggregation kernel once. The ker-                                                       about 30 minutes.
+nel can be reused across epochs and training runs on the
+
+
+                                                                                                             11
+                                                                       Li et al.
+
+
+5   Conclusion
+The performance of sparse matrix operators on GPU depends
+jointly on the data representation, the execution schedule,
+and the hardware mapping, which need to all match the
+sparsity pattern. SparseDitto addresses this challenge with
+a unified compilation framework, covering SpMV, SpMM,
+and SpGEMM. Within this framework, an interpretable en-
+ergy model ranks established strategy templates from struc-
+tural features, an architecture-aware synthesis stage explores
+the design space under target-GPU constraints, and LLM
+agents automatically lowering this plan into CUDA code.
+SparseDitto outperforms cuSPARSE in evaluated tasks, achiev-
+ing geometric-mean speedups of 2.68× on an RTX PRO 6000
+and 2.79× on an H200. It runs 1.57× to 5.37× faster than
+four state-of-the-art specialized systems and accelerates full-
+batch GCN training by up to 3.39×.
+
+
+
+
+                                                                  12
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+References                                                                                of the 29th ACM on International Conference on Supercomputing (New-
+ [1] Rishabh Agarwal, Levi Melnick, Nicholas Frosst, Xuezhou Zhang,                       port Beach, California, USA) (ICS ’15). Association for Computing Ma-
+     Ben Lengerich, Rich Caruana, and Geoffrey E. Hinton. 2021. Neural                    chinery, New York, NY, USA, 339–350. doi:10.1145/2751205.2751209
+     additive models: Interpretable machine learning with neural nets. In            [17] Duane Merrill and Michael Garland. 2016. Merge-Based Parallel Sparse
+     Advances in Neural Information Processing Systems (NeurIPS), Vol. 34.                Matrix-Vector Multiplication. In SC ’16: Proceedings of the International
+     4699–4711.                                                                           Conference for High Performance Computing, Networking, Storage and
+ [2] Chris Burges, Tal Shaked, Erin Renshaw, Ari Lazier, Matt Deeds, Nicole               Analysis. 678–689. doi:10.1109/SC.2016.57
+     Hamilton, and Greg Hullender. 2005. Learning to rank using gradient             [18] Yusuke Nagasaka, Akira Nukada, and Satoshi Matsuoka. 2017. High-
+     descent. In Proc. 22nd Int. Conf. on Machine Learning (ICML). 89–96.                 Performance and Memory-Saving Sparse General Matrix-Matrix Multi-
+ [3] Zhe Cao, Tao Qin, Tie-Yan Liu, Ming-Feng Tsai, and Hang Li. 2007.                    plication for NVIDIA Pascal GPU. In 2017 46th International Conference
+     Learning to rank: from pairwise approach to listwise approach. In                    on Parallel Processing (ICPP). 101–110. doi:10.1109/ICPP.2017.19
+     Proc. 24th Int. Conf. on Machine Learning (ICML). 129–136.                      [19] Yuyao Niu, Zhengyang Lu, Haonan Ji, Shuhui Song, Zhou Jin, and
+ [4] Xing Cong, FuKai Sun, YiFan Chen, Chenhao Xie, Yi Liu, and Depei                     Weifeng Liu. 2022. TileSpGEMM: a tiled algorithm for parallel sparse
+     Qian. 2025. CB-SpMV: A Data Aggregating and Balance Algorithm                        general matrix-matrix multiplication on GPUs. In Proceedings of the
+     for for Cache-Friendly Block-Based SpMV on GPUs. In Proceedings of                   27th ACM SIGPLAN Symposium on Principles and Practice of Parallel
+     the 39th ACM International Conference on Supercomputing. 149–160.                    Programming (Seoul, Republic of Korea) (PPoPP ’22). Association for
+ [5] Timothy A. Davis and Yifan Hu. 2011. The University of Florida Sparse                Computing Machinery, New York, NY, USA, 90–106. doi:10.1145/
+     Matrix Collection. ACM Trans. Math. Software 38, 1 (2011), 1:1–1:25.                 3503221.3508431
+ [6] Zhen Du, Jiajia Li, Yinshan Wang, Xueqi Li, Guangming Tan, and                  [20] NVIDIA Corporation. 2026. cuSPARSE Library Documentation. https:
+     Ninghui Sun. 2022. AlphaSparse: generating high performance SpMV                     //docs.nvidia.com/cuda/cusparse/
+     codes directly from sparse matrices. In Proceedings of the International        [21] OpenAI. 2026. GPT-5.6: Frontier Intelligence That Scales with Your
+     Conference on High Performance Computing, Networking, Storage and                    Ambition. Accessed: 2026-07-31. https://openai.com/index/gpt-5-6/
+     Analysis (Dallas, Texas) (SC ’22). IEEE Press, Article 66, 15 pages.            [22] Anne Ouyang, Simon Guo, Simran Arora, Alex L. Zhang, William
+ [7] Ruibo Fan, Wei Wang, and Xiaowen Chu. 2024. DTC-SpMM: Bridging                       Hu, Christopher Ré, and Azalia Mirhoseini. 2025. KernelBench: Can
+     the Gap in Accelerating General Sparse Matrix Multiplication with                    LLMs Write Efficient GPU Kernels? arXiv:2502.10517 [cs.LG] https:
+     Tensor Cores. In Proceedings of the 29th ACM International Conference                //arxiv.org/abs/2502.10517
+     on Architectural Support for Programming Languages and Operating                [23] Mathias Parger, Martin Winter, Daniel Mlakar, and Markus Steinberger.
+     Systems, Volume 3 (La Jolla, CA, USA) (ASPLOS ’24). Association for                  2020. spECK: accelerating GPU sparse matrix-matrix multiplication
+     Computing Machinery, New York, NY, USA, 253–267. doi:10.1145/                        through lightweight analysis (PPoPP ’20). Association for Comput-
+     3620666.3651378                                                                      ing Machinery, New York, NY, USA, 362–375. doi:10.1145/3332466.
+ [8] Salvatore Filippone, Valeria Cardellini, Davide Barbieri, and Alessan-               3374521
+     dro Fanfarillo. 2017. Sparse Matrix-Vector Multiplication on GPG-               [24] Hongwu Peng, Xi Xie, Kaustubh Shivdikar, Md Amit Hasan, Jiahui
+     PUs. ACM Trans. Math. Softw. 43, 4, Article 30 (Jan. 2017), 49 pages.                Zhao, Shaoyi Huang, Omer Khan, David Kaeli, and Caiwen Ding.
+     doi:10.1145/3017994                                                                  2024. MaxK-GNN: Extremely Fast GPU Kernel Design for Accelerat-
+ [9] Jerome H. Friedman. 2001. Greedy function approximation: a gradient                  ing Graph Neural Networks Training. In Proceedings of the 29th ACM
+     boosting machine. Annals of Statistics 29, 5 (2001), 1189–1232.                      International Conference on Architectural Support for Programming
+[10] William L. Hamilton, Rex Ying, and Jure Leskovec. 2017. Inductive                    Languages and Operating Systems, Volume 2 (La Jolla, CA, USA) (ASP-
+     representation learning on large graphs. In Proceedings of the 31st                  LOS ’24). Association for Computing Machinery, New York, NY, USA,
+     International Conference on Neural Information Processing Systems                    683–698. doi:10.1145/3620665.3640426
+     (Long Beach, California, USA) (NIPS’17). Curran Associates Inc., Red            [25] Naser Sedaghati, Te Mu, Louis-Noël Pouchet, Srinivasan Parthasarathy,
+     Hook, NY, USA, 1025–1035.                                                            and P. Sadayappan. 2015. Automatic selection of sparse matrix repre-
+[11] Trevor J. Hastie and Robert J. Tibshirani. 1990. Generalized Additive                sentation on GPUs. In Proc. 29th ACM Int. Conf. on Supercomputing
+     Models. Chapman & Hall/CRC.                                                          (ICS).
+[12] Fredrik Kjolstad, Shoaib Kamil, Stephen Chou, David Lugato, and                 [26] Linghao Song, Yuze Chi, Atefeh Sohrabizadeh, Young-kyu Choi, Ja-
+     Saman Amarasinghe. 2017. The tensor algebra compiler. Proc. ACM                      son Lau, and Jason Cong. 2022. Sextans: A Streaming Accelera-
+     Program. Lang. 1, OOPSLA, Article 77 (Oct. 2017), 29 pages. doi:10.                  tor for General-Purpose Sparse-Matrix Dense-Matrix Multiplication.
+     1145/3133901                                                                         In Proceedings of the 2022 ACM/SIGDA International Symposium on
+[13] Moritz Kreutzer, Georg Hager, Gerhard Wellein, Holger Fehske, and                    Field-Programmable Gate Arrays (Virtual Event, USA) (FPGA ’22).
+     Alan R. Bishop. 2014. A Unified Sparse Matrix Data Format for Efficient              Association for Computing Machinery, New York, NY, USA, 65–77.
+     General Sparse Matrix-Vector Multiplication on Modern Processors                     doi:10.1145/3490422.3502357
+     with Wide SIMD Units. 36, 5 (Jan. 2014), C401–C423. doi:10.1137/                [27] Nitish Srivastava, Hanchen Jin, Jie Liu, David Albonesi, and Zhiru
+     130930352                                                                            Zhang. 2020. MatRaptor: A Sparse-Sparse Matrix Multiplication Accel-
+[14] Yann LeCun, Sumit Chopra, Raia Hadsell, Marc’Aurelio Ranzato, and                    erator Based on Row-Wise Product. In 2020 53rd Annual IEEE/ACM In-
+     Fu Jie Huang. 2006. A tutorial on energy-based learning. In Predicting               ternational Symposium on Microarchitecture (MICRO). 766–780. doi:10.
+     Structured Data. MIT Press.                                                          1109/MICRO50266.2020.00068
+[15] Shiyang Li, Zijian Zhang, Winson Chen, Yuebo Luo, Mingyi Hong,                  [28] F. Vázquez, E.M. Garzón, and J.J. Fernández. 2010. A matrix approach to
+     and Caiwen Ding. 2026. StitchCUDA: An Automated Multi-Agents                         tomographic reconstruction and its implementation on GPUs. Journal
+     End-to-End GPU Programming Framework with Rubric-based Agen-                         of Structural Biology 170, 1 (2010), 146–151. doi:10.1016/j.jsb.2010.01.
+     tic Reinforcement Learning. In Proceedings of the 43rd International                 021
+     Conference on Machine Learning (ICML’26).                                       [29] Yuke Wang, Boyuan Feng, Zheng Wang, Guyue Huang, and Yufei
+[16] Weifeng Liu and Brian Vinter. 2015. CSR5: An Efficient Storage Format                Ding. 2023. TC-GNN: Bridging Sparse GNN Computation and Dense
+     for Cross-Platform Sparse Matrix-Vector Multiplication. In Proceedings               Tensor Cores on GPUs. In USENIX Annual Technical Conference (ATC).
+                                                                                     [30] Min Wu, Huizhang Luo, Fenfang Li, Yiran Zhang, Zhuo Tang, Kenli Li,
+                                                                                          Jeff Zhang, and Chubo Liu. 2025. HSMU-SpGEMM: Achieving High
+
+                                                                                13
+                                                                                 Li et al.
+
+
+     Shared Memory Utilization for Parallel Sparse General Matrix-Matrix
+     Multiplication on Modern GPUs. In 2025 IEEE International Symposium
+     on High Performance Computer Architecture (HPCA). IEEE, 1452–1466.
+[31] Zihao Ye, Ruihang Lai, Junru Shao, Tianqi Chen, and Luis Ceze. 2023.
+     SparseTIR: Composable Abstractions for Sparse Compilation in Deep
+     Learning. In Proceedings of the 28th ACM International Conference
+     on Architectural Support for Programming Languages and Operating
+     Systems, Volume 3 (Vancouver, BC, Canada) (ASPLOS 2023). Asso-
+     ciation for Computing Machinery, New York, NY, USA, 660–678.
+     doi:10.1145/3582016.3582047
+[32] Yue Zhao, Jiajia Li, Chunhua Liao, and Xipeng Shen. 2018. Bridging
+     the gap between deep learning and sparse matrix format selection. In
+     Proc. 23rd ACM SIGPLAN Symp. on Principles and Practice of Parallel
+     Programming (PPoPP). 94–108.
+[33] Xinguo Zhu, Shaohui Peng, Jiaming Guo, Yunji Chen, Qi Guo, Yuanbo
+     Wen, Hang Qin, Ruizhi Chen, Qirui Zhou, Ke Gao, et al. 2025. QiMeng-
+     Kernel: Macro-Thinking Micro-Coding Paradigm for LLM-Based High-
+     Performance GPU Kernel Generation. arXiv preprint arXiv:2511.20100
+     (2025).
+
+
+
+
+                                                                            14
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+A     Compilation-Plan Design Space                                                                       SpMV    SpMM SpGEMM
+Table 3 expands the compilation-plan formulation in Sec-                                        density    13         15        11
+                                                                                                    nnz    13         6         2
+tion 3. It lists representative choices for the representation                                     rows    7          13        7
+𝑅 = ⟨𝐿, 𝐼 ⟩, execution schedule 𝑆 = ⟨𝑃, 𝐷⟩, and hardware                                         col CV    4          3         7
+                                                                                          max row len      6          3         0
+mapping 𝜃 𝐻 of each operator. These choices are coupled:                                  max col deg      5          1         5
+the representation constrains the parallel decomposition and                               avg row len     3          3         5
+                                                                                           empty rows      2          2         4
+dataflow, which in turn affect hardware resource use. Synthe-                                   col gap    4          2         1
+sis combines compatible choices into a complete plan. The                                      row p75     3          2         1
+                                                                                               row p25     1          1         3
+entries describe optimization mechanisms, not a fixed set of                                bandwidth      1          3         2
+complete kernels.                                                                       tile nnz share     3          1         2
+                                                                                           avg col deg     1          1         2
+                                                                                             tile cover    1          1         1
+B     Feature Importance                                                                       bw ratio    1          1         0
+                                                                                                row CV     1          1         0
+  Model-native importance. The model in Equation 8 ex-                                       diag dom      1          0         0
+poses each feature’s score contribution, 𝜑 𝑗,𝑜,𝑠 (𝑥 𝑗 ) = ℎ 𝑗 (𝑥 𝑗 ) T𝑤 2,𝑜,𝑗,𝑠 .       SELL-512 pad       4          6         11
+                                                                                             BSR-4 fill    2          2         6
+Template rankings depend on differences between scores.                                     BSR-16 fill    2          3         1
+We summarize a feature’s influence by the variation of its                                   BSR-8 fill    1          2         2
+                                                                                         SELL-32 pad       1          2         1
+contribution across templates at the mean feature vector 𝑥:           ¯                        ELL pad     2          1         0
+                                                                                             16x16 fill    0          1         1
+                     𝐼 𝑗 (𝑜) = std𝑠 ∈𝑉𝑜 𝜑 𝑗,𝑜,𝑠 (𝑥¯ 𝑗 ),             (16)                SELL-16 pad       1          0         1
+The values are normalized to sum to one per operator. Fig-                                    ub < 32K     3          3         7
+                                                                                        row-prod p95       3          2         6
+ure 10 reports this measure for the 36 structural features                                     AA ub       3          5         3
+                                                                                        row-prod max       3          2         1
+and the SpMM width 𝐾. It complements the permutation                                           ub < 4K     2          1         1
+importance in Figure 8: one describes score variation at a                                   compress      1          1         2
+reference feature vector, while the other measures sensitivity                             AA ub CV        1          0         1
+                                                                                                 ub CV     1          1         1
+to feature permutation across inputs.                                                         ub < 512     1          0         0
+   Density, nonzero count, and row count are influential                                      products     0          0         1
+                                                                                                      K               10
+across operators. The dense width 𝐾 is prominent for SpMM,
+while intermediate-work features matter for SpGEMM. About                                            intrinsic             operator-induced
+30 features account for 90% of the model-native importance,                                          representation        context
+indicating that the scores draw on a broad set of structural
+signals.
+                                                                                    Figure 10. Normalized model-native feature importance by
+C     Evaluation Matrices                                                           operator, in percent. Features are grouped by the analysis
+Table 4 lists the 60 SuiteSparse matrices used in Section 4,                        taxonomy and ordered within each group. The dense width
+sorted by nonzero count. Mean and Max denote the mean and                           𝐾 applies only to SpMM.
+maximum number of nonzeros per row. CV is the coefficient
+of variation of row length, and density is nnz(𝑋 )/(𝑚𝑛). The                        realized by the ranking. Cliff is the fraction of inputs whose
+last column indicates whether the matrix is square.                                 top choice is more than 2× slower than the CSR baseline.
+                                                                                    Regret and capture, rather than top-1, are the quantities that
+D     Learned Cost Model Evaluation                                                 reflect the performance cost of a ranking error, because se-
+This section supplements Section 4.4 with the evaluation                            lecting a near-optimal template can preserve performance
+protocol, metric definitions, and per-operator results for the                      despite a top-1 error.
+learned template-ranking model.
+                                                                                      Baselines. We compare against a multilayer perceptron
+   Protocol. The offline corpus contains 400 SuiteSparse ma-                        (MLP) ranker trained with the same listwise objective, and
+trices with measured template runtimes. Because the struc-                          gradient-boosted trees (GBDT), a strong reference model for
+tural features of a matrix are shared across its tasks, we report                   tabular data. All models use the same 36 structural features
+five-fold cross-validation grouped by matrix and stratified by                      and identical cross-validation folds. Energy (listwise) ablates
+shape, averaged over five seeds; a separate 100-matrix test                         our model by removing the margin term (𝜆𝑜 = 0), leaving
+set is held out and never used for tuning. We use four metrics                      the same architecture trained as a listwise ranker.
+per operator. Top-1 is the fraction of inputs whose top-ranked
+                                                                                      Ranking quality. The energy model improves on the
+template is the measured best. Regret is the geometric-mean
+                                                                                    MLP in top-1 accuracy, regret, and capture for SpMM and
+slowdown of the top-ranked template relative to the per-
+                                                                                    SpGEMM (Table 5). Capture rises from 76% to 81% for SpMM
+input oracle. Capture is the fraction of the oracle speedup
+                                                                            15
+                                                                                                                                                         Li et al.
+
+
+      Op.      Layout and metadata ⟨𝐿, 𝐼 ⟩          Parallel decomposition 𝑃         Dataflow 𝐷                             Hardware mapping 𝜃 𝐻
+      SpMV     CSR, COO, ELL, SELL-𝐶-𝜎 with         One thread, one warp, or         Direct write to 𝑦; segmented re-       Rows or nonzeros per CTA,
+               slice height 𝐶 and sort window       one CTA per row; equal-          duction across chunk boundaries;       slice height, block size, threads
+               𝜎, BSR, adaptive 16×16 tiles with    nonzero chunks with merge-       atomic accumulation; read-only or      per block, active column-
+               per-tile format selection. Meta-     path boundaries; slice- or       texture-cached access to 𝑥; win-       window width, unroll factor.
+               data: row pointers, slice offsets,   block-parallel; cyclic row as-   dowed staging of 𝑥 segments in
+               block indices, row permutations,     signment for balance.            shared memory.
+               per-tile descriptors.
+      SpMM     CSR, COO, BSR, Blocked-ELL,          Sparse rows, nonzeros, or        Reuse of dense rows across             𝐾 tile width, block shape,
+               packed column windows, adap-         blocks crossed with tiles of     sparse nonzeros; accumulation          warps per CTA, shared-
+               tive tiles. Metadata: row and        the dense dimension 𝐾; one       in registers or shared memory;         memory staging size, fragment
+               block indices, window descrip-       warp per row window; two-        𝐵 staged in shared memory with         layout, double-buffer depth.
+               tors, Tensor-Core fragment           level tiling over (rows, 𝐾).     𝐶 held in registers; CUDA-core
+               maps.                                                                 or Tensor-Core (mma) execution;
+                                                                                     double buffering of the sparse
+                                                                                     stream.
+      SpGEMM   CSR,     row-reordered   CSR,        Rows grouped into bins by        Dense, hash, sorted-merge, or hy-      Hash-table capacity, dense-
+               tiled    inputs,  materialized       predicted output size; one       brid accumulation; on-chip accu-       stripe width, bin thresholds,
+               𝐴T for 𝐴𝐴T . Metadata: row           warp or CTA per row; tile-       mulators sized per bin; global spill   threads per row, shared-
+               bins by upper-bound work,            parallel; separate symbolic      for oversized rows; output com-        memory allocation per CTA.
+               intermediate-product counts,         and numeric phases.              paction by prefix sum.
+               tile pointers.
+Table 3. Representative compilation-plan choices by operator. Synthesis coordinates representation, parallel decomposition,
+dataflow, and hardware mapping rather than selecting them independently.
+
+
+
+and from 76% to 79% for SpGEMM. For SpMV, both models                           rows through consecutive addresses. The selector initially
+have regret 1.03; the energy model improves capture from                        ranks SELL with slice height 32 first. Synthesis instead pro-
+95% to 96%, with slightly lower top-1 accuracy.                                 duces an ELL implementation that avoids slice metadata and
+   GBDT achieves lower regret and higher capture on SpMM                        achieves a 2.44× speedup over cuSPARSE.
+and SpGEMM. The additive model remains competitive in
+                                                                                   Barabasi_NotreDame_actors: skewed rows. The input
+top-1 accuracy on SpMV and SpMM while exposing feature-
+                                                                                contains 392,400 rows and 1.47M nonzeros. The mean row
+level score contributions to synthesis. Cliff rates remain be-
+                                                                                length is 3.7, the maximum is 646, and CV is 2.75. Padding ev-
+low 6% for all models. The energy model’s rates are 0.0% for
+                                                                                ery row to the maximum would increase storage by roughly
+SpMV and 0.5% for SpMM, no higher than the MLP’s. Re-
+                                                                                two orders of magnitude. The generated implementation
+moving the margin term reduces top-1 accuracy and capture
+                                                                                instead uses COO and partitions the nonzero stream into
+on SpMM and SpGEMM. This supports weighting pairwise
+                                                                                equal-size chunks, with one nonzero per thread. Warp-local
+rankings by measured speedup gaps.
+                                                                                segmented reductions combine contributions to the same
+E     Case Studies                                                              row, and atomic additions merge partial sums across warps.
+                                                                                This balances nonzero processing across warps and achieves
+The following cases illustrate how input structure and tar-                     1.94×. The two SpMV cases illustrate how row-length varia-
+get hardware affect the generated implementation. Table 6                       tion changes both representation and parallel decomposition.
+reports two tasks per operator on the RTX PRO 6000 Black-
+well GPU with CUDA 13.0. The SpMV and SpMM pairs con-                           E.2      SpMM
+trast different row-length distributions; the SpGEMM pair                          Schenk_AFE_af_shell10 at 𝐾=32: regular finite-element
+contrasts intermediate work and output size. A final case                       structure. This matrix has 1.5M rows and 52.7M nonzeros,
+compares the same SpMM task on both GPUs. Speedups use                          with mean row length 34.9, maximum 35, and CV 0.03. ELL
+cuSPARSE unless explicitly noted.                                               requires little padding. The generated kernel assigns a four-
+                                                                                thread group to each sparse row. Each thread accumulates
+E.1    SpMV
+                                                                                eight output values in registers, while shuffle instructions
+  JGD_Homology_ch7-9-b5: uniform row lengths. This                              share sparse entries within the group. The implementation
+423,360×317,520 matrix has exactly six nonzeros in every row,                   pipelines sparse loads and writes each output once the row
+with CV 0.00. ELL therefore introduces no padding. The gen-                     is complete. It achieves 6.82×. Although the selector ranks
+erated plan uses column-major ELL and assigns one thread                        a Tensor-Core block template first, measured refinement
+per row. Adjacent threads access the same slot in adjacent                      selects this CUDA-core implementation. As in Section 4.2,
+                                                                           16
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+                                   Table 4. The 60 evaluation matrices, sorted by nonzero count.
+
+                         Matrix                         Rows       Cols       NNZ     Density Mean    Max    CV Sq.
+                         HB_bcsstm19                      817        817         817 1.2×10 −3   1.0      1 0.00 yes
+                         HB_str_0                         363        363       2,454 1.9×10 −2   6.8     34 1.09 yes
+                         LPnetlib_lp_standata             359      1,274       3,230 7.1×10 −3   9.0    745 4.41 no
+                         HB_bp_600                        822        822       4,172 6.2×10 −3   5.1    302 2.37 yes
+                         Bai_cdde2                        961        961       4,681 5.1×10 −3   4.9      5 0.07 yes
+                         Sandia_fpga_dcop_04            1,220      1,220       5,884 4.0×10 −3   4.8     36 0.83 yes
+                         Sandia_fpga_dcop_11            1,220      1,220       5,892 4.0×10  −3  4.8     36 0.83 yes
+                         Sandia_fpga_dcop_47            1,220      1,220       5,892 4.0×10 −3   4.8     36 0.83 yes
+                         JGD_Homology_n3c6-b10            675      2,511       7,425 4.4×10  −3 11.0     11 0.00 no
+                         Oberwolfach_flowmeter0         9,669      9,669       9,669 1.0×10  −4  1.0      1 0.00 yes
+                         HB_can_838                       838        838      10,010 1.4×10 −2  11.9     32 0.52 yes
+                         Sandia_adder_dcop_44           1,813      1,813      11,245 3.4×10 −3   6.2 1,310 4.96 yes
+                         Sandia_adder_dcop_54           1,813      1,813      11,246 3.4×10 −3   6.2 1,310 4.96 yes
+                         PARSEC_Si2                       769        769      17,801 3.0×10 −2  23.1     61 0.39 yes
+                         HB_bcsstk09                    1,083      1,083      18,437 1.6×10 −2  17.0     23 0.24 yes
+                         Gset_G47                       1,000      1,000      19,980 2.0×10 −2  20.0     34 0.22 yes
+                         JGD_G5_IG5-11                  1,227      1,692      22,110 1.1×10  −2 18.0    111 0.83 no
+                         Newman_hep-th                  8,361      8,361      31,502 4.5×10  −4  3.8     50 1.14 yes
+                         Gset_G31                       2,000      2,000      39,980 10.0×10 −3 20.0     40 0.23 yes
+                         JGD_Franz_Franz5               7,382      2,882      44,056 2.1×10  −3  6.0      6 0.04 no
+                         DIMACS10_fe_4elt2             11,143     11,143      65,636 5.3×10 −4   5.9     12 0.15 yes
+                         FIDAP_ex14                     3,251      3,251      66,775 6.3×10 −3  20.5     37 0.38 yes
+                         Rommes_bips07_3078            21,128     21,128      75,729 1.7×10 −4   3.6     27 0.76 yes
+                         GHS_indef_aug2d               29,008     29,008      76,832 9.1×10 −5   2.6      4 0.36 yes
+                         Schenk_IBMNA_c-38              8,127      8,127      77,689 1.2×10 −3   9.6    889 1.73 yes
+                         Boeing_msc04515                4,515      4,515      97,707 4.8×10 −3  21.6     27 0.23 yes
+                         FIDAP_ex15                     6,867      6,867      98,671 2.1×10 −3  14.4     18 0.30 yes
+                         Hollinger_g7jac040            11,790     11,790     114,671 8.2×10  −4  9.7    120 1.50 yes
+                         Bindel_ted_B_unscaled         10,605     10,605     144,579 1.3×10  −3 13.6     49 0.89 yes
+                         ML_Graph_kmnist_norm_10NN     10,000     10,000     156,932 1.6×10 −3  15.7    140 0.47 yes
+                         Schenk_IBMNA_c-50             22,401     22,401     193,625 3.9×10  −4  8.6 1,919 2.65 yes
+                         Rajat_rajat22                 39,899     39,899     197,264 1.2×10 −4   4.9 3,401 5.05 yes
+                         Toledo_deltaX                 68,600     21,961     247,424 1.6×10 −4   3.6     83 1.63 no
+                         JGD_Franz_Franz11             47,104     30,144     329,728 2.3×10 −4   7.0      7 0.00 no
+                         JGD_GL7d_GL7d13               47,271      8,899     356,232 8.5×10 −4   7.5     14 0.34 no
+                         Quaglino_viscoplastic2        32,769     32,769     381,326 3.6×10 −4  11.6     73 1.20 yes
+                         Andrianov_net25                9,520      9,520     401,200 4.4×10 −3  42.1    139 0.77 yes
+                         GHS_indef_c-59                41,282     41,282     480,536 2.8×10  −4 11.6 3,090 2.04 yes
+                         Shen_e40r0100                 17,281     17,281     553,562 1.9×10 −3  32.0     62 0.49 yes
+                         JGD_Homology_ch7-8-b4        141,120     58,800     705,600 8.5×10  −5  5.0      5 0.00 no
+                         AMD_G2_circuit               150,102    150,102     726,674 3.2×10  −5  4.8      6 0.13 yes
+                         Watson_Baumann               112,211    112,211     760,631 6.0×10 −5   6.8      7 0.06 yes
+                         QY_case39                     40,216     40,216   1,042,160 6.4×10 −4  25.9 20,024 12.20 yes
+                         Pereyra_landmark              71,952      2,704   1,151,232 5.9×10 −3  16.0     16 0.00 no
+                         Norris_heart1                  3,557      3,557   1,387,773 1.1×10 −1 390.2 1,120 0.32 yes
+                         DIMACS10_ga2010              291,086    291,086   1,418,056 1.7×10 −5   4.9     85 0.61 yes
+                         CEMW_vfem                     93,476     93,476   1,434,636 1.6×10 −4  15.3     28 0.20 yes
+                         Barabasi_NotreDame_actors    392,400    127,823   1,470,404 2.9×10  −5  3.7    646 2.75 no
+                         Nemeth_nemeth26                9,506      9,506   1,511,760 1.7×10 −2 159.0    193 0.16 yes
+                         JGD_Homology_ch7-9-b5        423,360    317,520   2,540,160 1.9×10  −5  6.0      6 0.00 no
+                         Andrianov_net125              36,720     36,720   2,577,200 1.9×10 −3  70.2    231 0.95 yes
+                         TSOPF_TSOPF_FS_b300_c2        56,814     56,814   8,767,466 2.7×10 −3 154.3 27,742 6.23 yes
+                         Gupta_gupta3                  16,783     16,783   9,323,427 3.3×10 −2 555.5 14,672 2.22 yes
+                         LAW_in-2004                1,382,908 1,382,908 16,917,053 8.8×10 −6    12.2 7,753 3.04 yes
+                         Janna_CoupCons3D             416,800    416,800 22,322,336 1.3×10 −4   53.6     76 0.16 yes
+                         Belcastro_human_gene1         22,283     22,283 24,669,643 5.0×10 −2 1107.1 7,939 1.27 yes
+                         DIMACS10_asia_osm         11,950,757 11,950,757 25,423,206 1.8×10   −7  2.1      9 0.23 yes
+                         Belcastro_mouse_gene          45,101     45,101 28,967,291 1.4×10 −2 642.3 8,032 1.33 yes
+                         Schenk_AFE_af_shell10      1,508,065 1,508,065 52,672,325 2.3×10    −5 34.9     35 0.03 yes
+                         DIMACS10_delaunay_n24     16,777,216 16,777,216 100,663,202 3.6×10 −7   6.0     26 0.22 yes
+
+
+
+template rankings provide an initial prior rather than fixing              each short row with register accumulation. Long rows are
+the final implementation.                                                  split into chunks of at most 256 nonzeros, each assigned to
+                                                                           a CTA; atomic additions combine the partial outputs. Both
+   LAW_in-2004 at 𝐾=128: a web graph. This matrix has
+                                                                           paths read the dense operand directly. This hybrid mapping
+1.4M rows and 16.9M nonzeros, with mean row length 12.2,
+                                                                           achieves 1.97×, with a compute time of 1.874 ms. Preprocess-
+maximum 7,753, and CV 3.04. The generated implementa-
+                                                                           ing takes 8.9 s and is excluded from that measurement. Its
+tion separates short rows from long rows. A warp processes
+                                                                      17
+                                                                                                                                       Li et al.
+
+
+                                                   SpMV                           SpMM                         SpGEMM
+                       Model               top1↑   regret↓   capt.↑   top1↑       regret↓   capt.↑    top1↑      regret↓     capt.↑
+                       MLP                 0.805    1.03      95%     0.715        1.17      76%       0.681      1.37        76%
+                       GBDT‡               0.793    1.03      96%     0.716        1.09      87%       0.713      1.26        82%
+                       Energy (listwise)   0.797    1.03      96%     0.716        1.14     80%       0.697       1.34        78%
+                       Energy (ours)       0.797    1.03      96%     0.719        1.13     81%       0.702       1.32        79%
+Table 5. Template-ranking quality (5-fold grouped cross-validation, averaged over 5 seeds). ‡ marks the black-box reference
+model. Bold marks where the energy model beats the MLP on SpMM and SpGEMM. Cliff rates are discussed in the text.
+
+
+                        Op.         Matrix                             Mean         Max     CV       Kernel (ms)       Speedup
+                        SpMV        JGD_Homology_ch7-9-b5                   6.0        6 0.00                  0.007        2.44×
+                        SpMV        Barabasi_NotreDame_actors               3.7      646 2.75                  0.013        1.94×
+                        SpMM        Schenk_AFE_af_shell10 (𝐾=32)           34.9        35 0.03                 0.736        6.82×
+                        SpMM        LAW_in-2004 (𝐾=128)                    12.2     7,753 3.04                 1.874        1.97×
+                        SpGEMM      DIMACS10_asia_osm                       2.1        9 0.23               3.771          6.45× †
+                        SpGEMM      DIMACS10_delaunay_n24                   6.0       26 0.22              22.009           1.19×
+Table 6. Case-study tasks. Mean and Max are nonzeros per row, CV their coefficient of variation. Speedup is over cuSPARSE,
+except † asia_osm, where cuSPARSE SpGEMM exits with an out-of-resources error and the reference is the HSMU-SpGEMM
+FP64 build instead.
+
+
+
+work lists depend on the sparse structure and can be reused                   E.4     The Same Task on Two GPUs
+across subsequent calls with different dense operands. Ap-                    The final case fixes the matrix and varies the GPU to illustrate
+pendix F gives the generated source.                                          architecture-aware synthesis.
+                                                                                 Nemeth_nemeth26 at 𝐾=8 is a 9,506-row matrix with a
+E.3   SpGEMM
+                                                                              strongly diagonal structure. It has 159 nonzeros per row
+   DIMACS10_asia_osm: a sparse road network. This road                        on average with CV 0.16, a median row bandwidth of 185
+network has 12.0M rows, 2.1 nonzeros per row on average,                      columns, and an average gap of 1.2 between consecutive col-
+and density 1.8 × 10−7 . The product 𝐴𝐴 has 42.8M nonze-                      umn indices. Dense tiles account for 65.2% of the nonempty
+ros. A full-width dense accumulator would require about                       16×16 tiles and contain 88.2% of the nonzeros. The structural
+12M entries per row despite the sparse output. The gener-                     profile and selector ranking are identical on both GPUs, with
+ated plan instead bins rows by their intermediate-product                     a 32×32 Blocked-ELL Tensor-Core template ranked first.
+upper bounds. Rows with bounds of at most 8 or 36 use                            On the RTX PRO 6000, the selected implementation uses
+fixed-capacity thread-local accumulators; larger rows use                     Tensor Cores and achieves 4.57× over cuSPARSE. On the
+a separate traversal-based path. The measured speedup is                      H200, synthesis retains a Tensor-Core candidate but also
+6.45× against the HSMU-SpGEMM FP64 build. cuSPARSE                            explores a SIMT block-row plan. The latter wins at 8.33×.
+exits with an out-of-resources error on this task, so this                       The planning record illustrates how hardware capacities
+comparison is separate from the main cuSPARSE speedup                         guide these choices. It estimates a 9.28 MiB working set for
+aggregate.                                                                    a 16×16 BSR candidate, including dense operands and out-
+   DIMACS10_delaunay_n24: a large sparse output. This                         put, compared with 12.15 MiB for CSR. It compares these
+Delaunay triangulation has 16.8M rows and 100.7M nonze-                       footprints with the H200’s 50 MiB physical L2 capacity and
+ros, with six nonzeros per row on average. The generated                      considers an 8 KiB shared-memory tile for a windowed candi-
+plan bins rows by their intermediate-product upper bounds                     date. These estimates guide initial plans; actual cache behav-
+and assigns a warp to each row. The two bins use shared-                      ior and parallelism depend on the lowered code. Target-GPU
+memory hash tables with 64 and 512 entries, respectively. A                   measurements then determine which implementation to re-
+compaction pass produces the final output, which contains                     tain. The different winners show why an identical structural
+347M nonzeros. The kernel achieves 1.19×. Binning reduces                     prior need not lead to an identical implementation across
+accumulator overhead, but it does not remove the substantial                  GPUs.
+traffic required to materialize this output.
+
+
+                                                                      18
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+F      A Generated SpMM Implementation                                     44      for (int p = begin; p < end; ++p) {
+                                                                           45          const int col = __ldg(col_ind + p);
+Listing 1 gives the generated SpMM implementation for                      46          const float a = __ldg(values + p);
+LAW_in-2004 at 𝐾=128, without manual edits. It follows                     47          const float* bp = B + ((size_t)col << 7) + lane;
+                                                                           48
+the harness’s preprocessing, compute, and cleanup interface.
+                                                                           49          x0 = fmaf(a, __ldg(bp), x0);
+Preprocessing prepares the sparse representation and work                  50          x1 = fmaf(a, __ldg(bp + 32), x1);
+lists. The compute entry point evaluates the operator, and                 51          x2 = fmaf(a, __ldg(bp + 64), x2);
+cleanup releases resources. The reported 1.97× speedup mea-                52          x3 = fmaf(a, __ldg(bp + 96), x3);
+                                                                           53      }
+sures only the compute function, as in the main evaluation.                54
+   Preprocessing separates rows shorter than 256 nonzeros                  55      float* cp = C + ((size_t)row << 7) + lane;
+from chunks of longer rows. The short-row kernel assigns                   56      cp[0] = x0;
+                                                                           57      cp[32] = x1;
+one warp per row, with four output accumulators per thread.                58      cp[64] = x2;
+The long-row kernel assigns a 128-thread CTA to each chunk                 59      cp[96] = x3;
+                                                                           60 }
+and atomically combines partial outputs. Both kernels read
+                                                                           61
+CSR and the dense operand directly. The generated prepro-                  62 __global__ __launch_bounds__(128, 6)
+cessing also constructs a windowed representation, but the                 63 void compact_dense_chunks_spmm_kernel(
+
+compute function does not use it. The executed plan com-                   64      const int* __restrict__ chunk_rows,
+                                                                           65      const int* __restrict__ chunk_begin,
+bines row-wise and chunk-wise parallelism within one im-                   66      const int* __restrict__ chunk_end,
+plementation.                                                              67      int chunk_count,
+                                                                           68      const int* __restrict__ col_ind,
+Listing 1. Generated SpMM implementation for LAW_in-                       69      const float* __restrict__ values,
+2004 at 𝐾=128.                                                             70      const float* __restrict__ B,
+                                                                           71      float* __restrict__ C)
+ 1 #include <cuda_runtime.h>                                               72 {
+ 2 #include <stdint.h>                                                     73      const int task = (int)blockIdx.x;
+ 3 #include <vector>                                                       74      if (task >= chunk_count) return;
+ 4 #include "sparse_formats.cuh"                                           75
+ 5                                                                         76      const int lane = (int)threadIdx.x;
+ 6 struct SpmmContext {                                                    77      const int row = chunk_rows[task];
+ 7     WindowedData windowed;                                              78      const int begin = chunk_begin[task];
+ 8     int* d_light_rows;                                                  79      const int end = chunk_end[task];
+ 9     int light_count;                                                    80
+10     int* d_chunk_rows;                                                  81      float s = 0.0f;
+11     int* d_chunk_begin;                                                 82
+12     int* d_chunk_end;                                                   83      for (int p = begin; p < end; ++p) {
+13     int chunk_count;                                                    84          const int col = __ldg(col_ind + p);
+14     int num_rows;                                                       85          const float a = __ldg(values + p);
+15     int nnz;                                                            86          s = fmaf(a, __ldg(B + ((size_t)col << 7) + lane), s);
+16 };                                                                      87      }
+17                                                                         88
+18 __global__ __launch_bounds__(256, 4)                                    89      atomicAdd(C + ((size_t)row << 7) + lane, s);
+19 void light_rows_spmm_kernel(                                            90 }
+20     const int* __restrict__ row_ids,                                    91
+21     int count,                                                          92 void* spmm_preprocess(
+22     const int* __restrict__ row_ptr,                                    93      const int* d_row_ptr,
+23     const int* __restrict__ col_ind,                                    94      const int* d_col_ind,
+24     const float* __restrict__ values,                                   95      const float* d_values,
+25     const float* __restrict__ B,                                        96      int num_rows,
+26     float* __restrict__ C)                                              97      int num_cols,
+27 {                                                                       98      int nnz,
+28     const int tid = (int)threadIdx.x;                                    99     int K)
+29     const int warp = tid >> 5;                                          100 {
+30     const int lane = tid & 31;                                          101     (void)K;
+31     const int idx = (int)blockIdx.x * 8 + warp;                         102
+32                                                                         103     SpmmContext* ctx = new SpmmContext;
+33     if (idx >= count) return;                                           104     ctx->d_light_rows = nullptr;
+34                                                                         105     ctx->d_chunk_rows = nullptr;
+35     const int row = row_ids[idx];                                       106     ctx->d_chunk_begin = nullptr;
+36     const int begin = row_ptr[row];                                     107     ctx->d_chunk_end = nullptr;
+37     const int end = row_ptr[row + 1];                                   108     ctx->light_count = 0;
+38                                                                         109     ctx->chunk_count = 0;
+39     float x0 = 0.0f;                                                    110     ctx->num_rows = num_rows;
+40     float x1 = 0.0f;                                                    111     ctx->nnz = nnz;
+41     float x2 = 0.0f;                                                    112
+42     float x3 = 0.0f;                                                    113     ctx->windowed = csr_to_windowed(
+43                                                                         114         d_row_ptr, d_col_ind, d_values,
+
+                                                                      19
+                                                                                                                                               Li et al.
+
+
+115         num_rows, num_cols, nnz, 256, 4);                                 185     float* d_C,
+116                                                                           186     int num_rows,
+117     if (num_rows <= 0)                                                    187     int num_cols,
+118         return ctx;                                                       188     int nnz,
+119                                                                           189     int K)
+120     std::vector<int> h_row_ptr((size_t)num_rows + 1);                     190 {
+121     cudaMemcpy(h_row_ptr.data(), d_row_ptr,                               191     (void)num_cols;
+122               ((size_t)num_rows + 1) * sizeof(int),                       192     (void)nnz;
+123               cudaMemcpyDeviceToHost);                                    193     (void)K;
+124                                                                           194
+125     std::vector<int> h_light_rows;                                        195     SpmmContext* ctx = static_cast<SpmmContext*>(context);
+126     std::vector<int> h_chunk_rows;                                        196     if (!ctx || num_rows <= 0)
+127     std::vector<int> h_chunk_begin;                                       197         return;
+128     std::vector<int> h_chunk_end;                                         198
+129                                                                           199     if (ctx->nnz == 0) {
+130     h_light_rows.reserve(num_rows);                                       200         cudaMemsetAsync(d_C, 0, (size_t)num_rows * 128 * sizeof(
+131                                                                                             float), 0);
+132     const int chunk_nnz = 256;                                            201         return;
+133     for (int r = 0; r < num_rows; ++r) {                                  202     }
+134         const int begin = h_row_ptr[r];                                   203
+135         const int end = h_row_ptr[r + 1];                                 204     if (ctx->chunk_count > 0) {
+136         const int n = end - begin;                                        205         cudaMemsetAsync(d_C, 0, (size_t)num_rows * 128 * sizeof(
+137                                                                                             float), 0);
+138         if (n < chunk_nnz) {                                              206
+139             h_light_rows.push_back(r);                                    207        if (ctx->light_count > 0) {
+140         } else {                                                          208            const int blocks = (ctx->light_count + 7) >> 3;
+141             for (int p = begin; p < end; p += chunk_nnz) {                209            light_rows_spmm_kernel<<<blocks, 256>>>(
+142                 int q = p + chunk_nnz;                                    210                ctx->d_light_rows,
+143                 if (q > end) q = end;                                     211                ctx->light_count,
+144                 h_chunk_rows.push_back(r);                                212                d_row_ptr,
+145                 h_chunk_begin.push_back(p);                               213                d_col_ind,
+146                 h_chunk_end.push_back(q);                                 214                d_values,
+147             }                                                             215                d_B,
+148         }                                                                 216                d_C);
+149     }                                                                     217        }
+150                                                                           218
+151     ctx->light_count = (int)h_light_rows.size();                          219         compact_dense_chunks_spmm_kernel<<<ctx->chunk_count,
+152     ctx->chunk_count = (int)h_chunk_rows.size();                                            128>>>(
+153                                                                           220             ctx->d_chunk_rows,
+154     if (ctx->light_count > 0) {                                           221             ctx->d_chunk_begin,
+155         cudaMalloc(&ctx->d_light_rows,                                    222             ctx->d_chunk_end,
+156                   (size_t)ctx->light_count * sizeof(int));                223             ctx->chunk_count,
+157         cudaMemcpy(ctx->d_light_rows, h_light_rows.data(),                224             d_col_ind,
+158                   (size_t)ctx->light_count * sizeof(int),                 225             d_values,
+159                   cudaMemcpyHostToDevice);                                226             d_B,
+160     }                                                                     227             d_C);
+161                                                                           228     } else if (ctx->light_count > 0) {
+162     if (ctx->chunk_count > 0) {                                           229         const int blocks = (ctx->light_count + 7) >> 3;
+163         const size_t bytes = (size_t)ctx->chunk_count * sizeof(int        230         light_rows_spmm_kernel<<<blocks, 256>>>(
+                  );                                                          231             ctx->d_light_rows,
+164         cudaMalloc(&ctx->d_chunk_rows, bytes);                            232             ctx->light_count,
+165         cudaMalloc(&ctx->d_chunk_begin, bytes);                           233             d_row_ptr,
+166         cudaMalloc(&ctx->d_chunk_end, bytes);                             234             d_col_ind,
+167                                                                           235             d_values,
+168         cudaMemcpy(ctx->d_chunk_rows, h_chunk_rows.data(),                236             d_B,
+169                   bytes, cudaMemcpyHostToDevice);                         237             d_C);
+170         cudaMemcpy(ctx->d_chunk_begin, h_chunk_begin.data(),              238     }
+171                   bytes, cudaMemcpyHostToDevice);                         239 }
+172         cudaMemcpy(ctx->d_chunk_end, h_chunk_end.data(),                  240
+173                   bytes, cudaMemcpyHostToDevice);                         241 void spmm_cleanup(void* context)
+174     }                                                                     242 {
+175                                                                           243     SpmmContext* ctx = static_cast<SpmmContext*>(context);
+176     return ctx;                                                           244     if (!ctx)
+177 }                                                                         245         return;
+178                                                                           246
+179 void spmm_compute(                                                        247     if (ctx->d_light_rows)
+180     void* context,                                                        248         cudaFree(ctx->d_light_rows);
+181     const int* d_row_ptr,                                                 249     if (ctx->d_chunk_rows)
+182     const int* d_col_ind,                                                 250         cudaFree(ctx->d_chunk_rows);
+183     const float* d_values,                                                251     if (ctx->d_chunk_begin)
+184     const float* d_B,                                                     252         cudaFree(ctx->d_chunk_begin);
+
+                                                                         20
+SparseDitto: An Agentic Sparse Compilation Framework through Architecture-Aware Synthesis on GPUs
+
+
+253   if (ctx->d_chunk_end)                                                256     free_windowed(ctx->windowed);
+254       cudaFree(ctx->d_chunk_end);                                      257     delete ctx;
+255                                                                        258 }
+
+
+
+
+                                                                      21
+

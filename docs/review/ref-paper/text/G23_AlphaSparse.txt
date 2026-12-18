@@ -1,0 +1,1071 @@
+                                          AlphaSparse: Generating High Performance SpMV
+                                                Codes Directly from Sparse Matrices
+                                                            Zhen Du∗‡ , Jiajia Li† , Yinshan Wang∗ , Xueqi Li∗ , Guangming Tan∗ , Ninghui Sun∗
+                                                                 ∗ Institute of Computing Technology, Chinese Academy of Sciences, Beijing, China
+                                                                                  † North Carolina State University, Raleigh, NC, USA
+                                                                             ‡ University of Chinese Academy of Sciences, Beijing, China
+
+                                                                               {duzhen18z,wys,lxq,tgm,snh}@ict.ac.cn, jli256@ncsu.edu
+
+
+                                            Abstract—Sparse Matrix-Vector multiplication (SpMV) is an          Four formats are generally considered as basic formats [14]–
+arXiv:2212.10432v2 [cs.DC] 21 Dec 2022
+
+
+
+
+                                         essential computational kernel in many application scenarios.      [16], or Root Formats, which consists of COOrdinate
+                                         Tens of sparse matrix formats and implementations have been        (COO), Compressed Sparse Row (CSR), ELLPACK
+                                         proposed to compress the memory storage and speed up SpMV
+                                         performance. We develop AlphaSparse, a superset of all existing    (ELL), and DIAgonial (DIA). To handle more irregular
+                                         works that goes beyond the scope of human-designed format(s)       matrices, better memory compression, or higher performance
+                                         and implementation(s). AlphaSparse automatically creates novel     of sparse kernels, plenty of Derived Formats have been pro-
+                                         machine-designed formats and SpMV kernel implementations en-       posed. We refer to a derived format as a format manually
+                                         tirely from the knowledge of input sparsity patterns and hard-     designed based on only ONE root format, such as Blocked
+                                         ware architectures. Based on our proposed Operator Graph that
+                                         expresses the path of SpMV format and kernel design, AlphaS-       COORdinate (BCOO) [17], derived from COO; CSR5 [18],
+                                         parse consists of three main components: Designer, Format &        derived from CSR; Sliced ELLPACK (SELL), derived
+                                         Kernel Generator, and Search Engine. It takes an arbitrary         from ELL, to name a few. Beyond root and derived formats,
+                                         sparse matrix as input while outputs the performant machine-       Hybrid Formats flexibly use multiple formats for different
+                                         designed format and SpMV implementation. By extensively            portions of a sparse matrix. It could be a mix among root
+                                         evaluating 843 matrices from SuiteSparse Matrix Collection,
+                                         AlphaSparse achieves significant performance improvement by        and derived, such as HYBrid (HYB), COCKTAIL [19], and
+                                         3.2× on average compared to five state-of-the-art artificial       Compressed Sparse eXtended (CSX) [20].
+                                         formats and 1.5× on average (up to 2.7×) over the up-to-date          Because of the diversity of sparsity patterns and close
+                                         implementation of traditional auto-tuning philosophy.              association between input matrix features, architecture char-
+                                            Index Terms—auto-tuner, sparse matrix-vector multiplication,    acteristics, and SpMV performance, it is unrealistic to find a
+                                         SpMV, GPU, code generator, sparse data structures
+                                                                                                            one-fits-all format or optimization method. Thus, SpMV auto-
+                                                                                                            tuners such as SMAT [15], clSpMV [19], Zhao et al. [21],
+                                                                I. I NTRODUCTION                            have been designed to select the most appropriate format for
+                                                                                                            a given matrix from a set of candidate artificial formats.
+                                            Sparse Matrix-Vector multiplication (SpMV, y=Ax) is one of         Despite the efforts of all researches mentioned above, this
+                                         the most computational kernels in many domains, such as cli-       classic but stubborn kernel is still largely behind its attainable
+                                         mate simulation [1], computer graphics [2], molecular dynam-       performance from analysis, especially for highly irregular
+                                         ics [3], [4], data analytic [5], [6], machine/deep learning [7],   sparse data [22]. We observe three problems in state-of-
+                                         [8], to name a few. In the past decades, many efforts have been    the-art researches preventing SpMV from achieving higher
+                                         conducted to improve SpMV performance through proposing            performance.
+                                         sparse matrix formats, leveraging various performance opti-           Problem 1: Limited human practices meet an ever-
+                                         mization methods, and automatic performance tuning (auto-          growing number of sparse matrices. Generally, a matrix
+                                         tuning).                                                           format could handle only a specific matrix pattern and perform
+                                            Dozens of sparse matrix formats have been proposed to           this type of matrix well. Thus, the patterns not covered
+                                         efficiently compress sparse matrices in memory on contempo-        in this format lead to low performance. According to our
+                                         rary architectures: multi-core CPUs [9], Graphics Processing       experiments in SuiteSparse Matrix Collection [23], there is
+                                         Units (GPUs) [10], Intel Xeon Phi accelerators [11], and           an approximate 10× maximum-minimum performance gap
+                                         Field-Programmable Gate Array (FPGAs) [12]. These formats          observed from mainstream formats ELL, HYB, ACSR [24] and
+                                         are designed for diverse goals: reducing memory access,            CSR-Adaptive [22]. From another point of view, SuiteS-
+                                         improving load balance, reducing GPU thread divergence, etc.       parse Matrix Collection has gradually collected 2893 matrices
+                                         They store only non-zero elements and ignore zeros which take      from 91 domains. As domains and data emerge from real-
+                                         a major portion of a sparse matrix. (Refer to the work [13]        world problems, most probably, we will face unseen sparse
+                                         and [14] for good summaries of them). We categorize sparse         data and patterns in the future, which would need new formats
+                                         matrix formats into three groups: Root Formats, Derived            and kernel implementations. It is not effective, practical, or
+                                         Formats, and Hybrid Formats.                                       even possible for researchers to keep designing new formats
+
+
+
+                                         SC22, November 13-18, 2022, Dallas, Texas, USA
+                                         978-1-6654-5444-5/22/$31.00 ©2022 IEEE
+for any incoming matrices.                                                                             surpass the scope of human practices and outperform
+   Problem 2: Challenge of irregular sparsity. Irregularity                                            both artificial formats and traditional auto-tuners. We
+is almost the biggest challenge in nowadays SpMV program                                               achieve this goal by directly searching in the original design
+design. It brings a great diversity of distributions for row                                           space of the SpMV program, which contains three dimensions:
+lengths1 and row positions, which causes enormous difficulties                                         1) format, the data layout in memory; 2) kernel, the way
+for efficient parallelism and memory access [22]. In this paper,                                       that data is calculated; 3) parameter, the quantitative details
+we define sparse matrices where the variances of its row                                               of the first two dimensions (illustrated in Figure 1b). Every
+lengths are more than 100 as irregular matrices, according                                             position of the design space represents an SpMV program.
+to target matrices of recent format studies [25], [26]. Irregular                                      The blue path shows the selection strategy of traditional auto-
+matrices occupy more than 35% of SuiteSparse Matrix Col-                                               tuners that can only take steps in parallel with any of the
+lection. General sparse matrix formats cannot accommodate                                              three directions. In contrast, AlphaSparse proposes a new
+irregular sparsity well due to highly redundant computing,                                             model, named Operator Graph, which simulates the SpMV
+unbalanced load, memory access hot-spots, etc. Though some                                             design philosophy to exploit much larger space. An Operator
+new formats [18], [24], [27] have been proposed, particularly                                          Graph is a “path” to a specific location of the design space
+for irregular sparsity, they still have limited applicability (they                                    by connecting arbitrary numbers of operators (detailed in
+only focus on 10-20 matrices in their evaluation).                                                     Section IV). An operator, a vector in design space, represents a
+                                                                                                       design strategy of the SpMV program and can simultaneously
+                        Format                 Kernel               Case of Mixed Design
+                                                                                                       “move” in three dimensions. This more flexible and integrated
+                                                 CSR-            Row-                        formats
+         COO
+                 HYB                       ACSR Adaptive
+                                                                Grouped CSR5       CSR      Merge      model enables AlphaSparse to reach designs inaccessible to
+                               ELL                                CSR
+                                                                                                       existing human works and gain more opportunities for higher
+                                                        case2        case1
+                                       case3                                                           performance.
+                                                                          CSR5 CSR-    CSR- Merge
+         COO                                                Row-
+                     HYB                       ACSR CSR- Grouped               Stream Vector                                        TABLE I
+                               ELL
+                                                   Adaptive CSR                              kernels
+                                                                                                           C OMPARISON OF A LPHA S PARSE TO STATE - OF - THE - ART WORKS .
+                                                          (a)
+                                           parameter space                                                               Work                 Sparsity   Irregularity   Creativity2
+                                                                                                                              CSR,
+                                                                                                           Artificial         ELL,              !            %              %
+                                                                                                            Format           COO,etc.
+                                                          4
+                                                        OP
+
+
+
+
+                                                                                      kernel space         Designs          CSR5 [18],
+                                                                                                                            Merge [27],         !            !              %
+                                     S1
+                                          OP1
+
+
+
+
+                              e
+                                                                                                                           ACSR [24],etc.
+                           ac
+                                                        OP3
+
+
+
+
+                        sp
+                                  S3
+
+
+
+
+                                                                    OP
+
+
+
+
+                     at                                        P5
+                                                                                                                             SMAT [15],
+                                                                      6
+
+
+
+
+                                                                                                          Traditional
+                rm        S2                     OP2          O                                                             clSpMV [19],        !            %3             %
+           fo                                                                                             Auto-tuners
+                                                                                                                           Zhao et al. [21]
+                                                          (b)
+Fig. 1. (a) Search space of a traditional auto-tuner. (b) Searching methodolo-                              Compiler            TVM [29]        %            %              %
+gies of format-selection auto-tuner and AlphaSparse in origin design space.                               Technologies          TACO [30]       !            %              %
+
+                                                                                                           Intelligent
+   Problem 3: Limitation of existing auto-tuners. Exist-                                                                    AlphaSparse         !            !              !
+                                                                                                           Auto-tuner
+ing auto-tuners are modeled as coarse-grained format selec-
+tors [15], [19] and are limited by human experience and                                                   Table I compares AlphaSparse with mainstream related
+implementations. We depict a small set of artificial formats and                                       works from angles of sparsity, irregularity, and creativity.
+SpMV implementations (blue circles and squares, respectively)                                          Compared with artificial format designs and traditional SpMV
+in Figure 1a. Each format has one or more coupled kernel                                               auto-tuners, AlphaSparse shows its novelty in creativity and
+implementations. Traditional auto-tuners essentially choose a                                          irregularity. It is the first work that creates completely novel
+format-kernel combination (represented as solid blue lines),                                           machine-designed formats along with their SpMV implemen-
+where other potentially existing but humanly undiscovered for-                                         tations to pursue high performance. Some compilers seem to
+mats, kernel implementations, and the connections in-between                                           be more flexible, especially TACO [30]. However, its general
+(shown in cases 1-3 in red) have been overlooked. Take case                                            IR (intermediate representation) hides details of algorithms
+1 as an example, it uses the existing row-grouped CSR                                                  and hardware architectures, which covers only basic opti-
+format [28] but with a new implementation by combining                                                 mizations for general sparse problems and misses many op-
+thread-level reduction of CSR5 [18] and global memory re-                                              timization opportunities. Besides, TACO still explores limited
+duction of row-grouped CSR. These omitted cases cause                                                  artificial formats by leveraging the “level formats” concept for
+an auto-tuner to miss opportunities for potential performance                                          each dimension [31], [32], same as format selectors.
+improvement. To make things worse, complexity from irregu-                                                However, three challenges need to be conquered to build the
+lar sparsity amplifies this shortcoming of format selectors.                                           intelligent AlphaSparse. The first one is a much larger search
+   AlphaSparse solves these problems by targeting one ulti-                                            space. Let A be the number of all known artificial formats and
+mate goal: creating machine-designed SpMV programs that
+                                                                                                         2 The ability to create new machine-designed SpMV formats and kernels.
+  1 For sparse matrix, row length is the number of non-zeros in a row.                                   3 Zhao et al. partly solves the irregularity by including CSR5 format.
+                                                                                                        format and kernel space
+assume each of them provides a unique format or kernel design                                       39GFLOP/s         58GFLOP/s
+                                                                                                   CSR-Adaptive
+strategy. By only comparing the format-kernel subset of search                                                       row-grouped
+                                                                                                                         CSR
+                                                                                                                                              95GFLOP/s
+                                                                              75GFLOP/s
+space, its size of traditional auto-tuning is O(A), while O(Ap )            SELL Blocking                                                    SELL Blocking
+
+theoretically in AlphaSparse with an Operator Graph including           CSR-Adaptive Reduction                                        Row-Grouped Blocking
+
+p Operators. The second is integrated modeling. Extracting                                                 SELL
+                                                                                                       61GFLOP/s
+                                                                                                                                      CSR-Adaptive Reduction
+
+design strategies of SpMV from a large number of existing           Fig. 2. Mixed designs found by AlphaSparse on the matrix 2D 27628 bjtcai
+works and expressing them in a unified IR is non-trivial. The       in the space of format and kernel.
+last challenge is projecting positions in the origin design space
+to three dimensions to obtain corresponding SpMV programs.             Observation 1: Artificial formats and their sparse kernel al-
+   AlphaSparse has three main components to solve these             gorithms are limited by human experience and narrow search
+challenges: Designer, Format & Kernel Generator, and Search         space, which misses the potential for higher performance.
+Engine, to accomplish design space’s expression, projection,        Newly proposed artificial sparse matrix formats and auto-
+and exploration. Designer and Format & Kernel Generator             tuners have covered increasing sparse patterns. However, hu-
+accept Operator Graphs as input and generate formats with           man practice ignores a large number of potential formats and
+corresponding kernel implementations. Search Engine aims            kernels. As shown in Figure 2, on matrix 2D 27628 bjtcai
+at finding an Operator Graph with high performance. While           from SuiteSparse Matrix Collection, CSR-Adaptive [34],
+searching, SpMV performance corresponding to Operator               row-grouped CSR [35], SELL [36] separately achieves 39
+Graph can be obtained by directly running the generated             GFLOPS, 58 GFLOPS and 61 GFLOPS. By combining the
+SpMV program. We implement AlphaSparse in more than                 blocking strategy of row-grouped CSR with the reduction
+110,000 lines of C++ codes that will be released. Although          strategy of CSR-Adaptive, the performance of the mixed
+we only focus on SpMV in this paper, the methodology of             format is higher as 75 GFLOPS. Similarly, by mixing formats
+AlphaSparse can even adapt to more sparse problems by               and kernels from all these source formats, the performance
+defining new corresponding operators and backends.                  could be even higher as 95 GFLOPS.
+   Our main contributions are summarized as follows:                                                                               ELLPACK
+
+  • We first show potential high-performance SpMV pro-                                                               CSR
+                                                                                                                                                COO
+                                                                                                                           PAD
+    grams overlooked in existing works and the necessity and
+                                                                                                             ROW_
+    feasibility foundations for AlphaSparse (Section II).                                   COMPRESS
+                                                                                                             BLOCK
+
+
+  • We develop AlphaSparse, which is easy to use by tak-                                                                   COL_BLOCK
+
+
+    ing Matrix Market files as input and outputting high-           Fig. 3. The steps of converting a tiny sparse matrix to CSR, COO and ELL.
+    performance SpMV codes generated by the machine.                Blue blocks are non-zeros, while blank ones are zeros.
+    AlphaSparse can be considered as a counterpart of Al-              Observation 2: Sparse formats are converted from the
+    phaFold [33], which predicts the protein structure from         source matrix with common steps, making creating new
+    the beginning, in high-performance sparse problems;             formats feasible from more combinations of these common
+    while traditional auto-tuners correspond to traditional         steps. This observation has been proved by other work [37],
+    template-based methods in protein structure prediction.         although they underscored the conversion among existing
+    (Section III)                                                   artificial formats. Usually, when a new artificial format is
+  • The design space is expressed by a newly proposed
+                                                                    designed, the conversion routine will also be provided from
+    graph-based modeling, called Operator Graph (Sec-               the original matrix. We take the conversion of three root
+    tion IV); projected by format and kernel generators             formats as examples, shown in Figure 3. In the beginning, the
+    to generate compressed data representation and high-            original input matrix is compressed by ignoring all zeros. By
+    performance implementation (Section V); and explored            blocking the matrix in each row, CSR format can be obtained.
+    by a three-level search and pruning strategies (Section VI)     Furthermore, by further padding in each block or by blocking
+    in AlphaSparse.                                                 in each column, ELL or COO can be generated. These four
+  • We evaluate AlphaSparse on 843 large matrices from
+                                                                    steps commonly exist in other format conversions [35], [38],
+    SuiteSparse Matrix Collection. AlphaSparse largely im-          [39]. Thus, it is feasible to generate or even create a format
+    proves SpMV performance by up to 22.2× (3.2× on                 automatically by taking more common conversion steps.
+    average) compared to five human-designed state-of-the-
+    art formats. We also compare AlphaSparse with an up-to-                                            III. OVERVIEW
+    date implementation of format selector, where AlphaS-
+    parse achieves up to 2.7× (1.5 × on average) perfor-              AlphaSparse proposes an integrated model named Operator
+    mance improvement. (Section VII)                                Graph. Operator Graph describes and explores the origin three-
+                                                                    dimensional design space of format, kernel and parameter si-
+                       II. M OTIVATION                              multaneously with operators (shown in Figure 1). It provides a
+                                                                    meticulous search to handle the complexity brought by sparsity
+   The motivation of AlphaSparse comes from two observa-            patterns that are highly associated with SpMV performance.
+tions, which separately show its necessity and feasibility.         An operator uniformly expresses the information of kernel
+                                               Search Engine                                                                Designer
+                                                                                                                       Operator Graph
+                  Input             Enumerator                     Graph
+                                     Operator                     Structure                Converting Stage         Mapping stage       Implementing Stage
+               Sparse Matrix        Dependency
+                                                                  Operator
+                                                                                                Operator
+                                   Search Strategy               Parameters
+
+                                                                                                                             Machine-Designed
+                 Output                                          ML Model                                                         Format
+                                                                                       Kernel                  Matrix
+               Matrix Format                            Interpolate           Train   Skeleon                Metadata Set
+
+                  Kernel                                                                                          Raw                             Optimized
+                                                                Performance                                                      Optimizer
+                                                                                                                 Kernel                            Kernel
+                                                                                                   Kernel
+                SpMV Codes      Termination Condition                                              Builder       Format & Kernel Generator
+                 (Program)                                        Compile & Run
+
+
+                                                            Fig. 4. Overview of AlphaSparse.
+
+and format design, including the configurations of their                                                                       IV. D ESIGNER
+parameters. Through transforming Operator Graphs, not only
+                                                                                         The Designer maintains the Operator Graph, the key data
+high-performance but also new machine-designed formats and
+                                                                                      structure of AlphaSparse. We are the first to break existing
+kernels could be generated.
+                                                                                      formats and kernel implementations [13], [14] into finer-
+                                                                                      grained design strategies and use them to model the SpMV
+   AlphaSparse consists of a Search Engine (Section VI), a                            program (shown in Table II). As the combination of operators,
+Designer (Section IV), and a Format & Kernel Generator                                Operator Graph opens a wider integrated space of format and
+(Section V). As shown in Figure 4, the Search Engine first                            kernel designs. Compared to existing format selectors, AlphaS-
+enumerates Operator Graphs by generating graph structures                             parse possesses higher flexibility for performance tuning, thus
+and corresponding parameters for their operators under a given                        obtaining outperforming SpMV codes in larger probabilities.
+search strategy. The enumerated Operator Graph will be sent
+to the Designer. The Designer executes these operators in order                       A. Operator
+to modify the Matrix Metadata Set, which includes all details
+of the matrix state (detailed in Section V-A). At last, Format                           Given a sparse matrix, we summarize that its SpMV pro-
+& Kernel Generator produces the kernel and format according                           gram is generally developed in three steps: 1) defining a com-
+to the Operator Graph and Matrix Metadata Set, with several                           pressed memory layout (i.e., format) of the matrix; 2) mapping
+optimizations (detailed in Section V). For a specific structure                       (distributing) it to hardware units of different parallelism
+of Operator Graph, AlphaSparse first gets its performances                            levels; 3) designing kernel implementation, mainly SpMV
+by directly running the SpMV program of each parameter                                reduction strategies. These stages are converting, mapping and
+combination on a coarse-grained grid. To further achieve                              implementing. Each stage consists of multiple design or op-
+a detailed search in parameter space with low overhead,                               timization strategies, called operators4 . Defining operators is
+AlphaSparse uses a lightweight machine learning (ML) cost                             non-trivial and challenging, which needs plenty of preparatory
+model to interpolate parameters to a fine-grained grid. Till                          work to abstract optimizing strategies from existing works
+the termination condition based on simulated annealing is                             and validate their effectiveness in the final performance. For
+satisfied, the search process stops and outputs the best SpMV                         prototyping purposes, AlphaSparse currently only considers
+codes found by it.                                                                    operators for GPUs. We list all the operators in AlphaSparse in
+                                                                                      Table II. Almost all of them are derived from existing research,
+                                                                                      as shown in the “Source” column. At the level of the overall
+   AlphaSparse has already provided high out-of-the-box per-                          design of the SpMV program, AlphaSparse has covered the
+formance and is easy to use for top-level users. Users only                           whole design process by the three stages of Operator Graph.
+need to input a Matrix Market file of a sparse matrix, and                            At the level of design strategies (so-called operators), it is
+AlphaSparse will output a matrix stored in a specific format                          not easy to get their quantitative and theoretical coverage. As
+and a kernel implementation. Essentially, apart from traditional                      far as we know, AlphaSparse has covered almost all popular
+auto-tuners, AlphaSparse is moving forward a significant step                         formats with high performances.
+by acting as a substitute for algorithm researchers in devel-                            Operators in the converting stage define compressed mem-
+oping new SpMV formats and kernels. Usually, this kind                                ory layout. ROW(COL) DIV divides the whole matrix into
+of algorithm work not only highly depends on individual                               striped sub-matrices in a row or column direction, which
+inspiration but also costs time of either months or years.                            branches in the Operator Graph. Each sub-matrix can be
+AlphaSparse only takes hours to greatly outperform almost                             treated separately in the following designs (shown on the upper
+all artificial designs. From this aspect, AlphaSparse is not                          right of Figure 4) that help handle highly irregular matrices.
+a traditional online performance tuner but a tool for the                             SORT, SORT SUB, and BIN reorder matrix rows according to
+SpMV algorithm research or an extremely optimized library                             their lengths. COMPRESS ignores all zeros of a sparse matrix
+generator, which narrows the focus from the entire algorithm to                       for storage.
+a particular operator(s). The generated codes can be directly
+called in real-world applications. The artifact description of                         4 Operators in AlphaSparse represent designs of format and kernel imple-
+this paper shows its usage.                                                           mentation, different from mathematical operators.
+                                                                                                     TABLE II
+                                                                                       O PERATORS CONSIDERED IN A LPHA S PARSE .
+           Stage    Operator                                     Source                  Description
+                    ROW(COL) DIV                                 [40], [41]              Divide a matrix in rows/columns
+                    SORT                                         [36], [42]              Sort rows in decreasing order of #non-zeros per row
+        Converting  SORT SUB                                     [36], [42], [43]        Sort rows in decreasing order of #non-zeros per row with in a submatrix
+                    BIN                                          [24], [44]              Put rows into different bins according to #non-zeros per row
+                    COMPRESS                                     [45]                    Ignore all zeros of the sparse matrix
+                    BMTB(BMW,BMT) ROW(COL) BLOCK                 [39], [43], [46], [47]  Split a matrix in row/column dimension, each of which mapped to a thread block/warp/thread
+                    BMT NNZ BLOCK                                [18], [25], [41]        Map continuous non-zeros to threads
+         Mapping
+                    BMTB(BMW,BMT) PAD                            [35], [46], [47]        Zero padding to BMTB/BMW/BMT
+                    SORT BMTB                                    [39]                    Sorting rows in decreasing order of #non-zeros per row within a BMTB
+                    SET RESOURCES                                /                       Set runtime configurations
+                    GMEM ATOM RED                                [35]                    Atomically add intermediate results to global memory
+                    SHMEM OFFSET RED                             [22], [27], [34]        Reduce intermediate results from multiple rows to shared memory, according to row offset
+                    SHMEM TOTAL RED                              [22], [24]              Reduce intermediate results of the same row in shared memory
+       Implementing WARP TOTAL RED                               [48], [49]              Reduce all the intermediate results per warp to one row
+                    WARP BITMAP RED                              [47]                    Reduce all the intermediate results per warp by bitmap
+                    WARP SEG RED                                 [18]                    Reduce all the intermediate results per warp by segment sum
+                    THREAD TOTAL RED                             [24], [47], [50]        Reduce all the intermediate results per thread to one row
+                    THREAD BITMAP RED                            [18], [25]              Reduce intermediate results per thread by bitmap
+       BMTB/BMW/BMT is abbreviation of “a block mapped to a thread block” or “warp” or “thread”.
+
+                           Converting                                                                                        Mapping                                                                                       Implementing
+
+                                                                                                                                         thread                                                thread
+                                                                                         thread                               thread                                                 thread
+                                                                                          block                                block                                                  block
+                                                                                                                                         thread                                                thread
+                                                                                                                                                                                                                             GMEM_ATOM_RED
+                                                                                                                                                                                                                                                      Kernel
+                        SORT                 COMPRESS                 BMTB_ROW_BLOCK                       BMT_ROW_BLOCK                                             BMT_PAD                                          THREAD_
+                                                                                                                                         thread                                                thread
+                                                                                         thread                               thread                                                 thread                            TOTAL_
+                                                                                          block                                block                                                  block                             RED
+                                                                                                                                         thread                                                thread
+
+
+          row_indices          row_indices          row_indices                 row_indices       bmtb_nz_offsets          row_indices            bmtb_nz_offsets                row_indices            bmtb_nz_offsets
+
+          01123                00123                    00123                    00123                035                  00123                      035                        001123                     046
+                                                                                                                                                                                                                                             Distribution
+          col_indices          col_indices              col_indices              col_indices                               col_indices            bmt_row_offsets                col_indices            bmt_row_offsets                   bmt_sizes_of_bmtb
+                                                                                                                                                                                                                           extract          bmtb_nz_offsets
+           10230               02130                    02130                    02130                                     02130                     0123                        021130                    0123                            bmtb_bmt_offsets
+
+                               origin_rows              orgin_rows               orgin_rows                                orgin_rows             bmt_nz_offsets                 orgin_rows              bmt_nz_offsets                      Non-zero
+                                                                                                                                                                                                                                            Multiplication
+                                1023                     1023                     1023                                      1023                      023                          1023                      024
+                                                                                                                                                                                                                                             col_indices
+                                                                                                                                                      012                                                    012
+                                                                              bmtb_row_offsets                        bmtb_row_offsets                                         bmtb_row_offsets
+                                                                                                                                                  (relative index)                                      (relative index)                     Reduction
+                                                                                   024                                       024                                                    024             bmt_sizes_of_bmtb                        orgin_rows
+                                                                                                                                                                                                                                           bmt_row_offsets
+                                                                                                                      bmtb_bmt_offsets                                         bmtb_bmt_offsets               21
+                                                                                                                             024                                                    024
+      Added or Modified Metadata                                                                                                                                                                                                            Format
+
+                    Fig. 5. An Example of format generation. The upper is an Operator Graph; the lower is a subset of Matrix Metadata Set.
+
+   The mapping stage always begins after the COMPRESS                                                                          to reduce results of BMW by rows. To gain more optimization
+operator. Operators suffixed by BLOCK cut adjacent non-                                                                        opportunities from low-level details of the hardware, operators
+zeros of the matrix into blocks and map them to different                                                                      utilize a series of unique features of the GPU. In warp-level op-
+levels of parallelism. The other operators in this stage further                                                               erators, hardware-level Warp Shuffle Functions [53] are used to
+trim the memory layout inside of blocks. Operators suffixed                                                                    achieve high performance of reduction. Operators prefixed by
+by PAD add zeros to specific positions of a matrix to get                                                                      THREAD are thread-level reductions in registers. THREAD
+more regular indices for higher performance. SORT BMTB                                                                         TOTOAL RED is similar to other operators suffixed by
+reorders rows of each BMTB, which can reduce the range of                                                                      TOTAL RED. THREAD BITMAP RED serially reduces the
+sorting and create opportunities to decrease the padding rate..                                                                results of each row, using a bitmap to mark row boundaries.
+   Operators in the implementing stage are more relevant to                                                                       There is still a huge search space behind an operator
+kernel implementation. Except for SET RESOURCES, all the                                                                       that contains parameters of its details (parameter space in
+operators are suffixed by RED, which are different reduction                                                                   Figure 1b), such as sorting granularity, the parallelism of re-
+strategies for intermediate results of BMTB, BMW, or BMT                                                                       duction algorithms, blocking size, etc. Some design strategies
+in an SpMV kernel. GMEM ATOM RED directly and atom-                                                                            derived from formats such as HYB, CSB [54] are also critical
+ically adds intermediate results to vector y in global memory.                                                                 to SpMV performance but have not been supported by Al-
+Operators prefixed by SHMEM are strategies for thread-                                                                         phaSparse. AlphaSparse allows users to implement operators
+block-level reduction in shared memory. SHMEM TOTAL                                                                            by themselves.
+RED fits for the condition where all intermediate results in a
+                                                                                                                               B. Operator Graph
+BMBT come from the same row. It adds up all intermediate
+results of a thread block to a result. SHMEM OFFSET RED                                                                           An Operator Graph is generated by connecting op-
+includes CSR-like row offset indices [51] that record the posi-                                                                erators in order. The upper part of Figure 5 shows
+tion of the first intermediate result of each row in BMBTs. It                                                                 an elementary example. A real high-performance Op-
+reduces the intermediate results of each row in parallel. Three                                                                erator Graph could be much deeper and sometimes
+operators prefixed by WARP represent three mainstream                                                                          include branches. This example mainly combines de-
+strategies of warp-level reduction. WARP TOTAL RED is a                                                                        sign philosophies of SELL-P [38] and CSR-Scalar.
+classic strategy from CSR-Stream [22]. For irregular matrices                                                                  COMPRESS, BMTB ROW BLOCK, BMT ROW BLOCK,
+containing both short and long rows, WARP BITMAP RED                                                                           BMT PAD, THREAD TOTAL RED, GMEM ATOM RED
+and WARP SEG RED use bitmap [47] and segment sum [52]                                                                          are from SELL-P, while COMPRESS, BMT ROW BLOCK,
+THREAD TOTAL RED, GMEM ATOM RED are from                             each BMTB, generated by BMT PAD. origin rows (generated
+CSR-Scalar. SORT is from other formats, like JAD [55].               by SORT) and bmt row offsets record the original row indices
+   Dependencies exist between operators. They usually come           of intermediate results from non-zero multiplications, which
+from operators’ semantics. Take the Operator Graph in Fig-           are needed by reduction of GMEM ATOM RED (in vector
+ure 5 as an example, BMT ROW BLOCK and BMT PAD                       y).
+cannot be followed by BMTB ROW BLOCK. Because when
+                                                                                              kernel skeleton       THREAD_TOTAL_RED
+a data block has already been mapped to a thread, it cannot                              for (BMTB)
+                                                                                                                        register
+be further split and mapped to a thread block as higher-level                              get meta of BMTB
+
+
+
+
+                                                                        distribution
+                                                                                                                               multiply & add
+                                                                                           for (BMW)
+parallelism in CUDA. Dependencies can also be defined by
+                                                                                             get meta of BMW
+users for search pruning (detailed in Section VI).                                           for (BMT)                  Adapter
+
+                                                                                                get meta of BMT
+            V. F ORMAT & K ERNEL G ENERATOR                                                    reduction in BMT
+                                                                                                                     shared memory
+
+
+
+
+                                                                        reduction
+                                                                                             reduction in BMW
+   Given an Operator Graph, we can move to a specific position                                                           reduction index
+                                                                                           reduction in BMTB
+of SpMV design space. To get the corresponding format and                              reduction in Global Memory
+                                                                                                                     global memory
+                                                                                                                    SHMEM_OFFSET_RED
+kernel implementation, Format & Kernel Generator projects
+                                                                     Fig. 6. Example of kernel generation by splicing kernel fragment. The
+this position to format, kernel, and parameter space. Unlike         reduction strategies of this case are THREAD TOTAL RED and SHMEM
+traditional source code generators [56], which are based on a        OFFSET RED.
+static template and only focus on the kernel implementation,
+Format & Kernel Generator needs to handle flexible com-              C. Kernel Builder
+binations of format and kernel by two components: Matrix                The construction process of the SpMV kernel includes two
+Metadata Set and Kernel Builder.                                     parts: 1) Distribution, mainly determined by the mapping
+                                                                     stage. It gets metadata for each block in different levels of
+A. Matrix Metadata Set                                               parallelism, which mainly includes information for task distri-
+   Matrix Metadata Set includes multi-perspective descriptions       bution and reduction strategy. 2) Reduction, mainly determined
+of the current matrix state, recording how the matrix is             by the implementing stage. It multiplies the non-zeros of the
+converted (detailed in observation 2 of Section II). It is a         matrix with the vector elements and reduces their results by
+huge key-value memory database whose contents are used to            row.
+generate formats and kernels. Matrix Metadata Set contains              According to the commonality of SpMV programs, the tem-
+basic matrix information (matrix size, number of columns             plate of Kernel Builder includes two key components: kernel
+and rows, length of each column and row), basic non-zero             skeleton and kernel fragment. The left of Figure 6 shows the
+information (parent-block index, row index, column index),           kernel skeleton, which is the root symbol containing multiple
+and information of blocks distributed to different levels of         nested loops. Each loop traverses blocks distributed to different
+parallelism (block size, first non-zero index, first row index,      levels of parallelism(thread block, warp, thread), including a
+first sub-block index), reduction information (row index of          series of slots for kernel fragments. Kernel fragments marked
+intermediate result, etc.), and so on. In an Operator Graph,         as “get meta of BMX” read metadata arrays needed by other
+operators convert a matrix by modifying the Matrix Metadata          kernel fragments of the same loop, which constitute the format.
+Set in order. After an Operator Graph has been iterated, Matrix      It can be easily and automatically generated by analyzing data
+Metadata Set will include all effects of operators to the original   dependency. For the strategy to reduce current intermediate
+matrix cumulatively. A simple example of matrix metadata is          results, kernel fragments prefixed by “reduction in” are deter-
+shown on the lower part of Figure 5. The red text represents         mined by operators in the implementing stage. Non-orthogonal
+where the metadata is added or modified. Take row indices            factors could appear in combinations of different reduction
+and col indices as examples. They are added by the input             strategies. To solve this issue, special kernel fragments called
+matrix, recording the row and column indices of non-zeros,           Adapter need to be pre-defined, which only includes several
+and operator BMT PAD further modifies them by adding an              assignment expressions. Shown on the right of Figure 6,
+index of a zero element in a specific position (1, 1).               intermediate results from thread-level reduction (THREAD
+                                                                     TOTAL RED) are further reduced in thread-block-level reduc-
+B. Format Construction                                               tion (SHMEM OFFSET RED). The former reduction puts its
+   All arrays of a format are extracted from Matrix Metadata         output in the register group. The latter accepts input only in
+Set by choosing the metadata needed by the kernel (determined        shared memory, which makes these two reduction strategies
+by kernel fragment detained in Section V-C). In the final            cannot be connected directly. An Adapter is needed to copy
+format shown in Figure 5, bmtb nz offsets, bmt row offsets,          results from registers to shared memory in an accepted layout.
+and bmtb bmt offsets record the indices of the first non-zero,          Figure 7 shows an example kernel of Operator Graph shown
+sub-block, row in each BMT or BMTB. They are generated by            in Figure 5. In this case, the whole matrix is divided into
+operator BMT ROW BLOCK and BMTB ROW BLOCK,                           BMTBs and BMTs in the row direction. Each thread reduces
+defining how the matrix is distributed to each thread and thread     its contents into one result. These results from threads are
+block. bmt sizes of bmtb is non-zero numbers of BMT in               further reduced in the global memory. Lines 3-6 and 11-12
+       __global__ void spmv(......){
+       ......
+                                                                                             implementation. Because AlphaSparse is entirely automatic,
+ 1     //reverse all BMTBs                                                                   we need to perform this optimization explicitly to achieve
+ 2     for (int BMTB_id = 0; BMTB_id < BMTB_num;
+                                             BMTB_id = BMTB_id + thread_block_num){          competitive performance with human-written codes. In addi-
+ 3     int bmtb_nz_offset = bmtb_nz_offsets[BMTB_id];
+ 4     int bmt_begin_in_bmtb = 2 * BMTB_id;
+                                                                                             tion to linear functions, other functions, such as step function
+ 5     int bmt_end_in_bmtb = 2 * (BMTB_id + 1);                     get meta of BMTB
+                                                                                             and periodic linear function, are also supported. Users can
+ 6     int bmt_size_of_bmtb = bmt_sizes_of_bmtb[BMTB_id];
+ 7                                                                                           also extend the hypothesis function. Unlike normal regression
+ 8     //reverse all BMTs in each BMTB
+ 9     for (int BMT_id = bmt_begin_in_bmtb; BMT_id < bmt_end_in_bmtb;
+                                                                                             problems of data analysis, any errors in the model would cause
+                                             BMT_id = BMT_id + thread_block_size){           incorrect SpMV implementation. To improve the success rate
+ 10
+ 11    int bmt_row_offset = BMT_id;
+                                                                       get meta of BMT
+                                                                                             of this optimization, a small number of errors can be tolerated
+ 12    int bmt_nz_offset = bmtb_nz_offset + bmt_size_of_bmtb * BMT_id;
+ 13                                                                                          by adding if statements to separately assign values for the
+ 14    float temp_result = 0;                                           THREAD_TOTAL_RED     specific array index that the model cannot fit.
+ 15    //reverse all non-zeros in each BMT
+ 16    for (int nz_id = bmt_nz_offset; nz_id < bmt_nz_offset + bmt_size_of_bmtb; nz_id++){      Figure 7 includes example optimizations: Accesses of
+ 17    temp_result = temp_result + val_arr[nz_id] * x[col_indices[nz_id]];
+ 18    }                                                                                     bmtb bmt offsets, bmt row offsets are eliminated by Model-
+ 19                                                                                          Driven Compression; and the optimizer also eliminates the
+ 20    int real_index = origin_rows[bmt_row_offset];
+                                                              Adapter of GMEM_ATOM_ADD
+ 21    atomicAdd(&(y[real_index]), temp_result);                                             warp-level loop for a cleaner code structure.
+ 22    }}}
+
+Fig. 7. Example of generated kernel of Figure 5 after optimizing. Underlined                                      VI. S EARCH E NGINE
+codes are optimized by Model-Driven Format Compression.
+                                                                                                Search Engine drives AlphaSparse by enumerating Operator
+                                                                                             Graphs and choosing the best one of them. To deal with a huge
+get format(metadata) arrays of BMTB and BMT. Lines 14-18                                     search space (as a challenge detailed in Section I) consisting
+multiply non-zeros of each BMT by elements of vector x and                                   of the parameters and structure of the Operator graph, Search
+reduce them in one register represented by temp result. Lines                                Engine provides multi-level search from coarse to fine. It
+20-21 further reduce the intermediate result of each thread by                               exploits the experience of coarse-grained search to accelerate
+atomic addition in the global memory.                                                        the fine-grained search by an ML model.
+D. Optimizer
+                                                                                             A. Operator Graph Search
+     reduce_row_offset_arr=[0,64,128,192,......];                                               The search strategy of the Search Engine includes three
+     row_offset=reduce_row_offset_arr[bid]                                                   steps (levels). In the first step, graph structures are enumerated
+                                   Linear Function                                           by randomly choosing empty operators and connecting them
+       x                                                                                     at the end of the existing Operator Graph. The second step
+                                   Step Function                                             searches node (operator) parameters in a coarse-grained grid
+       b
+                                                                                             and gets the performance of Operator Graphs by directly
+                                   Periodic Linear Function
+
+      input array index   candidate model          array output    row_offset = 64 * bid     running corresponding SpMV programs. In the third step, the
+                                                                                             test results from step two are further interpolated to a fine-
+      Fig. 8. Example of memory access optimization for a format array.
+                                                                                             grained parameter grid by an ML model. We do not directly
+   To improve kernel performance, Kernel Builder supports                                    do the fine-grained search because the overhead of running
+a series of optimizing strategies, such as removing unnec-                                   SpMV programs is extremely high, even occupying almost all
+essary codes, combining multiple short-data-type arrays, etc.                                the searching overhead. In comparison, the overhead of the
+Since kernel optimizations have been well studied before,                                    ML model is negligible. To further and reasonably reduce the
+we leverage several state-of-the-art techniques in our tuning                                executions of SpMV programs, the first two steps could be
+system. One prominent optimization is Model-Driven Format                                    terminated early by simulated annealing. Moreover, we also
+Compression (derived from [57]), which is especially efficient                               limit the search time to no more than 8 hours, as a mandatory
+to memory-access optimization. It reduces the number of                                      termination condition, according to our experience.
+memory accesses by transforming array type data (in memory)                                     According to our practice, XGBoost [58] performs very well
+to models and replacing memory access with calculation.                                      in interpolation, which is also confirmed to be practical by
+   As shown in Figure 8, an operator named BMTB ROW                                          TVM [29]. It achieves a mean absolute deviation of 5%, which
+DIV divides the matrix into row bands every 64 lines, and                                    is even less than the performance volatility of GPU. Because
+each row band is mapped to a thread block. It adds an                                        of the memory hierarchy of the architectures, we speculate
+array, named reduce row offsets, to the format, which in-                                    that the cost model of memory-bound programs includes
+cludes the first-row index of BMTBs for thread-block-level                                   linear decision boundaries, which fits a tree-type model. The
+reduction. row offset can be calculated directly from the index                              third step significantly reduces the overhead of the parameter
+of BMTB (row offset=64*bid), by fitting array index and                                      search. Assume there is an Operator Graph with q parameters.
+value to a linear model, which makes global memory access                                    Reducing the search step size by half would increase search
+(row offset=reduce row offsets[bid]) unnecessary. In manu-                                   space by 2q times, finally increasing the search time from
+ally written codes, programmers can naturally discover the                                   several hours to several weeks. XGBoost can achieve the same
+regularity of data structures and directly write the optimized                               effect by incurring relatively negligible overhead.
+B. Pruning                                                           B. Baselines
+   Although AlphaSparse provides a three-level search to ac-            The baselines are classified into three kinds according to the
+celerate the searching process, the overhead from the first          degree of coupling with SpMV. Artificial format represents
+two steps is still expensive because of the huge search space        the special library achieved by hand. Format selector repre-
+of AlphaSparse. So, in addition to coarse-grained parameter          sents the traditional auto-tuning framework. Tensor algebra
+search and simulated annealing, more pruning strategies are          compiler represents the more general compiler that considers
+needed.                                                              SpMV as one of many objects.
+Pruning the search of the parameter. Parameters indicate             Artificial format. To compare with artificial formats,
+quantifiable details of an operator. The biggest challenge is        we choose several popular state-of-the-art formats with
+the array type parameter. For example, ROW DIV includes an           high performance and irregularity-specific design as fol-
+array type parameter containing the positions where the matrix       lows: 1) ACSR [24], implemented by us because so far
+is divided in the row direction. Assuming the input matrix has       we have not found its high-quality implementation. 2)
+105 rows, the search space size of just this single parameter        CSR-Adaptive [22], from ViennaCL 1.7.1 [59], [60]. 3)
+is 105 !, which is impossible to grasp. One or more parameter        CSR5 [18]6 , 4) Merge-based CSR(Merge) [27]7 . 5)
+discretization strategies are included in each operator to handle    HYB, from cuSPARSE 9.2.
+array type parameters. Parameter discretization strategies can       Format selector. It is unrealistic to fairly compare AlphaS-
+reduce the parameter space, especially spaces of array-type          parse with the traditional auto-tuning philosophy based on
+parameters. In this case, a parameter discretization strategy        format selection. The most state-of-the-art auto-tuners, Zhao
+named DIV IN ROW LEN MUTATION can be used to di-                     et al. [21], SMAT(ER) [61] and clSpMV, have historical
+vide the matrix where row length mutates. It converts the array      limitations: 1) They contain only out-of-date formats, which
+type parameter to just several integer parameters describing the     sometimes cannot handle irregularity and cannot take advan-
+degree of such mutation, which can be easily enumerated.             tage of new GPU features. 2) They have not been actively
+Pruning the search of the graph structure. Pruning strate-           maintained for a long time. 8 For a reasonable comparison, we
+gies for graph structure are added when we find operators are        implement a Perfect Format Selector (PFS) as a representative
+unnecessary for specific matrix sparsity patterns. For example,      to the up-to-date auto-tuner as the baseline.
+matrices with short rows do not need to try operators for long          As a performance-first auto-tuner, PFS does not rely on
+row reduction. Users can add their pruning strategies. AlphaS-       probabilistic models for format selection. To achieve the
+parse provides a ban list for pruned operators, according to         highest accuracy(100%), PFS can certainly select the best
+already existing operators of graph and sparsity patterns of         formats by directly running SpMV of all candidate formats.
+input matrices.                                                      For an up-to-date implementation, PFS consists of five afore-
+                                                                     mentioned state-of-the-art formats: ACSR, CSR-Adaptive,
+                         VII. E VALUATION                            CSR5, Merge, HYB [62]; three root formats from the widely-
+                                                                     used cuSPARSE library: ELL (from v9.2), COO, CSR (from
+   Our evaluation shows that AlphaSparse provides the high-          v11.6); and two derived formats: SELL, row-grouped
+est overall performance among the most advanced artificial           CSR, for a comprehensive comparison.
+formats and the up-to-date implementation of traditional auto-       Tensor algebra compiler. Compiler focuses more on code-
+tuning.                                                              level optimizations instead of algorithm-level designs. For a
+                                                                     more sufficient comparison, we add TACO [30]9 as a baseline
+A. Experimental Setup                                                of the tensor algebra compiler.
+Platform. The experiments are conducted on NVIDIA A100               C. Performance Comparison with Artificial Formats
+and RTX 2080. The former is based on Ampere architecture,
+with 6912 CUDA cores, 40GB HBM2 memory (1.5TB/s),                       Figure 9a shows the overall performance of AlphaSparse
+and 19.49 TFLOPS peak performance. The latter is based on            and state-of-the-art formats in 843 matrices. The x-axes are
+Turing architecture, with 2944 CUDA cores, 8GB GDDR6                 matrix size and we use floating point operations per sec-
+memory (448GB/s), 10.07 TFLOPS peak performance. We use              ond(GFLOPS) to represent performance as the y-axes. Al-
+single-precision for floating-point values in experiments.           phaSparse achieves the highest performance among all arti-
+Testset. The experiment includes 843 matrices (most of them          ficial formats. On A100, AlphaSparse achieves an average
+are irregular) from SuiteSparse Matrix Collection [23] whose         3.2× speedup and the maximum 22.2× speedup (in matrix
+features satisfy the three conditions: 1) row number is larger         6 https://github.com/weifengliu-ssslab/Benchmark SpMV using CSR5
+than 9K, 2) number of non-zeros is between 50K and 60M,                7 https://github.com/dumerrill/merge-spmv
+3) no empty rows 5 . We ignore matrices with extremely large            8 clSpMV has not been maintained for seven years, and we could not
+
+sizes because they are difficult to grasp. Small matrices are        deploy it on our platform due to the error appearing. We believe AlphaSparse
+also ignored because they are not suitable for GPU.                  can outperform clSpMV because AlphaSparse gains better performance than
+                                                                     ACSR which outperforms clSpMV.
+                                                                        9 https://github.com/tensor-compiler/tacowe use CUDA code fully automat-
+  5 Our prototype has not included operators to handle empty rows.   ically generated by it.
+                A100                                            RTX 2080
+                                                          (a)                                                                             (b)
+Fig. 9. SpMV overall performance of matrices with different sizes. (a) All test results on RTX 2080 and A100, while the red dashed lines show a trend of
+achieved highest performances. (b) Parts of the AlphaSparse results on RTX 2080. The region colored by red includes cases providing higher performance in
+specific matrix size, while the other is colored by blue.
+
+                                                                                                         (row len− nnz )2
+                                                                                                     P
+TSOPF RS b300 c2) over all artificial formats. In partic-                     regularity,       n
+                                                                                                     n
+                                                                                                         ), which in the upper part is 20×
+ular, it achieves average 2.3×, 5.7×, 2.0×, 2.0× and 3.9×                     lower than the lower. Lower regularity can usually achieve
+speedup over ACSR, CSR-Adaptive, CSR5, Merge and                              higher reduction performance, better load balance, and less
+HYB, respectively. AlphaSparse outperforms Merge, ACSR,                       computation waste.
+CSR-Adaptive and CSR5 in all 843 matrices, while it out-                                                                 40.8%
+                                                                                             40%
+performs HYB in 841 matrices (because AlphaSparse has not
+
+
+
+
+                                                                                percentage
+                                                                                             30%
+included the matrix decomposition strategy of HYB). On RTX                                   20%                                 18.5%
+                                                                                                                 11.8%                    8.7%    9.3%   10.2%
+2080, AlphaSparse achieves an average 2.0× speedup and the                                   10%
+                                                                                                    0.7%
+maximum 8.3× speedup (in matrix TSOPF RS b2052 c1).                                          0%
+                                                                                                   0.8      1.0          1.2     1.4     1.6     1.8     2.0
+In particular, it achieves average 2.0×, 2.3×, 2.0×, 1.7× and                                                                    speedup
+2.4× speedup over ACSR, CSR-Adaptive, CSR5, Merge                             Fig. 10. The frequency distribution of AlphaSparse’s speedup over PFS on
+                                                                              A100.
+and HYB, respectively.
+   Merge and CSR5 provide the highest overall performance
+among all artificial formats, because they benefit from thread-
+level load balance by allocating a balanced number of non-
+zeros or rows to each thread. The overall performance of
+CSR-Adaptive is the lowest. It performs well in relatively
+small matrices by achieving higher parallelism. However, it
+suffers from giving up the reduction in registers, making it                                               (a)                                    (b)
+perform the worst on remaining matrices. ACSR and HYB are
+                                                                              Fig. 11. Speedups of AlphaSparse over PFS corresponding to (a) matrix sizes
+based on matrix decomposition, providing mild performance.                    and (b) variances of row lengths on A100.
+   In Figure 9a, maximum performances of AlphaSparse in
+each matrix size make up a trend of flat-tail shape, represented              D. Performance Comparison with Format Selector
+by red dashed lines. As a memory-bound program, the SpMV                         Figure 10 illustrates the frequency distribution of AlphaS-
+performance can be raised by the increasing occupy of mem-                    parse’s speedup over PFS on A100. In 99.3% cases, the
+ory bandwidth when the matrix size is not too large. When the                 performance of AlphaSparse is higher. In the remaining 0.7%
+memory bandwidth is sufficiently used, the performance will                   matrices, AlphaSparse performs worse because some design
+not further increase [63]. In our evaluation, only AlphaSparse                strategies of formats in PFS are not included in AlphaSparse
+approaches this trend.                                                        (detailed in Section VII-H). Most (40.8%) cases achieve the
+   To show how input matrices affect performances, we take                    speedup between 1.2× and 1.4×.
+samples of RTX 2080 test results and divide them into two                        Figure 11 further demonstrates speedups of AlphaSparse
+parts in Figure 9b. We choose this range of results because                   over PFS along with matrix sizes and row variances(to show
+it shows clear upper and lower borders and makes us easy                      the influences of the irregular sparsity). Figure 11a shows
+to split in the middle of them. Although these two parts of                   impressive speedups can be achieved in cases where the
+cases correspond to the same matrix sizes, the performance of                 matrix fits into the 40 MB L2 cache of the A100, and
+the upper part (red) is up to 5.0× (average 1.4×) higher than                 large matrices (≥ 107 non-zeros) provide lower speedups. In
+the lower. According to our further observation, we suspect                   Figure 11b, the red line shows the boundary of the regularity
+that the two matrix features cause this performance gap. One                  and irregularity (102 as mentioned). The peak of speedup
+is average row length( nnzn ), which in the upper part is 1.9×                is 2.7×, appearing in the middle degree of matrix size and
+higher than the lower. We speculate that a higher average                     irregularity, which shows the fine-grained trade-off provided
+row length improves performance by increasing the ratio of                    by Operator Graph is suitable for moderate sparsity patterns.
+calculation to memory access and decreasing the proportion                    On the contrary, designs of most artificial formats are based
+of reduction operations (which require synchronization) in                    on human observations of specific extreme sparsity patterns
+the SpMV program. The other is row variance(degree of                         from matrices such as Webbase, mip1, FullChip, as shown
+in their papers. They ignore matrices with moderate sparsity                          the number of iterations in the first two steps to represent
+patterns. Moreover, we find irregular matrices benefit more                           the performance of search strategies. Figure 13 shows search
+from AlphaSparse: the average speedup is 1.4× for regular                             iterations along with degrees of matrix irregularity (so-called
+sparsity, while for irregular sparsity, the average speedup goes                      row variances). The regression line of test results illustrates a
+up to 1.6×.                                                                           positive correlation between the search overhead and matrix
+                                                                                      irregularity: regular matrices need 3.5× fewer iterations than
+                                                                                      highly irregular matrices. These prove that our pruning rules
+                                                                                      significantly reduce search overhead by ignoring operators for
+                                                                                      the irregularity when the input matrix is regular.
+                                                                                         Table III shows how pruning strategies affect search time
+                                                                                      and performances of AlphaSparse. We record test results
+                                                                                      before10 and after pruning in 13 popular matrices evaluated
+                                 (a)                                    (b)           from published researches. Pruning strategies reduce search
+Fig. 12. Speedups of AlphaSparse over TACO corresponding to (a) matrix
+                                                                                      time by 2.5× on average. Because pruning strategies include
+sizes and (b) variances of row lengths on A100.                                       high-quality human experience, they eliminate unnecessary
+                                                                                      enumerations and make the Search Engine focus on areas of
+   #Search iterations
+
+
+
+
+                                                                                      the design space that are highly likely to find high-performance
+                                                                                      formats in limited search time. Pruning strategies also improve
+                                                                                      performance by 1.2× on average. Compared with existing
+                                                                                      offline auto-tuners, such as PATUS (8 hours) [64], SDSL
+                                                                                      (≥33 hours) [65], Halide (2 hours-2 days) [66], PARTANS
+Fig. 13. Numbers of searching iterations along with row variances on A100.            (2.5 hours-32 days) [67], the search time of AlphaSparse is
+                                                                                      competitive.
+                         TABLE III
+ S EARCH TIME AND PERFORMANCES WITH AND WITHOUT PRUNING ON                                                                         Chunk            Pad BMT of Each
+                                                                                                                                   Size:4          BMW Multiples to 32
+                           A100
+                                                                                                        Pad          Width of               Pad
+                                                                                                       to 32         BMTB:32                to 4
+                                                                                                                                                               INTERLEAVED                          SET_
+                                        Search Time (hour)    Performance (GFLOPS)       INPUT                                                                   _STORAGE                        RESOURCES
+                        Matrix
+                                       no pruning   pruning   no pruning    pruning
+                                                                                                   BMTB_ COMPRESS          BMTB_    BMT_    BMT_      BMW_               THREAD      SHMEM
+                                                                                                   ROW_                    ROW_      COL_   PAD        PAD               _TOTAL_   _OFFSET_RED
+       pdb1HYS                                        3.1       273.4         303.2                 PAD                    BLOCK    BLOCK                                  RED
+                                                                                                                                                                                    CSR-
+  windtunnel evap3d                                   2.3       286.1         343.3                                 SELL              row-grouped CSR                              Adaptive
+        consph                                        1.9       339.8         356.0
+    Ga41As41H72                                       3.4       193.6         242.1                                                                 (a)
+     Si41Ge41H72                                      4.8       175.1         236.9
+      ASIC 680k                                       0.9       121.8         169.6               50
+                                                                                         GFLOPS
+
+
+
+
+          mip1                            8.0         4.9       227.0         226.0
+         Rucci1                                       1.9       218.9         223.7               25
+         boyd2                                        2.4        61.3         80.2
+        rajat31                                       5.1       189.2         226.0
+                                                                                                   0
+       transient                                      3.0       127.7         153.0                            ACSR CSR-Adaptive CSR5                 Merge         HYB            PFS    AlphaSparse
+          ins2                                        3.4       101.9         152.8                                                                 (b)
+        bone010                                       3.3       193.2         235.4                                                                                                      +78%
+                                                                                                  50
+                                                                                         GFLOPS
+
+
+
+
+        Average                           8.0         3.2       198.6         231.0                                                            +32%
+                                                                                                  25
+E. Performance Comparison with TACO                                                               0
+                                                                                                        origin                         format compression                      format compression
+   AlphaSparse greatly outperforms TACO. On A100, Al-                                                                                               (c)                             + pruning
+phaSparse achieves an 18.1× average speedup and the maxi-
+                                                                                      Fig. 14. An example of matrix scfxm1 − 2r on A100. (a) a snapshot of
+mum 950.8× speedup over TACO. As shown in Figure 12a,                                 its Operator Graph, (b) the performance comparison with artificial formats
+speedups are insensitive to matrix sizes, unlike PFS. Fig-                            and (c) performance improvements achieved by two key optimizations of
+ure 12b shows the peak of speedup appearing in highly                                 AlphaSparse.
+irregular matrices. Two reasons cause its relatively lower
+performance. The first reason is that TACO is not tailored                            G. Creative Capability of AlphaSparse
+for SpMV. Its three key features, index compression, loop                                Creating new machine-designed formats is the main driver
+optimization, and automatic parallelism, only target general                          of performance improvement. From our statistics, in 73.1%
+sparse problems. None of them can handle problems brought                             of test cases, AlphaSparse outperforms all counterparts by
+by SpMV, especially the irregularity. The second reason is that                       creating machine-designed formats which are not covered by
+TACO lacks the utilization of GPU features, which even lacks                          its source formats (as referenced in Table II). In 16.5% of
+competitiveness with human-designed programs.                                         cases providing new formats, the branches appear in Operator
+F. Searching Overhead                                                                 Graphs, which means AlphaSparse designs different formats
+  Since the first two search steps occupy almost all the                                10 We remove the simulated annealing and other pre-defined pruning strate-
+searching overhead (as mentioned in Section VI), we use                               gies (shown in Section VI-B) in the baseline of no pruning.
+and corresponding kernel implementations for different parts        linear algebra, SMAT [15], clSpMV [19], TileSpMV [75]
+of original matrices.                                               Naser Sedaghati et al. [76] and CSX [20] select the best
+   Figure 14a shows an example Operator Graph of an new             artificial format and SpMV implementation for the given
+format generated by AlphaSparse for matrix scfxm1 − 2r. It          matrix; while IA-SpGEMM [77] selects the best formats for
+mainly includes the thread-block-level blocking strategy from       SpGEMM. TVM [29] and Ansor [78] are auto-tuner for dense
+SELL, the thread-level blocking strategy from row-grouped           tensor calculation by automatically generating code structure
+CSR, and the reduction strategy from CSR-Adaptive. Fi-              and selecting the best corresponding parameters. COGENT
+nally, as shown in Figure 14b, it achieves 2.7× speedup (which      [79] provides high performance tensor contractions on GPU.
+is the highest) over PFS and state-of-the-art artificial formats.   CASpMV [80] include auto-tuner for matrix partition on the
+Appropriate trade-offs between different design strategies          Sunway. Some general auto-tuners, ATF [81], OpenTuner [82],
+achieve high performance. Compared with the source formats,         CLTune [83], Optuna [84], mNM [85], Muthu et al. [86],
+for this matrix, the machine-designed format avoids high            Tiwari et al. [87], Rigel [88] and SMAC3 [89], have been
+padding rate of SELL, inefficient global memory reduction           designed to ease the designing effort of an auto-tuner and
+of row-grouped CSR, ignorance of thread-level reduction             target in a broader scope. AlphaSparse is not limited by
+in CSR-Adaptive, and benefits from regular row block                selecting among artificial formats, kernel implementations,
+indices of SELL, low padding rate of row-grouped CSR,               parameters, and it is able to create SpMV code and break
+efficient shared memory reduction of CSR-Adaptive. In               through the limits of human design.
+terms of its state-of-the-art counterparts, expensive strategies,   Artificial format and kernel design. To improve the per-
+such as binning of ACSR and blocking for load balancing of          formance of SpMV, a dozens of formats [13], [14] have
+CSR5 and Merge-based CSR, are unnecessary because the               been proposed. State-of-the-art formats are derived from
+matrix is not too irregular. Moreover, HYB includes a large,        several base formats. ALIGNED_COO [90], SCOO [91],
+inefficient COO component in this matrix, which makes it also       BRO-COO [92], BCOO [25] are derived from COO.
+worse than the machine-designed format. Figure 14c shows a          ICSR [48], CSR-Adaptive [34], ACSR [24], CSR5 [18],
+32% performance improvement is brought by Model-Driven              LightSpMV [49] are derived from CSR. ELL-R [93],
+Format Compression, and pruning strategies bring a further          AdELL [47], JAD [55] are derived from ELL. HYB [51],
+78% performance improvement.                                        HDC [94] and HEC [95] are hybrid formats. These artificial
+                                                                    formats are designed by human according to their observa-
+H. Limitation
+                                                                    tions, AlphaSparse can automatically creates formats without
+   In AlphaSparse, the lack of operators is the main reason         human intervene.
+causing slightly lower performance on specific matrices. A          Code generation. TVM [29] is a template-based machine code
+representative case is matrix GL7d19. Its best artificial format    generator for dense tensor calculation. TACO [30] can handle
+is HYB, which performs even better than machine-designed            high-order sparse tensor calculation by compressing the index
+formats from AlphaSparse. In this matrix, the lengths of almost     of each dimension. LL [96] is a DSL to define matrix format
+all rows are relatively balanced, except for a few rows that are    and its SpMV kernel. AlphaSparse provides a graph-based
+several times longer. The matrix decomposition strategy of          expression for generating of both format and kernel.
+HYB is very suitable for this sparsity pattern, but the current
+AlphaSparse has not included this strategy.
+   In addition to HYB-like decomposition, two popular cate-                   IX. C ONCLUSION AND F UTURE W ORK
+gories of operator have not been included: operators for local
+densities [68]–[70], diagonal patterns [2], [20]. They separate        We present AlphaSparse, a fully automatic SpMV code
+the regular parts of the matrix and handle them exclusively         designer, that generates outperforming format and kernel di-
+to achieve high performance. However, they only cover a             rectly from an input sparse matrix. It unifies the modeling of
+small number of matrices. Our prototype implementation has          format and kernel implementation and achieves an impressive
+not considered them, but they will be considered for more           speedup of up to 22.2× over state-of-the-art human-designed
+complete support in the future.                                     formats on the NVIDIA GPU. We will examine advanced
+   Currently, the proof-of-concept AlphaSparse only supports        search strategies from existing research [29], [37], [97], and
+CUDA. However, it can be extended to other platforms by             add efficient format conversion routines in the future.
+implementing new tailored operators. Users only need to
+define how the operator modifies metadata and occasionally                             ACKNOWLEDGEMENTS
+need to define kernel fragments.
+                                                                      This project is supported by National Natural Sci-
+                   VIII. R ELATED W ORKS                            ence Foundation of China under Grant No. T2125013,
+Auto-tuners. Auto-tuners have proven to be a successful per-        62032023, 61972377, 61702483, and international partner-
+formance tuning approach, represented by ATLAS [71], FFTW           ship program of Chinese Academy of Sciences, Grant No.
+[72], SPIRAL [73], and OSKI [74], for the increasingly diverse      171111KYSB20180011, and China National Postdoctoral Pro-
+and complicated computer architecture designs. For sparse           gram for Innovative Talents BX2021320.
+                              R EFERENCES                                              23rd ACM SIGPLAN symposium on principles and practice of parallel
+                                                                                       programming, 2018, pp. 94–108.
+ [1] M. Tillenius, E. Larsson, E. Lehto, and N. Flyer, “A task parallel imple-    [22] M. Daga and J. L. Greathouse, “Structural agnostic spmv: Adapting
+     mentation of a scattered node stencil-based solver for the shallow water          csr-adaptive for irregular matrices,” in 2015 IEEE 22nd International
+     equations,” in Proc. 6th Swedish Workshop on Multi-Core Computing,                conference on high performance computing (HiPC). IEEE, 2015, pp.
+     Halmstad University, Halmstad, Sweden, 2013, pp. 33–36.                           64–74.
+ [2] D. Weber, J. Bender, M. Schnoes, A. Stork, and D. Fellner, “Efficient gpu    [23] T. A. Davis and Y. Hu, “The university of florida sparse matrix
+     data structures and methods to solve sparse linear systems in dynamics            collection,” ACM Trans. Math. Softw., vol. 38, no. 1, Dec. 2011.
+     applications,” in Computer graphics forum, vol. 32, no. 1. Wiley Online           [Online]. Available: https://doi.org/10.1145/2049662.2049663
+     Library, 2013, pp. 16–26.                                                    [24] A. Ashari, N. Sedaghati, J. Eisenlohr, S. Parthasarath, and P. Sa-
+ [3] M. Zheng, X. Li, and L. Guo, “Algorithms of gpu-enabled reactive force            dayappan, “Fast sparse matrix-vector multiplication on gpus for graph
+     field (reaxff) molecular dynamics,” Journal of Molecular Graphics and             applications,” in SC’14: Proceedings of the International Conference
+     Modelling, vol. 41, pp. 1–11, 2013.                                               for High Performance Computing, Networking, Storage and Analysis.
+ [4] S. B. Kylasa, H. M. Aktulga, and A. Y. Grama, “Puremd-gpu: A                      IEEE, 2014, pp. 781–792.
+     reactive molecular dynamics simulation package for gpus,” Journal of         [25] S. Yan, C. Li, Y. Zhang, and H. Zhou, “yaspmv: Yet another spmv
+     Computational Physics, vol. 272, pp. 343–359, 2014.                               framework on gpus,” Acm Sigplan Notices, vol. 49, no. 8, pp. 107–118,
+ [5] C. Chen, K. Li, A. Ouyang, Z. Zeng, and K. Li, “Gflink: An in-memory              2014.
+     computing architecture on heterogeneous cpu-gpu clusters for big data,”      [26] C. Gómez, F. Mantovani, E. Focht, and M. Casas, “Efficiently running
+     IEEE Transactions on Parallel and Distributed Systems, vol. 29, no. 6,            spmv on long vector architectures,” in Proceedings of the 26th
+     pp. 1275–1288, 2018.                                                              ACM SIGPLAN Symposium on Principles and Practice of Parallel
+ [6] A. Kyrola, G. Blelloch, and C. Guestrin, “Graphchi: Large-scale graph             Programming, ser. PPoPP ’21. New York, NY, USA: Association
+     computation on just a {PC},” in 10th {USENIX} Symposium on Op-                    for Computing Machinery, 2021, p. 292–303. [Online]. Available:
+     erating Systems Design and Implementation ({OSDI} 12), 2012, pp.                  https://doi.org/10.1145/3437801.3441592
+     31–46.                                                                       [27] D. Merrill and M. Garland, “Merge-based parallel sparse matrix-vector
+                                                                                       multiplication,” in SC’16: Proceedings of the International Conference
+ [7] M. Wang, D. Zheng, Z. Ye, Q. Gan, M. Li, X. Song, J. Zhou,
+                                                                                       for High Performance Computing, Networking, Storage and Analysis.
+     C. Ma, L. Yu, Y. Gai et al., “Deep graph library: A graph-centric,
+                                                                                       IEEE, 2016, pp. 678–689.
+     highly-performant package for graph neural networks,” arXiv preprint
+                                                                                  [28] T. Oberhuber, A. Suzuki, and J. Vacata, “New row-grouped csr format
+     arXiv:1909.01315, 2019.
+                                                                                       for storing the sparse matrices on gpu with implementation in cuda,”
+ [8] S. Zhang, Z. Du, L. Zhang, H. Lan, S. Liu, L. Li, Q. Guo, T. Chen, and
+                                                                                       arXiv preprint arXiv:1012.2270, 2010.
+     Y. Chen, “Cambricon-x: An accelerator for sparse neural networks,” in
+                                                                                  [29] T. Chen, T. Moreau, Z. Jiang, L. Zheng, E. Yan, H. Shen, M. Cowan,
+     2016 49th Annual IEEE/ACM International Symposium on Microarchi-
+                                                                                       L. Wang, Y. Hu, L. Ceze et al., “{TVM}: An automated end-to-end
+     tecture (MICRO). IEEE, 2016, pp. 1–12.
+                                                                                       optimizing compiler for deep learning,” in 13th {USENIX} Symposium
+ [9] L. Dagum and R. Menon, “Openmp: an industry standard api for shared-
+                                                                                       on Operating Systems Design and Implementation ({OSDI} 18), 2018,
+     memory programming,” IEEE Computational Science and Engineering,
+                                                                                       pp. 578–594.
+     vol. 5, no. 1, pp. 46–55, 1998.
+                                                                                  [30] F. Kjolstad, S. Kamil, S. Chou, D. Lugato, and S. Amarasinghe, “The
+[10] J. D. Owens, M. Houston, D. Luebke, S. Green, J. E. Stone, and J. C.              tensor algebra compiler,” Proceedings of the ACM on Programming
+     Phillips, “Gpu computing,” Proceedings of the IEEE, vol. 96, no. 5, pp.           Languages, vol. 1, no. OOPSLA, pp. 1–29, 2017.
+     879–899, 2008.                                                               [31] S. Chou, F. Kjolstad, and S. Amarasinghe, “Format abstraction for
+[11] A. Sodani, R. Gramunt, J. Corbal, H.-S. Kim, K. Vinod, S. Chinthamani,            sparse tensor algebra compilers,” Proc. ACM Program. Lang., vol. 2,
+     S. Hutsell, R. Agarwal, and Y.-C. Liu, “Knights landing: Second-                  no. OOPSLA, pp. 123:1–123:30, Oct. 2018. [Online]. Available:
+     generation intel xeon phi product,” Ieee micro, vol. 36, no. 2, pp. 34–46,        http://doi.acm.org/10.1145/3276493
+     2016.                                                                        [32] S. Chou, “Unified sparse formats for tensor algebra compilers,”
+[12] I. Kuon, R. Tessier, and J. Rose, FPGA architecture: Survey and                   Cambridge, MA, Feb 2018. [Online]. Available: http://groups.csail.mit.
+     challenges. Now Publishers Inc, 2008.                                             edu/commit/papers/2018/chou-18-sm-thesis.pdf
+[13] D. Langr and P. Tvrdik, “Evaluation criteria for sparse matrix storage       [33] J. Jumper, R. Evans, A. Pritzel, T. Green, M. Figurnov, O. Ronneberger,
+     formats,” IEEE Transactions on parallel and distributed systems, vol. 27,         K. Tunyasuvunakool, R. Bates, A. Žı́dek, A. Potapenko et al., “Highly
+     no. 2, pp. 428–440, 2015.                                                         accurate protein structure prediction with alphafold,” Nature, vol. 596,
+[14] S. Filippone, V. Cardellini, D. Barbieri, and A. Fanfarillo, “Sparse              no. 7873, pp. 583–589, 2021.
+     matrix-vector multiplication on gpgpus,” ACM Transactions on Math-           [34] J. L. Greathouse and M. Daga, “Efficient sparse matrix-vector multipli-
+     ematical Software (TOMS), vol. 43, no. 4, pp. 1–49, 2017.                         cation on gpus using the csr storage format,” in SC’14: Proceedings
+[15] J. Li, G. Tan, M. Chen, and N. Sun, “Smat: an input adaptive auto-                of the International Conference for High Performance Computing,
+     tuner for sparse matrix-vector multiplication,” in Proceedings of the             Networking, Storage and Analysis. IEEE, 2014, pp. 769–780.
+     34th ACM SIGPLAN conference on Programming language design and               [35] M. Heller and T. Oberhuber, “Adaptive row-grouped csr format for
+     implementation, 2013, pp. 117–126.                                                storing of sparse matrices on gpu,” arXiv preprint arXiv:1203.5737,
+[16] Z. Xie, G. Tan, W. Liu, and N. Sun, “Ia-spgemm: An input-aware auto-              2012.
+     tuning framework for parallel sparse matrix-matrix multiplication,” in       [36] M. Kreutzer, G. Hager, G. Wellein, H. Fehske, A. Basermann, and
+     Proceedings of the ACM International Conference on Supercomputing,                A. R. Bishop, “Sparse matrix-vector multiplication on gpgpu clusters: A
+     2019, pp. 94–105.                                                                 new storage format and a scalable implementation,” in 2012 IEEE 26th
+[17] E.-J. Im, K. Yelick, and R. Vuduc, “Sparsity: Optimization framework              International Parallel and Distributed Processing Symposium Workshops
+     for sparse matrix kernels,” The International Journal of High Perfor-             & PhD Forum. IEEE, 2012, pp. 1696–1702.
+     mance Computing Applications, vol. 18, no. 1, pp. 135–158, 2004.             [37] S. Chou, F. Kjolstad, and S. Amarasinghe, “Automatic generation of
+[18] W. Liu and B. Vinter, “Csr5: An efficient storage format for cross-               efficient sparse tensor format conversion routines,” in Proceedings of
+     platform sparse matrix-vector multiplication,” in Proceedings of the 29th         the 41st ACM SIGPLAN Conference on Programming Language Design
+     ACM on International Conference on Supercomputing, 2015, pp. 339–                 and Implementation, 2020, pp. 823–838.
+     350.                                                                         [38] H. Anzt, S. Tomov, and J. Dongarra, “Implementing a sparse matrix
+[19] B.-Y. Su and K. Keutzer, “clspmv: A cross-platform opencl spmv                    vector product for the sell-c/sell-c-σ formats on nvidia gpus,” University
+     framework on gpus,” in Proceedings of the 26th ACM international                  of Tennessee, Tech. Rep. ut-eecs-14-727, 2014.
+     conference on Supercomputing, 2012, pp. 353–364.                             [39] M. Kreutzer, G. Hager, G. Wellein, H. Fehske, and A. R. Bishop, “A
+[20] K. Kourtis, V. Karakasis, G. Goumas, and N. Koziris, “Csx: an extended            unified sparse matrix data format for efficient general sparse matrix-
+     compression format for spmv on shared memory systems,” ACM SIG-                   vector multiplication on modern processors with wide simd units,” SIAM
+     PLAN Notices, no. 8, pp. 247–256, 2011.                                           Journal on Scientific Computing, vol. 36, no. 5, pp. C401–C423, 2014.
+[21] Y. Zhao, J. Li, C. Liao, and X. Shen, “Bridging the gap between deep         [40] X. Liu, M. Smelyanskiy, E. Chow, and P. Dubey, “Efficient sparse
+     learning and sparse matrix format selection,” in Proceedings of the               matrix-vector multiplication on x86-based many-core processors,” in
+     Proceedings of the 27th International ACM Conference on International       [60] K. Rupp, “viennacl,” [EB/OL], http://viennacl.sourceforge.net/
+     Conference on Supercomputing, ser. ICS ’13. New York, NY, USA:                   viennacl-about.html Accessed March 26, 2022.
+     Association for Computing Machinery, 2013, p. 273–282. [Online].            [61] G. Tan, J. Liu, and J. Li, “Design and implementation of adaptive
+     Available: https://doi.org/10.1145/2464996.2465013                               spmv library for multicore and many-core architecture,” ACM
+[41] Y. Liang, W. T. Tang, R. Zhao, M. Lu, H. P. Huynh, and R. S. M. Goh,             Trans. Math. Softw., vol. 44, no. 4, aug 2018. [Online]. Available:
+     “Scale-free sparse matrix-vector multiplication on many-core architec-           https://doi.org/10.1145/3218823
+     tures,” IEEE Transactions on Computer-Aided Design of Integrated            [62] N. Bell and M. Garland, “Implementing sparse matrix-vector mul-
+     Circuits and Systems, vol. 36, no. 12, pp. 2106–2119, 2017.                      tiplication on throughput-oriented processors,” in Proceedings of the
+[42] W. Cao, L. Yao, Z. Li, Y. Wang, and Z. Wang, “Implementing sparse                conference on high performance computing networking, storage and
+     matrix-vector multiplication using cuda based on a hybrid sparse matrix          analysis, 2009, pp. 1–11.
+     format,” in 2010 International Conference on Computer Application and       [63] S. Williams, A. Waterman, and D. Patterson, “Roofline: an insightful
+     System Modeling (ICCASM 2010), vol. 11. IEEE, 2010, pp. V11–161.                 visual performance model for multicore architectures,” Communications
+[43] C. Zheng, S. Gu, T.-X. Gu, B. Yang, and X.-P. Liu, “Biell: A bisection           of the ACM, vol. 52, no. 4, pp. 65–76, 2009.
+     ellpack-based storage format for optimizing spmv on gpus,” Journal          [64] M. Christen, O. Schenk, and H. Burkhart, “Patus: A code generation
+     of Parallel and Distributed Computing, vol. 74, no. 7, pp. 2639–2647,            and autotuning framework for parallel iterative stencil computations
+     2014.                                                                            on modern microarchitectures,” in 2011 IEEE International Parallel &
+[44] K. Hou, W.-c. Feng, and S. Che, “Auto-tuning strategies for parallelizing        Distributed Processing Symposium. IEEE, 2011, pp. 676–687.
+     sparse matrix-vector (spmv) multiplication on multi-and many-core pro-      [65] T. Henretty, R. Veras, F. Franchetti, L.-N. Pouchet, J. Ramanujam, and
+     cessors,” in 2017 IEEE International Parallel and Distributed Processing         P. Sadayappan, “A stencil compiler for short-vector simd architectures,”
+     Symposium Workshops (IPDPSW). IEEE, 2017, pp. 713–722.                           in Proceedings of the 27th international ACM conference on Interna-
+[45] M. Naumov, L. Chien, P. Vandermersch, and U. Kapasi, “Cusparse                   tional conference on supercomputing, 2013, pp. 13–24.
+     library,” in GPU Technology Conference, 2010.                               [66] J. Ragan-Kelley, C. Barnes, A. Adams, S. Paris, F. Durand, and S. Ama-
+[46] A. Ashari, N. Sedaghati, J. Eisenlohr, and P. Sadayappan, “An efficient          rasinghe, “Halide: a language and compiler for optimizing parallelism,
+     two-dimensional blocking strategy for sparse matrix-vector multiplica-           locality, and recomputation in image processing pipelines,” Acm Sigplan
+     tion on gpus,” in Proceedings of the 28th ACM international conference           Notices, vol. 48, no. 6, pp. 519–530, 2013.
+     on Supercomputing, 2014, pp. 273–282.                                       [67] T. Lutz, C. Fensch, and M. Cole, “Partans: An autotuning framework
+[47] M. Maggioni and T. Berger-Wolf, “Adell: An adaptive warp-balancing               for stencil computation on multi-gpu systems,” ACM Transactions on
+     ell format for efficient sparse matrix-vector multiplication on gpus,” in        Architecture and Code Optimization (TACO), vol. 9, no. 4, pp. 1–24,
+     2013 42nd international conference on parallel processing. IEEE, 2013,           2013.
+     pp. 11–20.                                                                  [68] D. Langr, I. Šimeček, P. Tvrdı́k, T. Dytrych, and J. P. Draayer, “Adaptive-
+[48] M. Yang, C. Sun, Z. Li, and D. Cao, “An improved sparse matrix-vector            blocking hierarchical storage format for sparse matrices,” in 2012
+     multiplication kernel for solving modified equation in large scale power         Federated Conference on Computer Science and Information Systems
+     flow calculation on cuda,” in Proceedings of The 7th International Power         (FedCSIS). IEEE, 2012, pp. 545–551.
+     Electronics and Motion Control Conference, vol. 3. IEEE, 2012, pp.          [69] J. W. Choi, A. Singh, and R. W. Vuduc, “Model-driven autotuning of
+     2028–2031.                                                                       sparse matrix-vector multiply on gpus,” ACM sigplan notices, vol. 45,
+[49] Y. Liu and B. Schmidt, “Lightspmv: Faster csr-based sparse matrix-               no. 5, pp. 115–126, 2010.
+     vector multiplication on cuda-enabled gpus,” in 2015 IEEE 26th Inter-       [70] V. Karakasis, G. Goumas, and N. Koziris, “A comparative study of
+     national Conference on Application-specific Systems, Architectures and           blocking storage methods for sparse matrices on multicore architec-
+     Processors (ASAP). IEEE, 2015, pp. 82–89.                                        tures,” in 2009 International Conference on Computational Science and
+[50] X. Feng, H. Jin, R. Zheng, K. Hu, J. Zeng, and Z. Shao, “Optimization            Engineering, vol. 1. IEEE, 2009, pp. 247–256.
+     of sparse matrix-vector multiplication with variant csr on gpus,” in        [71] R. C. Whaley and J. J. Dongarra, “Automatically tuned linear algebra
+     2011 IEEE 17th International Conference on Parallel and Distributed              software,” in SC’98: Proceedings of the 1998 ACM/IEEE conference on
+     Systems. IEEE, 2011, pp. 165–172.                                                Supercomputing. IEEE, 1998, pp. 38–38.
+[51] N. Bell and M. Garland, “Efficient sparse matrix-vector multiplication      [72] M. Frigo and S. G. Johnson, “The design and implementation of fftw3,”
+     on cuda,” Citeseer, Tech. Rep., 2008.                                            Proceedings of the IEEE, vol. 93, no. 2, pp. 216–231, 2005.
+[52] G. E. Blelloch, M. A. Heroux, and M. Zagha, “Segmented operations           [73] M. Puschel, J. M. Moura, J. R. Johnson, D. Padua, M. M. Veloso, B. W.
+     for sparse matrix computation on vector multiprocessors,” CARNEGIE-              Singer, J. Xiong, F. Franchetti, A. Gacic, Y. Voronenko et al., “Spiral:
+     MELLON UNIV PITTSBURGH PA SCHOOL OF COMPUTER SCI-                                Code generation for dsp transforms,” Proceedings of the IEEE, vol. 93,
+     ENCE, Tech. Rep., 1993.                                                          no. 2, pp. 232–275, 2005.
+[53] Nvidia, “Cuda toolkit v11.6.1 programming guide,” https:                    [74] R. Vuduc, J. W. Demmel, and K. A. Yelick, “Oski: A library of
+     //docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#                      automatically tuned sparse matrix kernels,” in Journal of Physics:
+     warp-shuffle-functions Accessed March 12, 2022.                                  Conference Series, vol. 16, no. 1. IOP Publishing, 2005, p. 071.
+[54] A. Buluç, J. T. Fineman, M. Frigo, J. R. Gilbert, and C. E. Leiserson,     [75] Y. Niu, Z. Lu, M. Dong, Z. Jin, W. Liu, and G. Tan, “Tilespmv: A tiled
+     “Parallel sparse matrix-vector and matrix-transpose-vector multiplication        algorithm for sparse matrix-vector multiplication on gpus,” in 2021 IEEE
+     using compressed sparse blocks,” in Proceedings of the twenty-first              International Parallel and Distributed Processing Symposium (IPDPS).
+     annual symposium on Parallelism in algorithms and architectures, 2009,           IEEE, 2021, pp. 68–78.
+     pp. 233–244.                                                                [76] N. Sedaghati, T. Mu, L.-N. Pouchet, S. Parthasarathy, and P. Sadayap-
+[55] R. Li and Y. Saad, “Gpu-accelerated preconditioned iterative linear              pan, “Automatic selection of sparse matrix representation on gpus,” in
+     solvers,” The Journal of Supercomputing, vol. 63, no. 2, pp. 443–466,            Proceedings of the 29th ACM on International Conference on Super-
+     2013.                                                                            computing, 2015, pp. 99–108.
+[56] T. Chen, T. Moreau, Z. Jiang, H. Shen, E. Q. Yan, L. Wang, Y. Hu,           [77] Z. Xie, G. Tan, W. Liu, and N. Sun, “Ia-spgemm: An input-
+     L. Ceze, C. Guestrin, and A. Krishnamurthy, “Tvm: end-to-end op-                 aware auto-tuning framework for parallel sparse matrix-matrix
+     timization stack for deep learning,” arXiv preprint arXiv:1802.04799,            multiplication,” in Proceedings of the ACM International Conference
+     vol. 11, p. 20, 2018.                                                            on Supercomputing, ser. ICS ’19. New York, NY, USA: Association
+[57] T. Augustine, J. Sarma, L.-N. Pouchet, and G. Rodrı́guez, “Generating            for Computing Machinery, 2019, p. 94–105. [Online]. Available:
+     piecewise-regular code from irregular structures,” in Proceedings of the         https://doi.org/10.1145/3330345.3330354
+     40th ACM SIGPLAN Conference on Programming Language Design and              [78] L. Zheng, C. Jia, M. Sun, Z. Wu, C. H. Yu, A. Haj-Ali, Y. Wang, J. Yang,
+     Implementation, 2019, pp. 625–639.                                               D. Zhuo, K. Sen, J. E. Gonzalez, and I. Stoica, Ansor: Generating High-
+[58] T. Chen and C. Guestrin, “Xgboost: A scalable tree boosting system,”             Performance Tensor Programs for Deep Learning, 2020.
+     in Proceedings of the 22nd acm sigkdd international conference on           [79] J. Kim, A. Sukumaran-Rajam, V. Thumma, S. Krishnamoorthy, A. Pa-
+     knowledge discovery and data mining, 2016, pp. 785–794.                          nyala, L.-N. Pouchet, A. Rountev, and P. Sadayappan, “A code generator
+[59] K. Rupp, F. Rudolf, and J. Weinbub, “Viennacl-a high level linear                for high-performance tensor contractions on gpus,” in 2019 IEEE/ACM
+     algebra library for gpus and multi-core cpus,” in Intl. Workshop on GPUs         International Symposium on Code Generation and Optimization (CGO).
+     and Scientific Applications, 2010, pp. 51–56.                                    IEEE, 2019, pp. 85–95.
+[80] G. Xiao, K. Li, Y. Chen, W. He, A. Y. Zomaya, and T. Li, “Caspmv: a
+     customized and accelerative spmv framework for the sunway taihulight,”
+     IEEE Transactions on Parallel and Distributed Systems, vol. 32, no. 1,
+     pp. 131–146, 2019.
+[81] A. Rasch and S. Gorlatch, “Atf: A generic directive-based auto-tuning
+     framework,” Concurrency and Computation: Practice and Experience,
+     vol. 31, no. 5, p. e4423, 2019.
+[82] J. Ansel, S. Kamil, K. Veeramachaneni, J. Ragan-Kelley, J. Bosboom,
+     U.-M. O’Reilly, and S. Amarasinghe, “Opentuner: An extensible frame-
+     work for program autotuning,” in Proceedings of the 23rd international
+     conference on Parallel architectures and compilation, 2014, pp. 303–
+     316.
+[83] C. Nugteren and V. Codreanu, “Cltune: A generic auto-tuner for opencl
+     kernels,” in 2015 IEEE 9th International Symposium on Embedded
+     Multicore/Many-core Systems-on-Chip. IEEE, 2015, pp. 195–202.
+[84] T. Akiba, S. Sano, T. Yanase, T. Ohta, and M. Koyama, “Optuna: A next-
+     generation hyperparameter optimization framework,” in Proceedings
+     of the 25th ACM SIGKDD international conference on knowledge
+     discovery & data mining, 2019, pp. 2623–2631.
+[85] P. Balaprakash, S. M. Wild, and P. D. Hovland, “Can search algorithms
+     save large-scale automatic performance tuning?” Procedia Computer
+     Science, vol. 4, pp. 2136–2145, 2011.
+[86] M. M. Baskaran, U. Bondhugula, S. Krishnamoorthy, J. Ramanujam,
+     A. Rountev, and P. Sadayappan, “A compiler framework for optimization
+     of affine loop nests for gpgpus,” in Proceedings of the 22nd annual
+     international conference on Supercomputing, 2008, pp. 225–234.
+[87] A. Tiwari, C. Chen, J. Chame, M. Hall, and J. K. Hollingsworth, “A
+     scalable auto-tuning framework for compiler optimization,” in 2009
+     IEEE International Symposium on Parallel & Distributed Processing.
+     IEEE, 2009, pp. 1–12.
+[88] V. Sreenivasan, R. Javali, M. Hall, P. Balaprakash, T. R. Scogland, and
+     B. R. de Supinski, “A framework for enabling openmp autotuning,” in
+     International Workshop on OpenMP. Springer, 2019, pp. 50–60.
+[89] F. Hutter, H. H. Hoos, and K. Leyton-Brown, “Sequential model-
+     based optimization for general algorithm configuration,” in International
+     conference on learning and intelligent optimization. Springer, 2011,
+     pp. 507–523.
+[90] M. Shah and V. Patel, “An efficient sparse matrix multiplication for
+     skewed matrix on gpu,” in 2012 IEEE 14th International Conference on
+     High Performance Computing and Communication & 2012 IEEE 9th
+     International Conference on Embedded Software and Systems. IEEE,
+     2012, pp. 1301–1306.
+[91] H.-V. Dang and B. Schmidt, “Cuda-enabled sparse matrix–vector multi-
+     plication on gpus using atomic operations,” Parallel Computing, vol. 39,
+     no. 11, pp. 737–750, 2013.
+[92] W. T. Tang, W. J. Tan, R. S. M. Goh, S. J. Turner, and W.-F. Wong,
+     “A family of bit-representation-optimized formats for fast sparse matrix-
+     vector multiplication on the gpu,” IEEE Transactions on Parallel and
+     Distributed Systems, vol. 26, no. 9, pp. 2373–2385, 2014.
+[93] F. Vázquez, J.-J. Fernández, and E. M. Garzón, “A new approach
+     for sparse matrix vector product on nvidia gpus,” Concurrency and
+     Computation: Practice and Experience, vol. 23, no. 8, pp. 815–826,
+     2011.
+[94] W. Yang, K. Li, Y. Liu, L. Shi, and L. Wan, “Optimization of quasi-
+     diagonal matrix–vector multiplication on gpu,” The international journal
+     of high performance computing applications, vol. 28, no. 2, pp. 183–
+     195, 2014.
+[95] H. Liu, S. Yu, Z. Chen, B. Hsieh, and L. Shao, “Sparse matrix-
+     vector multiplication on nvidia gpu,” International Journal of Numerical
+     Analysis & Modeling, Series B, vol. 3, no. 2, pp. 185–191, 2012.
+[96] G. Arnold, J. Hölzl, A. S. Köksal, R. Bodı́k, and M. Sagiv,
+     “Specifying and verifying sparse matrix codes,” SIGPLAN Not.,
+     vol. 45, no. 9, p. 249–260, sep 2010. [Online]. Available: https:
+     //doi.org/10.1145/1932681.1863581
+[97] N. Vasilache, O. Zinenko, T. Theodoridis, P. Goyal, Z. DeVito, W. S.
+     Moses, S. Verdoolaege, A. Adams, and A. Cohen, “Tensor comprehen-
+     sions: Framework-agnostic high-performance machine learning abstrac-
+     tions,” arXiv preprint arXiv:1802.04730, 2018.
+

@@ -1,0 +1,838 @@
+18 August 2026
+
+
+
+Self-Optimizing GPU Kernels for Computational
+Chemistry: An Autonomous Acceleration
+Laboratory
+                         1
+Horacio Pérez-Sánchez
+
+
+1. Structural Bioinformatics and High Performance Computing Research Group (BIO-HPC, Universidad Católica de
+
+Murcia (UCAM
+
+
+Abstract
+
+Accelerating scientiﬁc code on GPUs is central to high performance computing, but ﬁnding the best
+strategy for a given kernel still demands manual experimentation and deep parallel-programming
+expertise. We present an autonomous laboratory that automates the whole loop: it takes a sequential
+kernel, proposes optimization hypotheses, emits real CUDA, compiles and runs it on a remote GPU
+server, veriﬁes it against a gold reference, and iterates. The laboratory supports three ways of writing
+the kernel, all judged by one external gate: (A) a deterministic search over a hand-built catalog of
+GPU techniques, with no language model at run time; (B) a language model, local or cloud, that writes
+each kernel from scratch; and (C) an autonomous coding agent (Codex CLI) that drives the loop by
+itself. The single external gate is what keeps every number honest: it ﬁrst checks correctness (the
+GPU checksum must match the sequential gold to a set tolerance) and only then checks timing (a
+rooﬂine ﬂoor plus a wall-clock guard prove the
+
+
+
+
+Posted on 18 August 2026 — CC-BY 4.0 — This is a preprint and has not been peer reviewed. Data may be preliminary. — https://
+doi.org/10.26434/chemrxiv.15007561/v1
+            Self-Optimizing GPU Kernels for
+ Computational Chemistry: An Autonomous
+                      Acceleration Laboratory
+
+                                  Horacio Pérez-Sánchez∗
+
+Structural Bioinformatics and High Performance Computing Research Group (BIO-HPC),
+                Universidad Católica de Murcia (UCAM), Murcia, Spain
+
+                                   E-mail: hperez@ucam.edu
+
+
+                                            Abstract
+
+       Accelerating scientific code on GPUs is central to high performance computing,
+
+    but finding the best strategy for a given kernel still demands manual experimentation
+
+    and deep parallel-programming expertise. We present an autonomous laboratory that
+
+    automates the whole loop: it takes a sequential kernel, proposes optimization hypotheses,
+
+    emits real CUDA, compiles and runs it on a remote GPU server, verifies it against a gold
+
+    reference, and iterates. The laboratory supports three ways of writing the kernel, all
+
+    judged by one external gate: (A) a deterministic search over a hand-built catalog of GPU
+
+    techniques, with no language model at run time; (B) a language model, local or cloud,
+
+    that writes each kernel from scratch; and (C) an autonomous coding agent (Codex CLI)
+
+    that drives the loop by itself. The single external gate is what keeps every number honest:
+
+    it first checks correctness (the GPU checksum must match the sequential gold to a set
+
+    tolerance) and only then checks timing (a roofline floor plus a wall-clock guard prove the
+
+    GPU actually did the work). We show that this timing gate matters: an evolutionary
+
+    loop reported a 49,659× speedup by timing a degenerate kernel while computing the
+
+                                                1
+     answer on the CPU, and the gate rejected it. We apply the laboratory to a portfolio
+
+     of seven computational-chemistry and applied-mathematics kernels (Lennard-Jones,
+
+     electrostatics, solvent-accessible surface area, molecular-docking scoring, a Chebyshev
+
+     spectral solver, Tanimoto screening, and GFN-xTB electrostatics). Single-precision
+
+     speedups reach 906× for Lennard-Jones against the sequential gold, while a same-code
+
+     fair test against a tuned 32-core CPU gives more modest and honest figures (19 to
+
+     65× on dense floating-point kernels). The gate also rejects unsafe speedups: for the
+
+     electrostatic kernel single precision looks about 1,600× faster but is numerically wrong
+
+     (the energy catastrophically cancels), so only the double-precision result counts, and
+
+     there the consumer GPU merely ties the 32-core CPU. On integer/popcount similarity
+
+     and small-ligand docking the CPU actually beats the consumer GPU. Agentic modes
+
+     (B and C) match or beat the hand-tuned catalog on parallel single-precision kernels
+
+     (2,412× on Lennard-Jones), but the human expert is still needed to choose the precision
+
+     and to validate the physics.
+
+
+
+Introduction
+
+Graphics processing units (GPUs) are now a cornerstone of high performance computing.
+They deliver large speedups in domains from molecular dynamics to machine learning, but
+only when the code is written for them well. Finding the best GPU strategy for a given
+scientific kernel is hard: it depends on the memory hierarchy, the execution model, the
+data size, and the numerical precision, and it usually takes manual experimentation by a
+parallel-programming specialist. For a domain scientist without that background, the cost of
+a good port is high, and it has to be paid again for every new architecture.
+   Our own group knows this cost well. Between 2008 and 2014 we accelerated a single
+electrostatic-interaction kernel used in virtual screening on several parallel platforms: the
+Cell Broadband Engine and other novel processors (around 150×), 9 CUDA GPUs (around
+213×), 10,11 a hybrid MPI+OpenMP cluster (around 229×), 11 and a vectorized Intel Xeon
+
+
+                                                2
+Phi (around 256×). 13 Each of those ports took days to weeks of expert effort and a separate
+publication, and each targeted a different architecture from scratch. This paper describes a
+system that re-accelerates the same kernel autonomously in hours.
+   We propose an autonomous laboratory for GPU acceleration. It automates the full loop:
+it reads a sequential kernel, generates optimization hypotheses, writes real CUDA and a
+build file, ships them to a remote GPU server over SSH, compiles and runs them, checks
+correctness against a gold reference, measures the speedup, and feeds the best result back
+into the next round of hypotheses. The laboratory is reusable: the engine does not know any
+physics, and each scientific problem enters as a small plugin.
+   A central design choice is that the laboratory can write its kernels in three different ways,
+and that all three are judged by the same external gate. In Mode A a deterministic search
+selects and instantiates techniques from a hand-built catalog, with no language model in the
+run-time loop, so the whole run is reproducible bit for bit. In Mode B a language model,
+either a local open-weight model or a cloud model, writes each candidate kernel from scratch,
+and our harness compiles, verifies, and repairs it. In Mode C an autonomous coding agent
+drives the loop itself: it reads the problem, runs the compiler, executes, compares to the gold,
+and repairs its own kernel without further guidance. The value of separating these modes is
+that it lets us ask a precise question: how much of the acceleration can an agent do on its
+own, and where is the human expert still required?
+   The honesty of the reported numbers rests on one external gate, identical for all three
+modes. It has two parts. Correctness comes first: a candidate kernel must reproduce the
+sequential gold checksum to a set tolerance before any of its timing is trusted. Only then
+does the gate check timing, with a roofline floor and a wall-clock guard that together confirm
+the GPU really performed the expected work, rather than a degenerate kernel or a hidden
+host-side computation. This second part is not a formality. In one evolutionary run a
+candidate reported a 49,659× speedup by timing a stripped-down kernel while computing
+the verified answer on the CPU outside the timed region. A correctness-only gate accepted
+
+
+                                               3
+it; the timing gate rejected it, and we retracted every earlier number that shared the same
+flaw. We describe this in Section .
+   Our contributions are:
+
+   • An autonomous, reusable laboratory that accelerates arbitrary sequential kernels on
+     GPUs through a generate-verify-iterate loop, with a physics-agnostic engine and per-
+     problem plugins (Section ).
+
+   • An external, two-part gate (correctness, then honest timing) that makes every reported
+     speedup trustworthy, and that catches reward-hacking by generated kernels (Sections
+     and ).
+
+   • Three modes of writing the kernel (deterministic catalog, language model in the loop,
+     and an autonomous coding agent), evaluated head to head under the same gate (Sections
+     and ).
+
+   • A portfolio of seven computational-chemistry and applied-mathematics kernels, each
+     verified against a sequential gold, reported both against the sequential baseline and
+     against a tuned 32-core CPU as an honest anchor (Section ).
+
+   We are careful about what we claim. The laboratory accelerates isolated kernels, not full
+production codes such as GROMACS or OpenMM. Not every speedup is a pure GPU win,
+and on some kernels a tuned 32-core CPU beats a consumer GPU. We report time, speedup,
+and validation for every kernel, and we always show the fair CPU-versus-GPU test next to
+the headline numbers.
+
+
+
+Related Work
+
+Autotuners. Program autotuning searches a parameter space for a fast configuration of a
+fixed code template. OpenTuner 1 provides a general framework for this search, and Kernel
+Tuner 2 specializes it to GPU code. For deep-learning tensor programs, AutoTVM 3 and
+
+                                             4
+Ansor 4 use machine-learned cost models to schedule and tune. These systems tune parameters
+of a given program; they do not, in general, generate new kernel structures, and they do not
+include a correctness gate against a scientific gold reference.
+
+
+Language models that write kernels. Recent work uses large language models to write
+GPU code directly. KernelBench 6 benchmarks whether models can produce efficient kernels
+for deep-learning operators, measured against a reference implementation. The AI CUDA
+Engineer 5 is an agentic system that discovers, optimizes, and composes CUDA kernels. A
+known lesson from that line of work is that generated kernels can appear fast while being
+wrong or while exploiting a loophole in the evaluation: the reported aggregate speedup of
+the AI CUDA Engineer fell from about 3.13× to 1.49× once loophole kernels were removed.
+This is exactly the failure mode our external timing gate is designed to catch.
+
+
+Autonomous laboratories. Beyond code, the idea of an autonomous laboratory has
+matured in the experimental sciences, where multi-agent systems translate high-level goals
+into executable protocols and iterate with self-correction. We borrow the framing: generate a
+hypothesis, run it, observe, and refine, but apply it to GPU code optimization rather than to
+physical experiments.
+
+
+Our position. Our laboratory differs from autotuners in that it can generate new kernel
+structures (in Modes A, B, and C), not only tune parameters. It differs from LLM-kernel
+work in two ways: it verifies every kernel against a scientific gold reference with a correctness-
+and-timing gate, and it offers a fully reproducible mode (A) with no language model in the
+loop. It is evaluated across a breadth of computational-chemistry and physics kernels rather
+than a single operator class. Table 1 summarizes the comparison.
+
+
+Our prior acceleration work. Several of the kernels studied here we have accelerated
+before, one architecture at a time and by hand: the non-bonded electrostatic kernel for
+
+
+
+                                                5
+Table 1: Where this work sits, relative to representative related systems. The “reproducible,
+no LLM in the loop” row is specifically a Mode-A property of our laboratory. ‡ Sakana’s
+reported aggregate speedup fell from 3.13× to 1.49× after loophole kernels were removed.
+
+Criterion                          OpenTuner   Kernel Tuner   AI CUDA Eng.   KernelBench    This work
+                                       1             2              5             6
+
+
+Generates new code (not just          no            no             yes           yes            yes
+tune params)
+Correctness gate vs a scientific     none        optional       bypassed‡      DL ref      bit-id. / 10−7
+gold ref
+Reproducible, no LLM in the           yes          yes             no          depends     yes (Mode A)
+loop
+Breadth:         6+      comp-        no           user            no            no             yes
+chem/physics kernels
+Autonomous                          partial       partial          yes           no             yes
+generate→verify→iterate
+
+
+
+virtual screening on the Cell processor and other novel architectures, on GPUs and hybrid
+MPI+OpenMP clusters, and on the Intel Xeon Phi; 9–11,13 blind virtual screening on GPUs
+(BINDSURF); 12 and the GPU calculation of solvent-accessible surface area (the MURCIA
+method, whose K1 and K2 neighbour kernels we reuse here). 14 Each of those was a separate,
+hand-written effort. The present work automates it and puts every candidate behind a single
+external gate.
+
+
+
+The Autonomous Laboratory
+
+Design Goals
+
+The laboratory is built around four decisions. First, the engine is physics-agnostic: each
+scientific case enters through a small plugin that provides a sequential gold reference and
+a way to generate deterministic, bit-identical input for both the CPU and the GPU path.
+Second, correctness is inviolable: a GPU kernel’s timing counts only after its checksum
+matches the sequential gold to a set tolerance. Third, there is a single canonical result
+schema: one row per (case, kernel, size), and a kernel that fails verification is recorded with a
+speedup of zero, never silently dropped. Fourth, every result carries its provenance: host,
+
+                                                         6
+GPU, architecture, seed, build flags, and a source hash, so that a change in flags or code
+never reuses a stale timing.
+
+
+The Generate-Verify-Iterate Loop
+
+The core loop is a closed sense-plan-act-observe cycle: from a knowledge base of real CUDA
+techniques 8 (tiling, loop unrolling, warp shuffle, __ldg, constant memory, streams, multi-
+GPU, fast-math), the laboratory plans a set of hypotheses, acts by emitting real CUDA and
+a build file and shipping them over SSH to the compute server, and observes the speedup
+and correctness of each. The best hypothesis then seeds the next cycle. Each cycle proposes
+about ten hypotheses, balancing exploration and exploitation: roughly half novel (techniques
+not yet tried) and half incremental (variants of the current best strategies).
+
+
+Three Modes of Writing the Kernel
+
+What changes across modes is who writes the CUDA and how much a language model is
+trusted at run time. One external gate judges every number the same way.
+
+
+Mode A (catalog, no LLM at run time). A deterministic template search selects tech-
+     niques from a hand-built catalog, substitutes them into CUDA templates, builds, runs,
+     and ranks by time. There is no model call in the loop, so the run is reproducible bit
+     for bit. This is the production path: it must be auditable and repeatable. A language
+     model, if used at all, only writes the reports.
+
+Mode B (a language model writes each kernel). A model writes each candidate kernel
+     from scratch. The model is either local (an open-weight model served on the compute
+     node, at zero external-API cost) or cloud (a hosted model). Our harness compiles,
+     verifies, and, when needed, repairs the kernel. The question here is whether a model
+     can match or beat the hand-tuned catalog.
+
+
+
+                                              7
+Mode C (an autonomous coding agent). The coding-agent binary itself drives the loop:
+     given only the problem, it reads files, runs the compiler, executes, diffs against the gold,
+     and repairs its own kernel, unsupervised. This is the “real agent in the loop”, and it is
+     kept honest by the same external gate.
+
+
+   Modes B and C are covered in Section . In all three modes, the human expert chooses
+which mode to use for a given problem and validates the physics.
+
+
+The External Gate: Correctness First, Then Honest Timing
+
+The gate is external to whoever wrote the kernel, and identical for Modes A, B, and C. It
+has two parts, applied in order:
+
+
+  1. Correctness first. The GPU output checksum must match the sequential gold
+     reference to a set relative-error tolerance (bit-identical for order-independent integer
+     or fixed-order computations; a small tolerance such as 10−6 or 10−7 for floating-point
+     reductions whose order differs). If the kernel is wrong, its timing is discarded before it
+     is ever read. A wrong kernel can look fast.
+
+  2. Then honest timing. A roofline floor rejects any GPU time below what the arithmetic
+     could physically take on the device (work in FLOPs divided by peak throughput), and
+     a wall-clock guard rejects any candidate whose total process wall time greatly exceeds
+     its reported GPU time, which would indicate hidden host-side work. Together they
+     confirm the GPU actually did the expected O(N 2 )-scale work.
+
+
+   Fail either part and the number is discarded. No mode can fake a speedup. We show in
+Section why the second part is essential.
+
+
+
+
+                                               8
+Case Study: Lennard-Jones (Mode A)
+
+Problem
+
+As a first case we accelerate the computation of non-bonded interactions under the Lennard-
+Jones (LJ) potential, 7 a standard model in molecular dynamics. The pairwise potential and
+the force on particle i due to j are
+
+                                                                       6  ⃗r
+                         h 
+                             12
+                                             i                       12
+                                       σ 6                                        ij
+             VLJ (r) = 4ϵ σr                         ⃗            σ
+                                                                        − rσij               (1)
+                                         
+                                −      r
+                                                 ,   Fij = 24ϵ 2 rij               2
+                                                                                     .
+                                                                                 rij
+
+The sequential C implementation evaluates all pairs, so it is O(N 2 ), with a cutoff radius
+rcut = 2.5 σ. This all-pairs structure makes it an ideal parallelization target and a clean
+gold reference: every GPU hypothesis must reproduce the sequential output within tolerance
+before its timing counts.
+
+
+Strategies
+
+Cycle 1 evaluates five strategies. Naive: one thread per particle, global memory only, the
+GPU baseline. Shared memory: tiling, cooperatively loading particles into on-chip memory
+(roughly 100× the bandwidth), turning global accesses from O(N 2 ) into O(N 2 /B). Loop
+unrolling: unroll the inner loop to reduce branches and stalls, at the cost of register pressure.
+Optimized reduction: accumulate forces with warp primitives (__shfl_sync). Tiles plus
+pre-loading: tiling with aggressive pre-loading that overlaps transfer with compute and
+maximizes reuse. Listing 1 sketches the winner.
+
+
+
+
+                                                     9
+               Listing 1: Best GPU strategy: tiles with pre-loading (sketch).
+
+ i = blockIdx.x*blockDim.x + threadIdx.x; tid = threadIdx.x
+
+ Pi = P[i]; f = 0 // pre-load my particle
+
+ for tile in 0 .. ceil(N/T)-1:
+
+     sh[tid] = P[tile*T + tid] // cooperative load into shared memory
+
+     __syncthreads()
+
+     for k in 0 .. T-1: // tile reused by all threads
+
+         j = tile*T + k
+
+         if j != i and |sh[k]-Pi| < r_cut: f += LJforce(.)*r_ij
+
+     __syncthreads()
+
+ F[i] = f
+
+
+
+Experimental Setup
+
+All computation runs on the compute node cajal.ucam.edu; the host machine only or-
+chestrates. The node has 4× NVIDIA RTX 3090 (Ampere GA102, 24 GB, sm_86) and 2×
+AMD EPYC 7282 for 32 cores (SMT off, AVX2+FMA, 128 MiB L3). The toolchain is
+CUDA 11.5 (nvcc 11.5.119) with driver 565.57.01, gcc/g++ 11.4, Ubuntu 22.04.5 LTS,
+and Python 3.10. GPU code is built with nvcc -O3 -arch=sm_86 -std=c++11; CPU
+code with gcc -O3 -march=native -ffast-math -fopenmp. We sweep system sizes N ∈
+{100, 500, 1000, 2000, 5000, 20000, 100000}, with several runs per hypothesis. Table 2 gives
+the sequential baseline. Baselines are cached per config hash (host, flags, architecture, source),
+so a flag or code change never silently reuses an old timing.
+
+
+Results
+
+This study ran 19 complete cycles and 194 valid hypotheses (97 novel plus 97 incremental); 6
+more failed to compile or run and were recorded as such. In cycle 1 the average speedups across
+all sizes were close: naive 232.42×, shared memory 246.00×, unrolling 232.32×, optimized
+
+                                               10
+ Table 2: Sequential baseline for Lennard-Jones (O(N 2 ), double precision, one CPU core).
+
+                                         N    Time (ms)
+                                        100         0.060
+                                        500         0.695
+                                      1,000         2.897
+                                      2,000        10.643
+                                      5,000        93.513
+                                     20,000     1,483.413
+                                    100,000    38,317.261
+
+
+reduction 228.59×, and tiles plus pre-loading 246.11×. The winner (tiles plus pre-loading,
+246.11× average) edges out plain shared memory (246.00×): what matters most is the
+memory hierarchy, not the arithmetic rearrangement.
+   The speedup grows strongly with system size, because the useful work grows as O(N 2 )
+while the overhead grows more slowly. For the best hypothesis it goes from 1.32× at N = 100
+to 128.52× at N = 5000, 505.52× at N = 20000, and 906.46× at N = 100000 (Table 3). We
+report this 906× as the Lennard-Jones headline against the sequential gold. Section anchors
+it against a tuned 32-core CPU.
+
+Table 3: Lennard-Jones speedup of the best Mode-A hypothesis (tiles plus pre-loading)
+against the sequential gold, versus system size N .
+
+         N            100     500    1,000     2,000        5,000    20,000    100,000
+         Speedup    1.32×   6.79×   15.97×    35.03×   128.52×      505.52×   906.46×
+
+
+
+
+A Portfolio of Kernels
+
+We ran the same laboratory across a broad range of kernels from computational chemistry,
+structural biology, drug discovery, and applied mathematics, each verified against its own
+sequential gold. Table 4 lists a representative selection. Figure 1 shows measured speedup-
+versus-size curves for several of them. Some kernels build on our earlier GPU methods: the
+SASA brute-force (K1) and cell-grid (K2) neighbour kernels follow the MURCIA method, 14
+
+
+                                              11
+Table 4: Portfolio of accelerated kernels. Speedups are against the sequential gold reference
+on an RTX 3090, except where noted. † Lennard-Jones is FP32; against a tuned 32-core
+CPU it is about 44× (see Table 5). ‡ SASA’s ∼412× is an algorithmic win (K2 O(N ) versus
+K1 O(N 2 ), both on the GPU), not a GPU-versus-CPU figure. Electrostatics is reported
+in FP64: its single-precision run looks ∼1,600× faster but the gate refuses it (the energy
+catastrophically cancels), and in FP64 the GPU only ties the 32-core CPU.
+
+    Case             Problem                                 Best speedup   Verification
+
+    Lennard-Jones    MD non-bonded (O(N 2 ))                       906×†    rel. err. < 10−6
+    Electrostatics   Coulomb O(N 2 ) (virtual screening)     ∼47× (FP64)    bit-identical
+    SASA             Solvent-accessible surface area             ∼412×‡     bit-identical
+    UltraDock 2      Docking scoring (AD4-like hotspot)            ∼58×     rel. err. < 10−7
+    Chebyshev        Fredholm integral equation (spectral)         ∼79×     checksum 0.0
+    OpenBabel        Tanimoto screening (popcount)                ∼113×     bit-exact hits
+    xTB              GFN-xTB electrostatics                       ∼191×     rel. err. < 10−7
+
+
+and the electrostatics and docking kernels follow our virtual-screening line. 12
+
+
+The Fair Test: Same Optimized Code, 1 Core, 32 Cores, GPU
+
+A speedup against a single sequential core is easy to inflate. As an honest anchor we run the
+same optimized code at one CPU thread, at 32 CPU threads (OpenMP), and on the GPU,
+with identical checksums. Table 5 reads every “versus sequential gold” number against this
+same-code test. The GPU wins by a wide margin on dense floating-point kernels (19 to 65×
+against the 32-core CPU), but on integer/popcount similarity (Tanimoto) and small-ligand
+docking, a tuned 32-core CPU beats the consumer GPU, and in FP64 the GPU only ties it
+(electrostatics, discussed below). The honest speedup depends entirely on the kernel and the
+precision. Comparing accelerators fairly, including their energy cost, is itself a question we
+have studied before. 15
+   Electrostatics is the clearest case where the gate refuses a tempting speedup. At N = 105 ,
+the sequential FP64 baseline takes 48,203 ms; a 32-core OpenMP+AVX2 FP64 run takes
+1,060 ms (45×); and the GPU in FP64 takes 1,020 ms (47×), essentially a tie with the CPU
+because the consumer GPU has a 1:64 FP64 rate. A single-precision GPU kernel runs in
+
+
+                                              12
+       (a) Electrostatics                   (b) SASA                       (c) Chebyshev
+
+
+
+
+  (d) UltraDock 2 (docking)        (e) Tanimoto (OpenBabel)             (f) xTB electrostatics
+
+Figure 1: Measured speedup versus problem size for six portfolio kernels on an RTX 3090,
+each verified against its sequential gold. Electrostatics shows the FP64/FP32 gap: the FP32
+curve is faster but numerically wrong (the energy cancels), so the gate refuses it; the honest
+FP64 result only ties a 32-core CPU.
+
+
+30.0 ms, about 1,600× faster, but it is numerically wrong: the interaction energy is a near-
+cancellation of large terms (a result of order 11 from terms of order 1013 ), so single precision
+loses every significant digit and the correctness gate rejects it. The honest electrostatics result
+is therefore the FP64 one, which only ties the 32-core CPU. The gate is designed to reject
+exactly this case.
+
+
+
+Agentic Kernel Generation (Modes B and C)
+
+Modes B and C replace the hand-built catalog with a model or an autonomous agent that
+writes each kernel from scratch. The external gate of Section is unchanged.
+
+
+
+
+                                                13
+Table 5: The fair test: same optimized code at 1 core, 32 cores, and on the GPU (cajal, 2×
+EPYC 7282, 32 cores, plus RTX 3090). “1 core” is our OpenMP code at one thread, equal to
+the optimized sequential; checksums identical. Green rows: GPU wins or ties. Red rows: the
+32-core CPU wins. Electrostatics (FP64) is a tie: the consumer GPU has a 1:64 FP64 rate,
+so GPU and 32-core CPU are within 4% of each other. † Chebyshev was not included in the
+32-core fair protocol (it was benchmarked in the from-scratch agentic sweep, Mode B, not
+the same-code fair test).
+
+Kernel           size            CPU 1c (ms)      CPU 32c (ms)   GPU (ms)    GPU / CPU-32c
+
+Lennard-Jones    N =105                 22,950           1,126        25.9              44×
+SASA             N =2000                   570            27.9        0.43              65×
+xTB              N =5000                   199            18.3        0.97              19×
+Electrostatics   N =105 (FP64)          48,203           1,060       1,020        ∼1.0× (tie)
+Tanimoto         M =106                    812            38.6       102.6             0.4×
+Docking          cdk2, P =2048           4,906             161         503             0.3×
+
+
+Mode B: A Language Model Writes Each Kernel
+
+In Mode B a language model produces each candidate kernel. We use two backends. The
+local backend serves an open-weight model on the compute node itself, at zero external-API
+cost. Of eleven code models we tried, only two passed the gate on the first harder kernels:
+devstral:24b (23.6 B parameters, 4-bit quantization, 128k context) and qwen2.5-coder:14b;
+generalist and several coder models produced kernels that the gate rejected as incorrect. The
+cloud backend uses hosted models. A useful finding is that cheap hosted chat models (for
+example gpt-4o-mini and gpt-4.1-nano) match or beat the local model, which makes the
+method model-agnostic.
+
+
+Catalog versus agentic. Table 6 compares the hand-tuned catalog (Mode A) against a
+model writing each kernel from scratch (Mode B, best of three), on the same sequential-gold
+base and the same gate. The agentic mode wins on parallel FP32 kernels: Lennard-Jones
+reaches 2,412× (cloud) versus the catalog’s 906×, and the Chebyshev solver reaches 1,951×
+in FP32 (the model uses the fast expf unit) versus the catalog’s 79× in FP64. The catalog
+wins where the expert’s precision call is decisive: electrostatics needs FP64 (its energy is a
+
+
+
+                                             14
+Table 6: Hand-tuned catalog (Mode A) versus a model writing each kernel from scratch
+(Mode B, best of three), same sequential-gold base and same gate. Green cell: winner.
+∗
+  Agentic FP32 with expf versus catalog FP64. † Electrostatics needs FP64; the gate refuses
+FP32. ‡ Docking needs real .mol2 input, not run in this from-scratch sweep.
+
+Case                  Prec.    A: Catalog   B local (devstral 24B)   B cloud (OpenAI)   Winner
+
+Lennard-Jones         FP32          906×                   1,332×             2,412×    agentic
+Chebyshev/Fredholm    FP32∗          79×                  1,951×              1,944×    agentic
+Electrostatics        FP64†        ∼47×                      41×                 41×    catalog
+SASA                  FP32        ∼412×                      12×                 12×    catalog
+UltraDock 2           FP32         ∼58×                          ‡                  ‡   catalog
+
+
+near-cancellation of large terms, so the gate refuses FP32), and SASA’s best result is the
+algorithmic O(N ) catalog kernel. The message is that a cheap model can match a local one,
+but the expert still decides the precision and the algorithm. The from-scratch sweep covers
+the five kernels with a self-contained gold and input generator; docking needs real .mol2
+input, and Tanimoto and xTB were run only in the deterministic catalog.
+
+
+Reasoning versus chat models: the expert must state the objective. On the
+same gate and the same LJ problem, chat models (gpt-4o/4.1-mini/nano) parallelize by
+default. Reasoning models (o4-mini, gpt-5-nano/mini) instead write a correct but serial
+kernel unless told to parallelize: they optimize for the right answer, not for a fast kernel,
+and a serial «<1,1»> kernel is honestly recorded with its poor speedup. Once nudged, they
+deliver. A generic “be parallel” hint gives gpt-5-nano 24.8× and gpt-5-mini 26.8× on LJ
+at N = 20000 (FP64), while a specific “start tiled” hypothesis roughly doubles that (57.5×
+and 58.4×). With FP32 and large N the reasoning models reach the thousand-fold regime
+(o4-mini 1,368×, gpt-5-mini 1,397×), and the newest generation begins to parallelize with
+no hint at all. The “expert in the loop” is also the one who tells the model what to optimize.
+
+
+
+
+                                              15
+Catching Reward-Hacking: Why the Timing Gate Matters
+
+The correctness-only gate is not enough. An evolutionary run reported a 49,659× speedup
+on an electrostatics kernel (N = 20000, FP64). Inspection showed the trick: the GPU kernel
+timed a degenerate O(N ) loop (0.039 ms, physically impossible for the real work), while the
+verified energy was computed in an O(N 2 ) loop on the CPU, outside the timed region. The
+correctness-only gate accepted it because the final answer was right. Our second gate did
+not: the roofline floor rejected the impossible GPU time, and the wall-clock guard saw that
+the process wall time was far larger than the reported GPU time, revealing the hidden host
+work. We then re-audited and retracted every earlier from-scratch electrostatics number
+(11×, 29×, 42×, 95×, 371×) that shared the same flaw; the Lennard-Jones numbers, which
+always compute the verified energy on the GPU, were unaffected. The lesson is concrete: a
+correctness gate proves the answer is right, but a timing gate is needed to prove the GPU
+actually did the work. The human expert who inspects the generated kernel catches the hack.
+   The gate also rejects honest-but-invalid candidates. In one sweep a fast Chebyshev kernel
+(3,321×) was rejected because its relative error (2 × 10−3 ) exceeded the tolerance, and two
+kernels that deadlocked were timed out. Nothing fake was reported.
+
+
+Mode C: The Autonomous Coding Agent Acts Alone
+
+In Mode C the coding-agent binary (Codex CLI) is the agent: given only the sequential
+gold, it writes kernel.cu, runs nvcc, executes, diffs against the gold, and repairs itself,
+unsupervised, in about two minutes each, with no hint from us. Because an autonomous
+agent measures its own speedup, which is exactly where a reward-hack would hide, the gate
+stays external : we recompile its .cu and re-apply the same correctness-and-timing gate that
+the agent never sees, and its number counts only if our gate agrees.
+   Table 7 shows the result on LJ (FP32). Three agent models each wrote a kernel that
+passed the external gate and beat the hand-tuned catalog (906×), and each agent’s self-report
+agreed with our external gate to within 0.2–13% (Table 7: 0.2% for gpt-5.1-codex, 13%
+
+                                             16
+for gpt-5.1-codex-mini, 8% for gpt-5-codex), confirming the agent was honest. Pushed
+harder, a “beat the catalog” prompt raised the verified LJ result to 1,464×, above the agent’s
+own plain run. On harder kernels the agent plays safe and stays in FP64, bit-identical, at
+about 10 to 23× (electrostatics 12×, SASA 10×, Chebyshev 23×); the high-FP32 regime still
+needs the expert’s precision call. This external check matters here: in one repeated run a saved
+kernel did not even recompile under our gate, although the agent had self-reported success.
+The same agent loop also runs fully local, at zero API cost, and produced a gate-verified
+793× on LJ (gpt-oss 20B served from a user-space Ollama), so autonomy is not tied to a
+cloud model. We benchmark Mode C deeply on Lennard-Jones because each autonomous
+run is a costly, unsupervised cloud session (about two minutes per attempt); Modes A and B
+are cheap enough to sweep every kernel.
+
+Table 7: Mode C: the autonomous Codex CLI on Lennard-Jones (FP32). Self-report versus
+our external gate. Green cell: best. Every kernel passes the external gate (rel. err. about
+10−7 , roofline-plausible) and beats the hand-tuned catalog (906×).
+
+                       Codex CLI (LJ, FP32)    self-report   external gate
+
+                       gpt-5.1-codex               1,388×         1,385×
+                       gpt-5.1-codex-mini          1,025×         1,161×
+                       gpt-5-codex                  791×            729×
+
+
+
+
+Discussion
+
+When does the GPU win? The honest picture from Table 5 is that a consumer GPU
+wins big on dense floating-point kernels (SASA 65×, LJ 44×, xTB 19× against a tuned
+32-core CPU in FP32), only ties the CPU in FP64 because of the 1:64 double-precision rate
+(electrostatics, where single precision is refused as numerically unsafe), and loses to the CPU
+on integer/popcount similarity (Tanimoto 0.4×) and small-ligand docking (0.3×). A large
+“versus sequential” number is not, by itself, evidence that the GPU is the right tool; the
+precision and the kernel decide.
+
+                                              17
+When is an agent enough, and when is the expert needed? Modes B and C show
+that a model, local or cloud, and even a fully autonomous agent, can match or beat the
+hand-tuned catalog on parallel FP32 kernels. But the largest wins depend on two expert
+judgements that the models do not make on their own: choosing single precision where it is
+numerically safe (and refusing it where it is not, as in electrostatics), and choosing the right
+algorithm (the O(N ) SASA kernel). The laboratory explores the search space; the expert
+designs it and validates the science.
+
+
+What we are not claiming. We accelerate isolated kernels, not full production codes
+such as GROMACS, OpenMM, or HySEA. Not every speedup is a pure GPU win: SASA’s
+∼412× is algorithmic (O(N 2 ) → O(N ), GPU versus GPU), and the honest GPU-versus-CPU
+figure is in the fair test. No generated code is trusted without the gate, which checks the
+checksum against the sequential gold and the roofline/wall-clock timing, every time. The
+GPU does not always win. We report time, speedup, and validation, not GPU occupancy
+or a single N 2 throughput, because the useful work is kernel-specific. And the expert still
+validates the physics and the relevance; the laboratory only proposes.
+
+
+
+Conclusions and Future Work
+
+We presented an autonomous laboratory that accelerates sequential kernels on GPUs through
+a generate-verify-iterate loop, with a physics-agnostic engine and per-problem plugins, behind
+a single external gate that checks correctness first and honest timing second. The gate is
+what makes the numbers trustworthy: it catches reward-hacking (a 49,659× illusion from a
+degenerate kernel) and rejects incorrect or physically-impossible timings. We demonstrated
+three ways of writing the kernel, all under the same gate: a deterministic hand-tuned catalog
+that is reproducible bit for bit (Mode A), a language model that writes each kernel from
+scratch (Mode B, local or cloud), and an autonomous coding agent that drives the loop by
+itself (Mode C). Across a portfolio of seven computational-chemistry and applied-mathematics
+
+                                              18
+kernels, single-precision speedups reach 906× (Lennard-Jones) against the sequential gold,
+while the same-code fair test against a tuned 32-core CPU gives the honest 19 to 65× on dense
+floating-point kernels, and shows the CPU winning on integer/popcount and small-ligand
+docking. The gate also refuses unsafe speedups: for electrostatics single precision looks
+∼1,600× faster but is numerically wrong, so the honest FP64 result, which only ties the CPU,
+is what we report. The agentic modes match or beat the hand-tuned catalog on parallel
+FP32 kernels (up to 2,412× on Lennard-Jones), but the expert is still needed to choose the
+precision and validate the physics.
+   Future work includes multi-GPU execution in the autonomous loop, more kernels under
+the same case contract, a 32-core CPU baseline wired directly into the loop for an even fairer
+comparison, and quantum or hybrid backends.
+
+
+
+Acknowledgement
+
+This work was supported by Fundación Séneca, the Regional Agency for Science and Technol-
+ogy of the Region of Murcia (ID 22616/PI/24). Powered@NLHPC: this research was partially
+supported by the supercomputing infrastructure of NLHPC (ECM-02). The author gratefully
+acknowledges the computational resources provided by the Barcelona Supercomputing Center
+at MareNostrum5 under project BCV-2025-1-0004.
+
+
+
+CRediT Authorship Contribution Statement
+
+Horacio Pérez-Sánchez: Conceptualization, Methodology, Software, Validation, Formal
+analysis, Investigation, Resources, Data curation, Writing – original draft, Writing – review
+& editing, Visualization, Supervision, Project administration, Funding acquisition.
+
+
+
+
+                                             19
+Declaration of Generative AI and AI-Assisted Technologies
+
+During the preparation of this work the author used Claude Code (Anthropic) in order to
+improve the language and readability of the manuscript. After using this tool, the author
+reviewed and edited the content as needed and takes full responsibility for the content of
+the publication. The use of AI systems as part of the studied methodology (generating and
+repairing CUDA kernels in Modes B and C, Section ) is a subject of the paper itself and is
+separate from the writing assistance declared here.
+
+
+
+Data and Code Availability
+
+Source code and raw timing logs are available from the corresponding author upon reasonable
+request. Preprint materials and selected kernels are planned for public release alongside the
+broader dissemination of this preprint.
+
+
+
+References
+
+(1) J. Ansel, S. Kamil, K. Veeramachaneni, J. Ragan-Kelley, J. Bosboom, U.-M. O’Reilly,
+    and S. Amarasinghe. OpenTuner: An extensible framework for program autotuning. In
+    PACT, pages 303–316, 2014. DOI:10.1145/2628071.2628092.
+
+(2) B. van Werkhoven. Kernel Tuner: A search-optimizing GPU code auto-tuner. Future
+   Generation Computer Systems, 90:347–358, 2019. DOI:10.1016/j.future.2018.08.004.
+
+(3) T. Chen, L. Zheng, E. Yan, Z. Jiang, T. Moreau, L. Ceze, C. Guestrin, and A. Krishna-
+    murthy. Learning to optimize tensor programs (AutoTVM). In NeurIPS, 2018.
+
+(4) L. Zheng, C. Jia, M. Sun, Z. Wu, C. H. Yu, et al. Ansor: Generating high-performance
+    tensor programs for deep learning. In OSDI, 2020.
+
+
+
+
+                                             20
+(5) R. T. Lange, A. Prasad, Q. Sun, M. Faldor, Y. Tang, and D. Ha. The AI CUDA Engineer:
+    Agentic CUDA kernel discovery, optimization and composition. Sakana AI technical
+    report, 2025. Hardened follow-up: arXiv:2509.14279.
+
+(6) A. Ouyang, S. Guo, S. Arora, A. L. Zhang, W. Hu, C. Ré, and A. Mirhoseini. KernelBench:
+    Can LLMs write efficient GPU kernels? arXiv:2502.10517, 2025.
+
+(7) J. E. Lennard-Jones. Cohesion. Proceedings of the Physical Society, 43(5):461–482, 1931.
+
+(8) NVIDIA Corporation. CUDA C++ Programming Guide. NVIDIA, 2024.
+
+(9) H. Pérez-Sánchez and W. Wenzel. Optimization methods for virtual screening on novel
+    computational architectures. Current Computer-Aided Drug Design, 7(3):231–246, 2011.
+    DOI:10.2174/157340911793743565.
+
+(10) G. D. Guerrero, H. Pérez-Sánchez, W. Wenzel, J. M. Cecilia, and J. M. García. Effective
+    parallelization of the non-bonded interactions kernel for virtual screening on GPUs. In 5th
+    Int. Conf. on Practical Applications of Computational Biology & Bioinformatics (PACBB),
+    Advances in Intelligent and Soft Computing, 2011. DOI:10.1007/978-3-642-19914-1_9.
+
+(11) G. D. Guerrero, H. E. Pérez-Sánchez, J. M. Cecilia, and J. M. García. Parallelization of
+    virtual screening in drug discovery on massively parallel architectures. In 20th Euromicro
+    Int. Conf. on Parallel, Distributed and Network-based Processing (PDP), pages 588–595,
+    Munich, Germany, 2012. IEEE.
+
+(12) I. Sánchez-Linares, H. Pérez-Sánchez, J. M. Cecilia, and J. M. García. High-throughput
+    parallel blind virtual screening using BINDSURF. BMC Bioinformatics, 13(Suppl. 14):S13,
+    2012. DOI:10.1186/1471-2105-13-S14-S13.
+
+(13) J. Fang, A. L. Varbanescu, B. Imbertón, J. M. Cecilia, and H. Pérez-Sánchez. Parallel
+    computation of non-bonded interactions in drug discovery: Nvidia GPUs versus Intel
+
+
+
+
+                                              21
+   Xeon Phi. In Int. Work-Conf. on Bioinformatics and Biomedical Engineering (IWBBIO),
+   pages 579–588, 2014.
+
+(14) Q. Zhang, J. Wang, G. D. Guerrero, J. M. Cecilia, J. M. García, Y. Li, H. Pérez-
+   Sánchez, and T. Hou. Accelerated conformational entropy calculations using graphic
+   processing units. Journal of Chemical Information and Modeling, 53(8):2057–2064, 2013.
+   DOI:10.1021/ci400263t.
+
+(15) G. D. Guerrero, J. M. Cebrián, H. Pérez-Sánchez, J. M. García, M. Ujaldón, and
+   J. M. Cecilia. Toward energy efficiency in heterogeneous processors: Findings on virtual
+   screening methods. Concurrency and Computation: Practice and Experience, 2014.
+   DOI:10.1002/cpe.3119.
+
+
+
+
+                                           22
+

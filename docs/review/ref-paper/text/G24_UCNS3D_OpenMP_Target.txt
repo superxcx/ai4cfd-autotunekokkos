@@ -1,0 +1,1161 @@
+                               Towards Heterogeneous Exascale CFD with a Single Fortran Code Base: OpenMP Target
+                                           Acceleration of the High-Order Unstructured Solver UCNS3D
+
+                                                                         Panagiotis Tsoutsanisa,∗, Michał Umińskia , Christopher Dayb , David Hentyb
+                                                                   a Faculty of Engineering and Applied Sciences, Cranfield University, Cranfield MK43 0AL, United Kingdom
+                                                                        b EPCC, The University of Edinburgh, King’s Buildings, Edinburgh EH9 3FD, United Kingdom
+
+
+
+
+                         Abstract
+arXiv:2609.07387v1 [math-ph] 7 Sep 2026
+
+
+
+
+                          Heterogeneous exascale systems are reshaping computational fluid dynamics, but many mature high-order solvers cannot be rewritten
+                          for accelerators without fragmenting their code base, weakening reproducibility, or losing decades of numerical development. This
+                          paper presents a single-source OpenMP target modernisation of UCNS3D, a production high-order unstructured finite-volume solver
+                          for compressible flows. The work demonstrates that a complex scientific CFD code can be transformed into a common CPU/GPU
+                          implementation while preserving its numerical formulation, Fortran code base, and established production workflows.
+                              The contribution is an end-to-end solver acceleration rather than a kernel-level port. The complete explicit time-advancement
+                          path is made device capable, including high-order reconstruction, gradient evaluation, inviscid and viscous flux integration, boundary
+                          treatment, halo exchange, and solution update. The implementation combines persistent OpenMP target data regions, a flat-array
+                          run-time layout, compile-time sizing of order-dependent temporary storage, explicit Fortran local algebra, target-callable routine
+                          restructuring, and GPU-aware MPI communication from device-resident buffers. These design choices address the core difficulty of
+                          high-order unstructured CFD on accelerators: irregular indirect stencils, medium arithmetic intensity, complex Fortran data structures,
+                          and large temporary storage requirements rather than dense linear-algebra workloads.
+                              The accelerated solver is verified using the compressible Taylor–Green vortex, where CPU and GPU dissipation histories agree
+                          to machine precision on LUMI and remain consistent with published reference data. A single-node P2 Taylor–Green vortex run on
+                          the ARCHER2 GPU development platform gives the same machine-precision agreement and provides an independent portability
+                          check. Because the dominant irregular kernels do not expose the regularity required to approach hardware peaks, production
+                          performance is assessed end-to-end on fully populated CPU and GPU nodes using the Taylor–Green vortex, LM1021 sonic-boom,
+                          and NASA high-lift CRM benchmarks. Relative to the previous production CPU implementation, the refactored single-source CPU
+                          path is (1.27 − 1.67×) faster, while OpenMP target offload delivers same-node speed-ups of (2.71 − 4.05×) and retains (84-101%)
+                          strong-scaling efficiency across the benchmark set. These results provide rigorous evidence that standards-based OpenMP can deliver
+                          portable, production-scale acceleration for mature high-order CFD solvers without sacrificing numerical fidelity, CPU performance,
+                          or long-term software sustainability.
+                         Keywords: High-order methods, Computational fluid dynamics, Fortran, OpenMP target offload, Heterogeneous computing,
+                         Exascale, UCNS3D
+
+
+                          1. Introduction                                                                                of reconstruction, quadrature, and nonlinear limiting can domi-
+                                                                                                                         nate the run time, especially in three-dimensional simulations
+                              High-order computational fluid dynamics (CFD) methods                                      with mixed-element unstructured meshes.
+                          are attractive for transitional, vortical, aeroacoustic, and shock-                                 The hardware landscape on which such solvers must operate
+                          turbulence dominated flows because they can deliver low numer-                                 has changed rapidly. Large CPU-only machines remain essen-
+                          ical dissipation and high spectral resolution on comparatively                                 tial for production CFD, as exemplified by ARCHER2 [1], but
+                          coarse meshes. These benefits are particularly important for                                   leadership-class systems increasingly combine many-core CPUs
+                          unstructured-mesh solvers, where complex engineering geome-                                    with GPUs or other accelerators. This shift is visible in European
+                          tries must be represented without sacrificing accuracy in the                                  systems such as LUMI [2], JUPITER [3, 4], and HUNTER [5],
+                          resolved flow field. At the same time, high-order discretisations                              and it is expected to intensify as future heterogeneous exascale
+                          place substantial pressure on memory bandwidth, cache locality,                                platforms are deployed. For research CFD codes, the central
+                          communication patterns, and floating-point throughput. The cost                                challenge is therefore not only to accelerate individual kernels,
+                                                                                                                         but to do so while preserving the scientific integrity, readability,
+                                          ∗ Corresponding author
+                                                                                                                         and maintainability of the original solver.
+                             Email addresses: panagiotis.tsoutsanis@cranfield.ac.uk                                           Several open-source high-order CFD projects already demon-
+                         (Panagiotis Tsoutsanis), Michal.Uminski@cranfield.ac.uk (Michał
+                         Umiński), c.day@epcc.ed.ac.uk (Christopher Day),
+                                                                                                                         strate the value of accelerator-oriented algorithms on unstruc-
+                         d.henty@epcc.ed.ac.uk (David Henty)                                                             tured meshes. PyFR uses flux reconstruction with runtime code
+generation for streaming architectures [6]; Nektar++ provides            tants supported source navigation, compiler-error tracking, and
+a broad spectral/hp element framework and has an ongoing                 checklist-based inspection of device regions. Particular attention
+performance-portability redesign for heterogeneous platforms             was given to variables referenced within device kernels, so that
+[7, 8]; HORSES3D provides a high-order DG spectral-element               they were correctly mapped and scoped in explicit target data en-
+multiphysics solver with a public GPU branch [9, 10]; and                vironments and target teams distribute parallel do
+GALÆXI extends the FLEXI DGSEM line to accelerator-based                 constructs. This reduced the risk of compilation failures, un-
+systems, including large-GPU-count compressible-flow demon-              intended host-device transfers, stale device data, data races,
+strations [11]. These projects show that compact high-order ele-         and compiler-dependent behaviour. All findings and resulting
+ment methods can map effectively to GPUs. The present work               changes were verified against the source code, compiler diag-
+occupies a different niche: it starts from a mature Fortran, cell-       nostics, and regression tests.
+centred, mixed-element finite-volume WENO/CWENO produc-                      The main contributions of this paper are:
+tion code and keeps a single OpenMP/MPI source path, rather
+than adopting a domain-specific language, a C++ performance-             • a structured methodology for the transition from UCNS3D v3
+portability layer, a CUDA/HIP/SYCL backend, or a separate                  OpenMP CPU execution to the UCNS3D v4 OpenMP target
+GPU code branch.                                                           GPU run time;
+    Several programming routes are available. Vendor-specific            • a single-source implementation covering MPI+OpenMP exe-
+approaches can expose excellent performance on a particular                cution on CPUs and OpenMP target offload on GPUs, while
+architecture, while portable abstraction layers can offer a more           retaining Fortran as the only implementation language;
+uniform application-facing interface. For mature Fortran solvers,
+however, each route has a different cost. Rewriting major parts of       • an analysis of the dominant kernel transformations required
+the solver in another language or maintaining separate back ends           for reconstruction, flux evaluation, gradients, time advance-
+for different vendors can consume development effort that would            ment, boundary treatments, and halo exchange;
+otherwise be spent on numerical modelling. Directive-based
+OpenMP offers a different compromise: the original Fortran               • a description of the flat-array run-time layout, compile-time
+code remains largely intact, host parallelism and accelerator              temporary sizing, GPU-aware MPI communication, and target-
+offload can be expressed through one standardised model, and               callable routine rewrites used to make the full explicit solver
+architecture-specific details can be kept outside the numerical            path device resident;
+formulation where possible [12].                                         • a systematic audit of OpenMP accelerated-region syntax and
+    This paper describes the modernisation of UCNS3D under                 target data clauses, supported by automated code-review as-
+the principle of “one language, one directive model, one code              sistants where useful;
+base”. UCNS3D is a high-order unstructured CFD solver built
+around finite-volume discretisations for compressible flows and          • a performance and portability study on ARCHER2 and LUMI,
+has been used for a range of smooth, shocked, and turbulent flow           including strong-scaling, parallel-efficiency, operation-profile,
+problems [13–16]. The present work focuses on the transition               and GPU-acceleration results;
+from the OpenMP CPU implementation in UCNS3D v3 to the
+OpenMP target implementation in UCNS3D v4. The objective                 • a discussion of the practical limitations of directive-based
+is not to replace the numerical method, but to reorganise the run          GPU offload for complex Fortran CFD codes and the remain-
+time so that the full explicit time-advancement path can execute           ing path towards exascale readiness.
+on GPUs while preserving the CPU path, the Fortran code base,                The remainder of the paper is organised as follows. Section 2
+and the production workflows of the original solver.                     summarises the numerical and software structure of UCNS3D.
+    This transition is more demanding than adding directives             Section 3 presents the v3-to-v4 OpenMP target methodology
+to a few expensive loops. The high-order methods increase the            and the code transformations required to support heterogeneous
+number of floating-point operations per cell, but the unstruc-           execution. Section 4 describes the target systems, build configu-
+tured stencil access pattern prevents the kernels from behaving          rations, benchmark cases, and execution methodology. Section 5
+like dense linear-algebra workloads. Reconstruction stencils,            presents the verification and performance results. Section 6 dis-
+quadrature loops, halo values, and boundary extrapolated states          cusses portability, maintainability, and remaining bottlenecks,
+are gathered through indirect connectivity. In addition, the flex-       and Section 7 summarises the main findings.
+ible derived-type data model used in the CPU solver is poorly
+matched to current OpenMP target compiler support, particu-
+larly when allocatable components are nested inside geometry,            2. UCNS3D solver overview
+reconstruction, and solution containers. A useful GPU imple-
+mentation therefore has to address memory layout, data lifetime,         2.1. Solver description
+device communication, kernel call structure, and temporary stor-             UCNS3D is an open-source high-order finite-volume solver
+age together.                                                            for compressible flows on arbitrary unstructured meshes [13].
+    During implementation, we audited OpenMP accelerated-                Its numerical development includes mixed-element reconstruc-
+region syntax, target data clauses, variable mappings, and data-         tion, viscous high-order finite-volume schemes, explicit stencil-
+sharing attributes. Where used, automated code-review assis-             selection algorithms, central WENO/CWENOZ reconstruction,
+                                                                     2
+extended bounds limiting, and relaxed a posteriori MOOD limit-            reference coordinate system as
+ing for shocked and multicomponent flows [14–21]. The solver
+                                                                                                K                                                d
+lineage has also been used to study smooth and turbulent bench-                                 X                               1 Y
+                                                                          pi (ξ, η, ζ) = Ui +       ai,k ϕk (ξ, η, ζ),         K(r, d) =
+                                                                                                                                      (r + ℓ),
+mark flows, atmospheric-flow formulations, low-Mach-number                                                                     d! ℓ=1
+                                                                                            k=1
+modifications, hypersonic shock-wave/turbulent-boundary-layer                                                                              (3)
+interaction, high-lift and RANS aerodynamics, rotorcraft and              where d is the number of space dimensions, ϕk are zero-mean
+wind-turbine applications, and intake-flow distortion [22–32].            basis functions over the target cell, and ai,k are the polynomial
+    The code has therefore accumulated both numerical-method              degrees of freedom. The coefficients are obtained by requiring
+and application-specific infrastructure over many years. Previ-           the reconstructed polynomial to preserve the cell averages over
+ous optimisation studies on PRACE, ARCHER, and Knights                    a compact stencil Si ,
+Landing systems showed that UCNS3D performance is strongly
+influenced by memory layout, stencil traversal, and memory                K
+                                                                          X                                                      Z
+bandwidth [33–36]. This history is important for the present                    Amk ai,k = |Vm | (Um − Ui ) ,            Amk =         ϕk dV,    Vm ∈ Si .
+                                                                          k=1                                                    Vm
+work: the GPU port is not a new solver written around an
+                                                                                                                                        (4)
+accelerator-friendly discretisation, but a controlled modernisa-
+                                                                          This over-determined system is solved in a least-squares sense,
+tion of an established Fortran finite-volume code while retaining
+                                                                          with the required pseudo-inverse QR-based operators precom-
+the solver capabilities and 1-to-1 exact numerical framework
+                                                                          puted. Compact stencil-selection algorithms are used to keep the
+and validation record of the production branch.
+                                                                          reconstruction robust and local on mixed-element unstructured
+                                                                          meshes [17, 38].
+2.2. Governing equations and discretisation
+                                                                              The high-order extrapolated states are obtained with the
+    The solver advances the compressible Navier-Stokes equa-              CWENOZ variant of the central weighted essentially non-oscillatory
+tions in conservative form,                                               reconstruction implemented in UCNS3D [13, 16]. This re-
+              ∂U                                                          construction follows the high-order unstructured finite-volume
+                      ⃗ c (U) − F
+                                ⃗ v (U, ∇U) = 0,
+                                          
+                 +∇· F                                         (1)        WENO framework developed for arbitrary mixed-element meshes
+              ∂t
+                                                                          [14, 15], together with stencil-selection and robustness improve-
+where U denotes the vector of conservative variables, and F  ⃗c           ments for compact unstructured reconstructions [17, 18]. The
+    ⃗ v denote the inviscid and viscous fluxes. The governing
+and F                                                                     CWENO approach is particularly attractive on mixed-element
+equations are integrated over an unstructured control volume Vi           unstructured grids because it preserves a compact central stencil
+to obtain                                                                 while blending the optimal high-order polynomial with lower-
+                                N f Nq                                    order directional polynomials that provide non-oscillatory be-
+                dUi       1 XX⃗
+                     =−                 F f,α ωα |S f |,    (2)           haviour near discontinuities [16, 39].
+                 dt      |Vi | f =1 α=1                                                                                           opt
+                                                                              For each control volume i, an optimal polynomial pi is first
+where N f is the number of faces of the element, Nq is the number         constructed from the central stencil. This polynomial is then
+of quadrature points per face, ωα is the quadrature weight, and           combined with lower-order directional polynomials p s , built on
+|S f | is the face measure. The numerical flux F ⃗ f,α is evaluated       biased sectorial stencils, through nonlinear CWENOZ weights.
+from left and right reconstructed states and, for viscous terms,          The reconstructed polynomial is written as
+reconstructed gradients.                                                                            st
+                                                                                                    X                                         ω̃ s
+      UCNS3D supports arbitrary-order finite-volume reconstruc-             pCWENOZ (ξ, η, ζ) =           ω s p s (ξ, η, ζ),         ω s = P st         , (5)
+                                                                                                                                              q=1 ω̃q
+                                                                             i
+tions on mixed unstructured meshes consisting of any com-                                           s=1
+bination of conforming triangles, quadrilaterals, hexahedrals,
+pyramidals, tetrahedrals and prisms. The UCNS3D simula-                   where λ s are the prescribed optimal linear weights and ω s are
+tions reported in this work use the same numerical choices in             the nonlinear weights. The unnormalised weights are computed
+all benchmark cases: least-squares polynomial reconstruction,             from smoothness indicators according to
+CWENOZ reconstruction for non-oscillatory high-order state
+                                                                                                                τ
+                                                                                                                      !
+extrapolation, least-squares gradients for the viscous terms, the                             ω̃ s = λ s 1 +            ,             (6)
+                                                                                                             ϵ + SI s
+HLLC approximate Riemann solver for the inviscid fluxes, and
+an explicit fourth-order strong-stability-preserving Runge–Kutta          where SI s measures the oscillatory content of each candidate
+time-integration scheme. Keeping this numerical configuration             polynomial, ϵ prevents division by zero, and τ is a global smooth-
+fixed is useful for the present OpenMP study because the CPU              ness measure following the WENO-Z philosophy [40].
+and GPU comparisons then isolate implementation effects rather                In the present UCNS3D implementation, the degree of the
+than changes in the reconstruction method type.                           lower-order directional polynomials is selected according to the
+      The reconstruction machinery follows the unstructured high-         target order of the CWENOZ reconstruction. For the third- and
+order finite-volume formulation used in UCNS3D [14, 15, 37].              fourth-order CWENOZ schemes, the biased directional stencils
+For a cell i, a polynomial of degree r is expressed in a local            use linear polynomials, which provide a robust second-order ac-
+                                                                          curate lower-order reconstruction. For fifth-order CWENOZ
+                                                                          schemes and higher, the directional stencil polynomials are
+                                                                      3
+quadratic, providing a third-order accurate lower-order recon-           Algorithm 1 Representative UCNS3D time-step structure
+struction as shown in Figure 1. This choice keeps the sectorial           1: for Runge-Kutta stage s = 1, . . . , N s do
+substencils compact and robust near discontinuities, while al-            2:     Exchange halo values through MPI
+lowing the central optimal polynomial to recover the prescribed           3:     Reconstruct conservative or primitive variables
+high-order accuracy in smooth regions.                                    4:     Evaluate gradients and boundary states
+    In smooth regions, the smoothness indicators of the candi-            5:     Exchange inter-processor gradients and boundary states
+date polynomials are comparable and the nonlinear weights tend            6:     Integrate inviscid and viscous fluxes at faces
+to the optimal linear weights. The reconstruction therefore re-           7:    Accumulate residuals in each control volume
+covers the designed high-order central polynomial. Near shocks,           8:    Update the conservative solution
+contact discontinuities, material interfaces, or under-resolved           9: end for
+turbulent gradients, the smoothness indicators penalise oscilla-
+tory stencil contributions and shift the reconstruction toward
+smoother directional polynomials. This reduces spurious oscil-                Profiling of representative high-order cases shows that the
+lations while retaining the compact stencil footprint required           expensive regions are dominated by local numerical kernels
+for efficient high-order finite-volume computations on arbitrary         rather than by a single monolithic operation, as detailed in [33].
+hybrid unstructured meshes.                                              In particular, reconstruction and flux integration are both arith-
+    The resulting CWENOZ strategy preserves the accuracy and             metic intensive and repeatedly traverse indirect mesh connec-
+compactness required by UCNS3D for compressible simulations              tivity. In the existing hybrid MPI+OpenMP implementation,
+involving shocks, turbulence, and complex geometries [27, 33].           these kernels are parallelised on multicore CPUs; the present
+The same reconstruction philosophy has also been extended in             work extends their execution to GPUs using OpenMP target of-
+previous work to multicomponent and interface-capturing appli-           floading. Achieving efficient GPU performance requires careful
+cations, where compact CWENO reconstructions are useful for              treatment of data residency and movement, memory layout, loop
+maintaining sharp but stable material interfaces on unstructured         organisation, temporary storage, and indirect-access patterns,
+meshes [19, 20, 41].                                                     together with sufficient parallelism for the compiler to generate
+    The viscous fluxes use gradients reconstructed by the least-         efficient device code.
+squares procedure, with boundary-condition constraints applied
+where required [15]. At an interface, the left and right gradients
+used in the viscous stress tensor and heat flux are averaged with        3. Methodology for the v3-to-v4 OpenMP target transition
+a jump penalty,                                                          3.1. Design principles
+                 1                 α                                         The v3-to-v4 transition was organised as a run-time moderni-
+        ∇U f =     (∇UL + ∇UR ) +      (UR − UL ) ⊗ ⃗n f ,    (7)        sation rather than as a numerical-method rewrite. The numerical
+                 2                Lint
+                                                                         fluxes, reconstruction choices, time integration, and verification
+where Lint is the distance between neighbouring cell centres,            cases were preserved, while the storage model and execution
+⃗n f is the interface normal, and α = 4/3 follows the penalty            model were changed so that the same source could support
+ treatment used in the baseline solver.                                  CPU execution and GPU offload. This distinction is impor-
+      The inviscid numerical flux at each face quadrature point is       tant: for a high-order unstructured solver, the main difficulty is
+ evaluated with the HLLC approximate Riemann solver of Toro              not expressing a single loop with target teams distribute
+ et al. [42]. The resulting semi-discrete system,                        parallel do, but making sure that all data and all routines
+                                                                         reached by the time-step loop are valid, efficient, and resident
+                          dUi
+                              = Ri (U),                       (8)        on the target device.
+                           dt
+                                                                             The porting strategy is built around four pillars. First, Fortran
+is advanced with the explicit fourth-order SSP Runge–Kutta               remains the implementation language. This retains compatibility
+method available in UCNS3D [43, 44]. The explicit Runge–                 with the existing solver, avoids a wholesale rewrite, and allows
+Kutta stages repeatedly execute the same reconstruction, gradi-          the developers to continue working in the language in which
+ent, flux-integration, residual-accumulation, and update kernels,        the code base is already expressed. Second, OpenMP is used
+which is why these methods define the main computational work-           as the only node-level programming model. CPU threading
+load targeted by the OpenMP CPU and GPU implementations.                 and accelerator offload are therefore represented by the same
+                                                                         directive family. Third, the same source files are used for CPU-
+2.3. Baseline software structure                                         only and GPU-enabled builds, with conditional compilation lim-
+    The original solver is a Fortran MPI code in which the mesh          ited to build-system choices, compiler workarounds, and small
+is partitioned across ranks. Each rank owns a set of local cells         target-specific tuning parameters. Fourth, the modernisation is
+and stores halo data for neighbouring partitions. The major              treated as a controlled engineering process. Each target region is
+modules include mesh and topology handling, reconstruction,              checked for performance, correct data use, device compatibility,
+gradient evaluation, Riemann solvers, viscous fluxes, boundary           and numerical agreement with the CPU baseline.
+conditions, time integration, and input/output. A simplified view            The solver already uses a hybrid MPI+OpenMP program-
+of the time-step loop is shown in Algorithm 1.                           ming model on CPU systems, as demonstrated in earlier UCNS3D
+
+                                                                     4
+Figure 1: Considered cell with red colour (left), its central stencil elements for the (P4 ) polynomial (middle), and the directional stencil elements for the lower-order
+(P2 ) polynomials (right), each one of them illustrated with different colour for a CWENOZ5 (P4 ) scheme.
+
+
+
+performance work [33]. The present work therefore preserves                             overhead associated with many small allocatable components; in
+the existing MPI-based domain decomposition and extends the                             representative run-time paths the memory footprint was reduced
+node-level OpenMP parallelism to accelerators through OpenMP                            by approximately two to six times depending on the polynomial
+target offload. On CPUs, each MPI rank can use multiple                                 order.
+OpenMP threads, while on GPU nodes MPI ranks are asso-                                      The typical execution pattern is illustrated in Listing 1. The
+ciated with accelerators and the most expensive loops are exe-                          important feature is that the time integration loop does not re-
+cuted on the device. Previous Knights Landing results, where                            peatedly move the conservative solution, residual, geometry,
+UCNS3D benefited strongly from the higher-bandwidth MC-                                 reconstruction, or halo buffers between host and device. Host
+DRAM memory, also indicate that the solver is sensitive to                              updates are limited to output, restart files, selected diagnostics,
+memory bandwidth and memory latency, largely because high-                              and fallback communication paths.
+order unstructured stencils involve indirect and non-coalesced
+                                                                                        Listing 1: Schematic persistent OpenMP target data pattern used for the acceler-
+memory access patterns.                                                                 ator execution path.
+                                                                     1 ! Allocate persistent device storage and initialise it
+3.2. Device-resident data lifetime and flat run-time layout
+                                                                            explicitly.
+    The first requirement for OpenMP target offload is to make 2 call initialise_device_data()
+data lifetime explicit. In the baseline CPU code, allocatable 3 ! Internally:
+arrays and derived types are created, filled, and accessed through 4 !$omp target enter data map(alloc: mesh_data, solution_data
+                                                                            , rhs_data)
+normal host memory semantics. On a device, repeated implicit 5 !$omp target enter data map(alloc: reconstruction_data,
+transfers can dominate run time and obscure the computational               halo_buffers)
+benefit of offload. The v4 implementation therefore moves from 6 !$omp target update to(mesh_data, solution_data,
+                                                                            reconstruction_data)
+a host-centred execution model to a device-resident execution
+                                                                     7
+model: mesh geometry, connectivity, quadrature data, recon- 8 ! Keep the main time-advancement data live on the device.
+struction coefficients, solution arrays, residual arrays, boundary 9 !$omp target data map(to: run_control, mesh_data,
+buffers, and MPI halo buffers are created or transferred to the             reconstruction_data, &
+                                                                    10 !$omp& solution_data, rhs_data, halo_buffers,
+device before the explicit time loop and remain there across                boundary_buffers)
+Runge-Kutta stages.                                                 11
+    This required a change in the run-time representation of the 12 do while (.not. finished)
+solver. The v3 code uses derived types with allocatable compo- 13 call compute_time_step()
+                                                                    14   !$omp target update to(dt)
+nents to express cell geometries, reconstruction stencils, solution 15 call exchange_halos_device_aware()
+states, and auxiliary data. This representation is convenient and 16 call reconstruct_solution_on_device()
+flexible for CPU development, but it is poorly suited to cur- 17 call exchange_interprocessor_boundaries_device_aware()
+rent OpenMP target implementations because each allocatable 18 call compute_fluxes_on_device()
+                                                                    19   !$omp target teams distribute parallel do &
+component has its own descriptor, mapping state, and compiler- 20 !$omp& map(alloc: solution_data, rhs_data, cell_volume)
+dependent device semantics. In v4, the data used by accelerated 21 do i = 1, nlocal_cells
+kernels are therefore stored in flat arrays with explicit offsets 22       call update_solution_stage(i, dt)
+and bounds. The numerical meaning of the data is unchanged,         23   end do
+                                                                    24   !$omp end target teams distribute parallel do
+but the memory model becomes simple enough for OpenMP 25 if (output_step) then
+target mapping, device pointer communication, and compiler 26              !$omp target update from(solution_data)
+analysis. This flattening also removes descriptor and indexing 27          call write_solution_on_host()
+
+                                                                                    5
+     Table 1: Principal challenges in the transition from the UCNS3D v3 OpenMP CPU implementation to the UCNS3D v4 OpenMP target GPU implementation, and the
+     corresponding methodology adopted in the port.
+
+
+     Challenge                                      Effect on the GPU port                               Selected approach in UCNS3D v4
+     Medium arithmetic intensity with irregular     High-order reconstruction increases work per         Preserve cell- and face-parallel work sharing,
+     unstructured stencils                          cell, but indirect gathers from stencil elements     flatten stencil connectivity and reconstruction
+                                                    limit locality and memory coalescing. The ker-       data, keep inner loops explicit, and minimise
+                                                    nels do not map naturally to dense matrix oper-      repeated indirect loads inside quadrature and
+                                                    ations.                                              polynomial loops.
+     Full run time must execute on the device       Porting only reconstruction or flux kernels          Use persistent OpenMP target data regions
+                                                    would leave expensive host-device transfers          around the explicit time loop. Update host data
+                                                    around every Runge-Kutta stage and halo ex-          only for output, restart, and time step synchro-
+                                                    change.                                              nisation.
+     Derived types with allocatable components      The v3 data model is flexible for mesh, geom-        Use flat run-time arrays with explicit offsets for
+                                                    etry, reconstruction, and solution storage, but      frequently accessed data. This reduced memory
+                                                    nested allocatable components have inconsis-         footprint by approximately two to six times in
+                                                    tent and fragile OpenMP target support across        representative paths and gave compilers simpler
+                                                    compilers.                                           device mappings.
+     Small matrix operations in reconstruction      Calling vendor BLAS libraries would introduce        Retain Fortran-only explicit loops for matrix-
+                                                    extra dependencies and architecture-specific         matrix and matrix-vector operations. Micro-
+                                                    tuning, while the matrices are often small,          kernel tests showed these loops to be compet-
+                                                    case dependent, and embedded inside irregu-          itive on the relevant compiler stacks while re-
+                                                    lar loops.                                           maining portable.
+     Large temporary arrays and deep call           Target kernels that call several layers of subrou-   Determine maximum temporary sizes at build
+     chains                                         tines can create high register pressure, spilling,   time from a generic or case-specialised UCNS3D
+                                                    and reduced occupancy, especially when each          .DAT profile, make work-array dimensions
+                                                    level introduces private work arrays.                compile-time constants, and split or simplify
+                                                                                                         device-call paths where necessary.
+     Functions returning arrays from device ker-    Several OpenMP target compiler stacks do not         Replace array-valued functions by scalar func-
+     nels                                           reliably support array-valued function returns       tions or by subroutines that write into caller-
+                                                    from device code, particularly inside nested         owned arrays. This also makes data scoping
+                                                    Fortran call chains.                                 and temporary ownership explicit.
+     MPI communication of halo and boundary         Host staging of halo values would reintroduce        Use GPU-aware MPI point-to-point communi-
+     data                                           the data-transfer overhead that persistent device    cation with device addresses for stencil halo
+                                                    residency is designed to avoid.                      buffers and interprocessor boundary extrapo-
+                                                                                                         lated values at quadrature points, with host stag-
+                                                                                                         ing retained only as a fallback path.
+
+
+28   end if                                                                         3.3. Compile-time sizing and target-callable routines
+29 end do
+30 !$omp end target data
+                                                                                        A second methodology choice was to move as many temporary-
+                                                                                    array decisions as possible from run time to build time. High-
+         The target data environment also has to be complete. In a                  order reconstruction, CWENO/WENO weighting, viscous flux
+     large Fortran CFD code, it is easy for a variable to appear inside             evaluation, turbulence and passive-scalar extensions, and real-
+     an offloaded loop because it is available through a module, host               gas source terms all require local work arrays. If these arrays are
+     association, or a deep call chain, while not being explicitly ac-              allocated inside target kernels, or if their size is hidden behind
+     counted for in the target data region. Such loose variables can                a long call chain, the compiler has little opportunity to place
+     lead to implicit transfers, host fallbacks, stale device data, or              them efficiently. Conversely, if every possible configuration is
+     compiler-dependent behaviour. The port therefore treats target-                compiled into a single generic GPU binary, private temporary
+     clause completeness as a correctness requirement. In the accel-                storage can become excessively large and register pressure can
+     erated kernels, scalar values are passed using firstprivate,                   limit occupancy.
+     while arrays that have already been allocated and initialised                      The v4 build process therefore follows a case-specialised
+     on the device are referenced with map(alloc:...) rather                        compilation philosophy. A Python preprocessing step reads ei-
+     than present, for better compiler portability. Explicit target                 ther a generic UCNS3D.DAT profile or the specialised UCNS3D
+     update directives are used only where host-device synchronisa-                 .DAT file for the intended GPU simulation and extracts maxi-
+     tion is required, for example for time-step control, diagnostics,              mum values for dimensions such as polynomial order, stencil
+     output, or termination flags.                                                  type, number of variables, number of species, turbulence vari-
+                                                                                    ables, passive scalars, degrees of freedom, neighbours, and face
+                                                                                    or volume quadrature points. These limits are compiled as
+
+                                                                                6
+parameters for the GPU build. The approach is similar in philos-           a larger fused kernel would carry too many local arrays through
+ophy to just-in-time specialisation at the case-preparation stage:         a deep call chain. This was an important practical compromise:
+the source remains general, but the compiler sees the upper                fewer, larger kernels can reduce launch overhead, but in recon-
+bounds for the temporary arrays used by the selected simulation            struction and flux integration they can also increase register use,
+class.                                                                     trigger spilling, and reduce occupancy.
+    This choice serves two purposes. First, it makes device-                   For CPU builds, the dominant pattern is a cell- or face-
+private storage explicit and auditable, which is essential for             parallel parallel do. For GPU builds, the corresponding
+OpenMP target correctness. Second, it exposes the pressure                 pattern is a cell- or face-parallel target teams distribute
+points to the compiler and to the developer: if a kernel requires          parallel do. Temporary arrays are made private to each itera-
+too many registers or too much private memory for a particular             tion where possible. Race conditions in residual accumulation
+GPU, the problematic temporary arrays and call paths can be                are avoided by selecting ownership-based loop structures or by
+identified directly. In practice, this led to routine-level changes        separating face-based flux evaluation from cell-based residual
+such as reducing the scope of temporary variables, splitting               update.
+overly large kernels, and replacing hidden array temporaries
+                                                                           Listing 2: Representative single-source loop form for CPU threading and GPU
+with caller-owned work arrays.                                             offload.
+    The call structure also had to be made target compatible.
+                                                                       1 !$omp target teams distribute parallel do collapse(1) &
+Several Fortran routines in the CPU implementation returned            2 !$omp& firstprivate(ncells) map(alloc: q, rhs, geometry,
+small arrays from functions, a style that is expressive on the host           connectivity)
+but not reliably supported inside OpenMP target kernels by all         3 do i = 1, ncells
+                                                                       4   call reconstruct_cell(i, q, geometry, connectivity,
+relevant compiler stacks. These routines were rewritten either
+                                                                                scratch)
+as scalar functions, when only one value is required, or as sub-       5   call integrate_cell_flux(i, q, rhs, geometry, scratch)
+routines that write into an explicit output array supplied by the      6 end do
+
+caller. This change also reduces hidden allocations and clarifies
+which temporary data are private to a cell, face, quadrature point,
+or Runge-Kutta stage.                                                      3.5. Accelerated-region syntax and target-clause audits
+    The same reasoning was applied to local matrix operations.                 Because accelerator-enabled builds of the full Fortran code
+The reconstruction machinery contains many small matrix-vector             base were substantially more time consuming than CPU-only
+and matrix-matrix products, but they are embedded in irregular             builds, typically by a factor of 4-10, candidate OpenMP target re-
+unstructured loops and their dimensions depend on the selected             gions were audited before full compilation. The checks focused
+order and stencil. Vendor BLAS libraries can be effective for              on directive syntax, variable scoping, data-mapping clauses, re-
+large, dense operations, but relying on them here would intro-             ductions, and the device availability of routines reached from
+duce additional dependencies and reduce portability. Simple                offloaded kernels. This was particularly important in a large
+Fortran loops were therefore retained and specialised by the               Fortran code base, where variables and callees may be intro-
+compiler. Micro-kernel tests with recent Cray, Nvidia, and                 duced through modules, host association, contained procedures,
+AMD compiler stacks showed that these explicit loops were                  or deeper call chains that are not apparent from an isolated loop
+competitive for the small operations of interest while keeping             nest. The audit combined compiler diagnostics, manual source
+the code Fortran-only and single-source.                                   inspection, and targeted runtime tests. Automated code-review
+                                                                           assistants were used only as an additional screening aid to pro-
+3.4. Loop restructuring and kernel granularity                             duce checklist-style reviews of long OpenMP target constructs
+    High-order unstructured CFD kernels contain nested loops               and to flag possible scoping or data-mapping omissions. All
+over elements, faces, quadrature points, variables, stencil entries,       candidate issues were verified against the source code, compiler
+and polynomial modes. Although high-order methods increase                 output, and runtime behaviour before any change was accepted.
+the number of operations per cell, the arithmetic intensity of
+the production kernels remains only moderate because much                  3.6. Ported kernels
+of the work is driven by irregular stencil gathers and indirect                 In version 4, the GPU port targets the complete explicit
+connectivity. The GPU implementation therefore cannot rely                 execution path used for production calculations, rather than iso-
+on the memory-access regularity or data reuse typical of dense             lated kernels only. The offloaded workflow includes the spatial
+tensor or BLAS-like workloads. Its performance depends instead             discretisation machinery from first to seventh order, covering
+on exposing enough cell- or face-level parallelism, keeping the            the linear, MUSCL, (C)WENO, and MOOD reconstruction op-
+inner loops simple, and limiting the number of temporary values            tions available in the production solver. It also includes the
+live at the same time.                                                     inviscid and viscous flux evaluation paths required for Euler
+    On CPUs, the outer cell or face loop provides a natural                and Navier-Stokes calculations under explicit time stepping, in-
+OpenMP parallel loop. On GPUs, the same loop must expose                   cluding iLES-type simulations. Implicit solvers and algorithms
+enough parallelism to occupy the device while avoiding exces-              dominated by strong global coupling were not included in this
+sive register pressure and redundant memory traffic. The port              first GPU port. The explicit time-marching loop was selected
+therefore separates large independent loops from small serial              as the initial target because it provides a more direct route to
+reductions, keeps gather patterns explicit, and limits fusion when         sustained device residency, exposes substantial element- and
+                                                                       7
+face-level concurrency, and requires comparatively limited syn-           and OpenMP restructuring without GPU offload. The third is the
+chronisation between kernels and MPI exchanges. Consequently,             UCNS3D v4 GPU build, which adds OpenMP target execution,
+the reported timings correspond to complete explicit solver iter-         persistent device data, and GPU-aware MPI communication.
+ations for the selected production paths, not only to standalone          This separation is important because any speed-up of the v4
+reconstruction or flux kernels. Table 2 summarises the principal          GPU build over a CPU baseline combines several effects: data-
+kernels and the changes made during modernisation.                        layout changes, CPU-side OpenMP restructuring, accelerator
+                                                                          offload, and reduced memory footprint.
+3.7. GPU-aware MPI communication and accelerator place-
+     ment                                                                 4.2. Benchmark cases
+    The modernised code retains MPI for distributed-memory                    The benchmark suite was selected to assess both numeri-
+parallelism. This was a deliberate choice: the mesh partitioning,         cal reproducibility across execution modes and computational
+halo ownership, and interprocessor boundary logic are already             performance. The Taylor–Green vortex (TGV) cases provide a
+mature in the v3 solver, and replacing MPI would create unnec-            controlled test for comparing accelerated and non-accelerated
+essary risk. The v4 methodology instead keeps the distributed-            compilations, using identical numerical settings for CPU-only
+memory structure and changes the location of the exchanged                and GPU-offloaded runs. These cases exercise the high-order
+data. Halo values for reconstruction stencils and interproces-            reconstruction, face quadrature, and turbulence-resolution com-
+sor boundary extrapolated states at face quadrature points are            ponents of the solver on structured hexahedral meshes. The
+packed on the device, communicated using GPU-aware MPI                    LM1021 and NASA high-lift CRM cases then extend the assess-
+where available, and unpacked on the device. The MPI calls                ment to progressively more representative aerodynamic configu-
+are given the device addresses of the send and receive buffers,           rations, involving hybrid unstructured meshes, complex geome-
+avoiding the host staging that would otherwise occur at every             tries, strong gradients, and production-scale memory footprints.
+Runge-Kutta stage.                                                        Table 4 reports the mesh size, the estimated number of unique
+    This communication path is essential for an end-to-end GPU            mesh faces, the total reconstructed degrees of freedom per flow
+run. If only the numerical kernels are offloaded while halo               variable, and the total number of face quadrature points. The
+exchange is staged through the host, the solver pays repeated             latter also gives the approximate number of Riemann problems
+device-host and host-device transfers around exactly the parts            solved during each residual evaluation; by comparison, a stan-
+of the algorithm that are executed most frequently. By contrast,          dard second-order finite-volume scheme solves approximately
+direct device-buffer communication keeps the principal solution,          one Riemann problem per mesh face.
+residual, geometry, reconstruction, halo, and boundary data
+resident on the GPU. Host copies are reserved for output, restart,        Supersonic viscous Taylor–Green vortex. The supersonic vis-
+diagnostics, and fallback paths on systems where GPU-aware                cous TGV is used as a compact compressible-turbulence bench-
+MPI is not reliable for the selected compiler and MPI stack.              mark because it combines smooth vortical evolution, shocklet
+                                                                          formation, dilatational dissipation, and sensitivity to numerical
+                                                                          dissipation in a periodic box, as illustrated by the UCNS3D
+4. Systems and methodology                                                visualisation in Figure 2. The case follows the compressible
+                                                                          TGV variant introduced by Lusher and Sandham [45] and subse-
+4.1. Target platforms
+                                                                          quently used for cross-code high-order comparisons by Chape-
+    The experimental programme uses LUMI as the primary                   lier et al. [46]. The computational domain is a periodic box of
+performance-measurement platform. The ARCHER2 GPU de-                     side length 2π in each coordinate direction. The initial velocity
+velopment platform is used for code development and compil-               field is
+er/runtime testing, and it provides an independent single-node
+P2 Taylor–Green vortex reproducibility check. The benchmark-                              u(x, y, z, 0) =   sin(x) cos(y) cos(z)
+wide production timings reported below are from LUMI. The                                 v(x, y, z, 0) = − cos(x) sin(y) cos(z)        (9)
+LUMI CPU and GPU runs enable direct comparison between
+the CPU and GPU builds within the same system environment.                                w(x, y, z, 0) = 0
+The LUMI CPU runs provide a reference for the v4 CPU im-
+                                                                          with pressure
+plementation, while the LUMI GPU runs evaluate the OpenMP
+target implementation, persistent device data strategy, and GPU-                             1       1
+                                                                            p(x, y, z, 0) =      +     [cos(2z) + 2] cos(2x) + cos(2y)
+                                                                                                                                        
+aware MPI communication. The hardware, compiler, MPI, and                                  γMref 16
+                                                                                               2
+OpenMP runtime versions are reported explicitly, since these                                                                           (10)
+details can strongly affect both CPU threading and OpenMP                 and the density obtained from the equation of state with initially
+target performance.                                                       uniform temperature. The performance runs use the Mref = 1.25,
+    The performance methodology compares three solver con-                Re = 1600 viscous configuration on a 1283 hexahedral mesh,
+figurations. The first is the UCNS3D v3 CPU implementation,               corresponding to approximately 2.0 million cells. The principal
+which provides the mature MPI+OpenMP reference for time to                diagnostics are the evolution of normalised kinetic energy and
+solution and numerical behaviour. The second is the UCNS3D                its solenoidal and dilatational dissipation components; these
+v4 CPU build, which isolates the effect of the flat run-time layout       quantities are compared with the reference high-order TENO,
+                                                                      8
+                         Table 2: Principal UCNS3D kernels ported or restructured during the v3-to-v4 OpenMP target modernisation.
+
+
+Kernel                             Dominant operation                                 OpenMP modernisation                           Status
+Polynomial reconstruction          Stencil gather, least-squares coeffi- Flattened stencil access, compile-time                      Ported in v4
+                                   cients, nonlinear weights, state evalu- work-array bounds, private temporaries,
+                                   ation                                   explicit local algebra
+Gradient evaluation                Cell and face gradients for viscous Cell-parallel loops, explicit mapping of                      Ported in v4
+                                   fluxes                                  geometry and state arrays, target-callable
+                                                                           helpers
+Inviscid flux integration          Riemann solves at face quadrature Face/cell parallel kernels, reduced tempo-                      Ported in v4
+                                   points                                  rary allocation, scalar-return helper func-
+                                                                           tions
+Viscous flux integration           Gradient-dependent fluxes and trans- Device-capable routines, data reuse                          Ported in v4
+                                   port properties                         within quadrature loops, flattened geome-
+                                                                           try access
+Boundary conditions                Ghost state construction and wall/in- Separated boundary sets, device-resident                    Ported in v4
+                                   flow/outflow treatments                 boundary buffers, target-capable helper
+                                                                           routines
+Time update                        Runge-Kutta state updates and resid- Bandwidth-bound target kernels with per-                     Ported in v4
+                                   ual scaling                             sistent solution and residual arrays
+MPI halo and boundary ex-          Stencil values and interprocessor ex- Device pack/unpack kernels and GPU-                         Ported in v4
+change                             trapolated states                       aware MPI point-to-point communication
+Target-clause audits               Data scoping and device availability Manual and automated checks for miss-                        Continuous
+                                   across offloaded call chains            ing or wrongly scoped target declarations
+
+
+Table 3: System configuration used for the ARCHER2 GPU development check             boundary condition because a half-model mesh is employed.
+and the LUMI CPU/GPU performance measurements.
+                                                                                     The diagnostic of interest is the pressure signature ∆p/p∞ , in-
+Item              ARCHER2                        LUMI
+                                                                                     cluding extraction along the centreline beneath the model, as in
+                                                                                     the workshop comparisons. In the present benchmark matrix the
+Node type         GPU development node             LUMI-G GPU node
+Processor         1× AMD EPYC 7543P, 32 cores,     1× AMD EPYC 7A53 “Trento”,
+                                                                                     LM1021 case is represented by a 9 million-cell hybrid mesh and
+                  2.8 GHz                          64 cores                          a P3 reconstruction, as shown in Figure 3, making it a useful
+Accelerator       4× AMD Instinct MI210            4× AMD Instinct MI250X;           intermediate step between canonical TGV turbulence and the
+                                                   8 GCDs visible
+Memory per node   512 GiB host; 64 GiB HBM2e       512 GiB host; 128 GiB HBM2e       much larger high-lift CRM meshes.
+                  per GPU                          per MI250X
+Interconnect      HPE Cray Slingshot; 2×100 Gb/s HPE Cray Slingshot-11; 4            NASA high-lift CRM. The NASA High-Lift Common Research
+                  interfaces                       endpoints per GPU node
+Compiler          Cray PE 25.09 with ROCm 6.3.4 Cray PE 25.03 with ROCm 6.3.4        Model (CRM-HL) is used to represent a large, realistic high-
+MPI library                    Cray MPICH, GPU-aware MPI enabled                     lift transport-aircraft calculation with deployed lifting surfaces
+OpenMP support               OpenMP target offload through CCE/ROCm                  and strongly three-dimensional separated flow. The AIAA CFD
+                                                                                     High-Lift Prediction Workshop series provides open geometries,
+                                                                                     committee grids, common test cases, and wind-tunnel data for
+DG, and multi-code datasets reported in [45, 46]. This case                          assessing CFD methods for landing and take-off high-lift con-
+is particularly useful for the OpenMP target study because the                       figurations [48, 49]. The CRM-HL geometry was defined as an
+mesh is regular enough to expose arithmetic throughput, while                        open reference high-lift configuration for the CRM ecosystem
+the high-order residual still exercises the same reconstruction,                     [50], with experimental databases including NASA Langley 14-
+quadrature, Riemann solver, and explicit Runge–Kutta kernels                         by-22-foot testing of a 10% semispan model [51] and the more
+used by production cases.                                                            recent 5.2% CRM-HL datasets used in HLPW-5 and HLPW-6
+                                                                                     [52, 53].
+LM1021 supersonic sonic-boom configuration. The LM1021
+                                                                                          In the present work, the CRM-HL calculations use a tail-off
+case is based on the Lockheed Martin 1021-01 configuration
+                                                                                     landing configuration, with deployed slats and flaps and the na-
+from the first AIAA Sonic Boom Prediction Workshop, whose
+                                                                                     celle/pylon/chine installation, but without the horizontal and ver-
+objective was to compare CFD predictions of the near-field pres-
+                                                                                     tical tail surfaces, as shown in Figure 4. This corresponds to the
+sure signature of a low-boom supersonic transport concept [47].
+                                                                                     HLPW-5 tail-off landing-configuration family used for Reynolds-
+The calculation uses the three-dimensional Euler equations at
+                                                                                     number studies. The NASA-CRM-C and NASA-CRM-M en-
+a freestream Mach number M∞ = 1.6 and model incidence of
+                                                                                     tries in Table 4 use coarse and medium production-scale high-lift
+2.3◦ . The domain uses supersonic inflow and outflow bound-
+                                                                                     CRM hybrid meshes with P4 reconstruction. These cases there-
+aries, wall boundaries on the aircraft surface, and a symmetry
+                                                                                     fore test whether the OpenMP target implementation can retain
+                                                                                 9
+Figure 2: Taylor–Green vortex isosurfaces of Q-criterion coloured by Mach number and contour plots of density-gradient magnitude at the x = π, y = π, and z = π
+planes obtained with the CWENOZ5 scheme at t = 8 (left), t = 9 (middle), and t = 11 (right).
+
+
+
+                                                                                    ment study, these simulations were not advanced to the flow
+                                                                                    convergence required for meaningful comparison with experi-
+                                                                                    mental or reference results, although converged calculations for
+                                                                                    these configurations have been reported previously [54]. The
+                                                                                    present results are therefore used only to determine per-iteration
+                                                                                    cost and relative speed-up, and no aerodynamic quantities from
+                                                                                    these truncated runs are interpreted as converged results. On
+                                                                                    LUMI-G, the CPU-only runs use a fully populated node with the
+                                                                                    fastest measured hybrid MPI+OpenMP placement: eight MPI
+                                                                                    ranks per node and eight OpenMP threads per rank, using all
+                                                                                    64 CPU cores of the node. This placement is used for both the
+                                                                                    UCNS3D v3 CPU reference and the UCNS3D v4 CPU build so
+                                                                                    that the CPU comparison reflects the effect of the data-layout and
+                                                                                    OpenMP restructuring rather than a change in node occupancy.
+                                                                                        For the fully accelerated runs on LUMI-G, each node uses
+                                                                                    eight MPI ranks, with one MPI rank pinned to one AMD MI250X
+                                                                                    graphics compute die (GCD). Since a LUMI-G node exposes
+                                                                                    eight GCDs, this gives one rank per GCD and keeps the MPI
+                                                                                    decomposition aligned with the accelerator topology. The same
+                                                                                    global problem is used for each strong-scaling sequence, and the
+                                                                                    number of populated nodes is then increased. On the ARCHER2
+Figure 3: Isosurface of Mach number and surface contour plot of the pressure
+                                                                                    GPU development platform, only a single-node accelerated P2
+footprint for the LM1021 sonic-boom benchmark case.                                 Taylor–Green vortex verification run is reported; it uses the cor-
+                                                                                    responding one-rank-per-accelerator placement and serves as
+                                                                                    a development and portability check against the LUMI result
+device-resident execution when the working set grows to bil-                        rather than as part of the production performance dataset.
+lions of reconstructed degrees of freedom and billions of face                          The profiling data report the percentage of the average it-
+quadrature-point flux evaluations per residual step.                                eration time spent in the principal solver components, includ-
+                                                                                    ing reconstruction, flux evaluation, update, halo exchange, and
+4.3. Execution configuration                                                        boundary treatment. These percentages are used to explain
+    All performance results are reported as wall-clock time per                     the scaling behaviour, while the primary performance metric
+solver iteration. Each benchmark timing is the mean of three in-                    remains the end-to-end wall-clock cost per complete explicit
+dependent runs of 100 explicit solver iterations. On LUMI,                          iteration.
+the run-to-run variation across these repeats was below 1%                              For a run using N nodes, the strong-scaling efficiency is
+for all reported benchmark timings. The LM1021 and NASA                             defined as
+                                                                                                                      T (N0 ) N0
+high-lift CRM cases are used here as production-scale perfor-                                               η s (N) =            ,                (11)
+mance benchmarks rather than as additional validation studies.                                                        T (N) N
+Within the computational allocation available for this develop-                     where T (N) is the wall-clock iteration time on N nodes and N0
+
+                                                                               10
+Figure 4: Isosurface of Q-criterion coloured by Mach number for the NASA High-Lift CRM configuration on the medium mesh used to assess the portability of the
+high-order implementation on production meshes.
+
+Table 4: Benchmark matrix. Here M and B denote millions and billions, respectively. The face quadrature point count is also the number of Riemann problems per
+residual evaluation; a standard second-order finite-volume scheme solves approximately one Riemann problem per mesh face.
+
+Case                                               Mesh                       Mesh faces                        Rec. DoF/var.                        Face QPs
+
+TGV-P2                                        2M hexas                                6M                                54M                              24M
+TGV-P3                                        2M hexas                                6M                                74M                              54M
+TGV-P4                                        2M hexas                                6M                               176M                              96M
+TGV-P5                                        2M hexas                                6M                               210M                             150M
+LM1021-P3                                    9M hybrid                              18M                                279M                             108M
+NASA-CRM-C-P4                               74M hybrid                             222M                                6.51B                            3.55B
+NASA-CRM-M-P4                              370M hybrid                             1.11B                              32.56B                           17.76B
+
+
+
+
+is the baseline node count. The speed-up of a solver variant                       to the reconstruction, viscous-gradient evaluation, flux integra-
+relative to a selected baseline is reported as                                     tion, Runge–Kutta update, and halo exchange throughout the
+                                                                                   simulation.
+                                    T baseline
+                              S =              ,                       (12)            The same figure also shows that the present results remain
+                                    T variant                                      in close agreement with the CODA and SBLI reference curves
+with the baseline stated in each figure.                                           on 1283 . The solenoidal dissipation peak and subsequent decay
+                                                                                   are captured consistently across reconstruction orders, while
+                                                                                   the dilatational dissipation remains much smaller and follows
+5. Results                                                                         the expected compressible activity of the supersonic TGV. The
+                                                                                   performance results that follow can therefore be interpreted as
+5.1. Taylor–Green vortex reproducibility                                           measurements of equivalent solver variants, not as timings of a
+    The primary verification result is the comparison between                      reduced or numerically altered GPU algorithm.
+accelerated and non-accelerated Taylor–Green vortex simula-
+tions in Figure 5. The solenoidal and dilatational dissipation                     5.2. Operation-level profiling on LUMI
+histories overlap for the corresponding CPU and GPU variants                            Figure 6 reports the operation-level distribution of wall-clock
+on LUMI, demonstrating that the OpenMP target path preserves                       iteration time for UCNS3D v3 CPU, UCNS3D v4 CPU, and
+the numerical behaviour of the CPU implementation. In ad-                          UCNS3D v4 GPU runs on the same LUMI hardware over 1, 2,
+dition, the ARCHER2 GPU development platform was used                              4, 8, and 16 nodes for the Taylor-Green vortex flow problem
+for a single-node P2 Taylor–Green vortex run, which repro-                         using CWENOZ5 (P4 ). This comparison is important because
+duced the corresponding LUMI accelerated result to machine                         it separates two effects of the port: the CPU-only consequences
+precision. This is a stronger check than agreement in a final                      of the v4 restructuring and the additional acceleration obtained
+scalar diagnostic, because the dissipation histories are sensitive                 when the same v4 execution path is offloaded to GPUs.
+
+                                                                              11
+        0.01                                                                        0.0005
+                                                                 P2 CPU                                                                         P2 CPU
+                                                                 P2 GPU                                                                         P2 GPU
+                                                                 P2 CPU Archer2                                                                 P2 CPU Archer2
+     0.008                                                       P2 GPU Archer2     0.0004                                                      P2 GPU Archer2
+                                                                 P3 CPU                                                                         P3 CPU
+                                                                 P3 GPU                                                                         P3 GPU
+                                                                 P4 CPU                                                                         P4 CPU
+     0.006                                                       P4 GPU             0.0003                                                      P4 GPU
+                                                                 P5 CPU                                                                         P5 CPU
+
+
+
+
+                                                                                   εd
+   εs
+
+
+
+
+                                                                 P5 GPU                                                                         P5 GPU
+                                                                 CODA                                                                           CODA
+     0.004                                                                          0.0002
+                                                                 SBLI                                                                           SBLI
+
+
+
+     0.002                                                                          0.0001
+
+
+
+
+          0                                                                             0
+               0.0   4.0     8.0       12.0     16.0      20.0                               0.0   4.0      8.0       12.0     16.0      20.0
+                                   t                                                                              t
+
+
+Figure 5: Solenoidal and dilatational dissipation histories for the Taylor–Green vortex benchmark using one node on ARCHER2 and two nodes on LUMI, and offers a
+good agreement as we increase the order with the modal DG-4th order scheme of the (CODA) CFD software and a 6th-order TENO scheme of the (OPENSBLI) CFD
+software as provided by Chapelier et al. [46] at the same (1283 ) resolution and the results of Lusher and Sandham [45]
+
+
+
+    For the v3 CPU baseline, computation accounts for 94.7%                            The more complex aerodynamic benchmarks also retain
+of the iteration time on one node and 85.7% on 16 nodes, with                      useful efficiency. The LM1021-P3 case reaches 88% efficiency,
+communication increasing from 5.26% to 14.3%. The domi-                            while the NASA-CRM-C-P4 and NASA-CRM-M-P4 cases reach
+nant computational costs are reconstruction and flux evaluation:                   84% and 97%, respectively. The lower efficiency of the coarse
+reconstruction decreases from 53.4% to 46.7%, while fluxes                         CRM case is consistent with a smaller amount of work per device
+remain between 37.0% and 41.9%. In the v4 CPU build, the                           and a stronger relative contribution from hybrid-mesh bound-
+reconstructed-state machinery becomes a larger fraction of the                     ary and partition interfaces. The medium CRM case recovers
+total cost, accounting for 71.7% on one node and 61.6% on                          higher efficiency because the larger production mesh provides
+16 nodes, while flux evaluation is reduced to about 18–21%.                        more local reconstruction and flux work per GCD. Overall, the
+This shift is consistent with the flat-array layout and loop re-                   benchmark-wide result shows that the OpenMP target imple-
+structuring: some of the original overheads are reduced, but the                   mentation scales beyond the canonical TGV case and remains
+remaining high-order reconstruction work becomes more visible                      effective for hybrid unstructured production meshes.
+in the profile.
+    The v4 GPU profile shows the same trend more strongly.                         5.4. Effect of the v4 restructuring on CPU and GPU perfor-
+Reconstruction accounts for 83.7% of the one-node iteration                              mance
+time and remains about 70.5% at 16 nodes, while flux evaluation                        Figures 8 and 9 are the central performance results because
+is reduced to 7.72% on one node and 11.4% at 16 nodes. The                         they show that the v4 changes improve the CPU-only solver as
+communication fraction increases from 8.59% to values around                       well as enabling GPU acceleration. For the P3 TGV case, the v4
+18–21% as the node count grows. Most of this increase is                           CPU build is consistently faster than the v3 CPU baseline, with
+associated with boundary and inter-partition work rather than the                  same-node speed-ups of about 1.54–1.67 across the tested range.
+halo packing itself, whose measured share remains small. These                     The v4 GPU build increases the same-node speed-up to about
+profiles justify the scaling results: the GPU path accelerates                     3.40–4.05, with the largest value observed at 16 nodes. Thus,
+the face-flux and update work effectively, but the end-to-end                      the GPU gain is added on top of a substantial CPU-side improve-
+iteration time is then increasingly controlled by reconstruction                   ment from the flat run-time layout, revised loop structure, and
+and by the communication/boundary fraction exposed by strong                       reduced memory footprint.
+scaling.                                                                               The P4 case shows the same qualitative behaviour, but with
+                                                                                   smaller CPU-side gains. The v4 CPU build gives speed-ups of
+5.3. GPU acceleration across the benchmark set                                     about 1.27–1.33 over v3 CPU, while the v4 GPU build gives
+    Figure 7 summarises the GPU strong-scaling behaviour for                       about 2.71–3.52. This reduction relative to P3 is consistent with
+the full benchmark matrix. The TGV cases show near-ideal                           the heavier reconstruction workload, larger temporary storage
+scaling at the largest tested node counts, with efficiencies of                    requirements, and increased memory traffic at higher order. Even
+101%, 99%, and 101% for the P2 , P3 , and P4 reconstructions,                      so, the v4 CPU implementation remains faster than the original
+respectively. These cases have regular hexahedral connectivity                     CPU code at every node count, and the GPU implementation
+and a large amount of homogeneous reconstruction and flux                          maintains a clear end-to-end advantage. These figures therefore
+work per device, so the communication-to-computation balance                       show that the port should not be interpreted as a GPU-only
+remains favourable.                                                                exercise: the software restructuring improves the conventional
+                                                                              12
+                                      1 node       2 nodes   4 nodes       8 nodes   16 nodes                                  1 node   2 nodes   4 nodes    8 nodes   16 nodes                                 1 node      2 nodes   4 nodes   8 nodes   16 nodes
+
+
+            Computation               94.7%        88.8%     95.2%         90.3%      85.7%                Computation         92.8%    84.9%     92.1%      86.1%      80.1%               Computation         91.4%       82.8%     88.5%     79.0%      81.9%
+
+
+
+         Reconstruction               53.4%        51.6%     53.1%         51.9%      46.7%              Reconstruction        71.7%    65.5%     70.7%      66.3%      61.6%             Reconstruction        83.7%       75.5%     80.2%     71.3%      70.5%
+
+
+
+                       Fluxes         41.3%        37.0%     41.9%         38.4%      38.9%                     Fluxes         21.0%    19.3%     21.4%      19.7%      18.4%                    Fluxes         7.72%       7.31%     8.25%     7.76%      11.4%
+
+
+
+                      Update          0.116%       0.161%    0.146%        0.105%    0.088%                     Update         0.078%   0.058%    0.046%     0.037%    0.051%                    Update         0.041%      0.037%    0.040%    0.030%    0.036%
+
+
+
+
+       Communication                  5.26%        11.2%     4.84%         9.66%      14.3%              Communication         7.21%    15.1%     7.92%      13.9%      19.9%             Communication         8.59%       17.2%     11.5%     20.9%      18.1%
+
+
+
+                          Halo        0.042%       0.049%    0.060%        0.076%    0.101%                       Halo         0.090%   0.162%    0.327%     0.621%    0.985%                      Halo         0.123%      0.258%    0.421%    0.773%     1.65%
+
+
+
+                  Boundary            5.21%        11.1%     4.78%         9.59%      14.2%                   Boundary         7.12%    15.0%     7.59%      13.3%      18.9%                  Boundary         8.46%       16.9%     11.1%     20.2%      16.5%
+
+
+
+
+                                 0%                           50%                               100%                      0%                       50%                            100%                     0%                          50%                           100%
+
+
+
+
+Figure 6: Operation-level runtime distribution for the baseline OpenMP v3 UCNS3D on CPUs (left), the OpenMP v4 UCNS3D on CPUs (middle), and the OpenMP
+target implementation in v4 UCNS3D on GPU nodes (right) for the Taylor-Green vortex flow problem using CWENOZ5 (P4 ).
+
+
+
+
+                                          16                                                                                                                                                                    TGV P2
+                                                                                                                                                                                                                                                  ENmax
+   GPU speedup, S = TN0 /TN
+
+
+
+
+                                                                                                                                                                                                                                                  101%
+                                                                                                                                                                                                                TGV P3                             99%
+                                                                                                                                                                                                                TGV P4                            101%
+                                                                                                                                                                                                                LM1021 P3
+                                               8
+                                                                                                                                                                                                                                                   88%
+                                                                                                                                                                                                                NASA-CRM C P4                      84%
+                                                                                                                                                                                                                NASA-CRM M P4                      97%
+
+
+
+                                               4                                                                                                                                                                         Ideal, N0 = 1
+                                                                                                                                                                                                                         Ideal, N0 = 8
+                                                                                                                                                                                                                         Ideal, N0 = 64
+                                               2
+
+                                               1
+
+                                                   1                   2             4                  8   16     32                                       64         128               256
+                                                                                                       Number of nodes
+                                               Figure 7: GPU speed-up summary across the benchmark set, highlighting the production impact of the OpenMP target port.
+
+
+
+CPU execution path and then exposes additional acceleration on                                                                                    used here make this comparison deliberately strict: the CPU
+the GPUs.                                                                                                                                         runs use all 64 CPU cores through the best measured 8 MPI
+                                                                                                                                                  rank by 8 thread layout, and the GPU runs use all eight MI250X
+                                                                                                                                                  GCDs through one MPI rank per GCD. The performance dif-
+6. Discussion
+                                                                                                                                                  ference is therefore a comparison between fully populated node
+6.1. Portability versus peak performance                                                                                                          configurations.
+    The results show that the OpenMP target port is best under-
+                                                                                                                                                  6.2. Bottlenecks and lessons learned
+stood as a full run-time modernisation rather than as a collection
+of isolated GPU directives. The exact agreement of the acceler-                                                                                       The operation profiles in Figure 6 explain both the speed-
+ated and non-accelerated TGV results in Figure 5 demonstrates                                                                                     ups and the remaining limits. On the GPU, flux evaluation
+that the numerical path has been preserved, while Figures 8 and 9                                                                                 becomes a comparatively small part of the iteration, while re-
+show that the same changes also improve the CPU-only imple-                                                                                       construction becomes the dominant cost. This is expected for
+mentation. This is important for a production Fortran solver: if                                                                                  high-order finite-volume schemes on unstructured meshes: re-
+the GPU branch required a separate numerical path, the cost of                                                                                    construction contains indirect stencil access, local polynomial
+maintaining and validating the code would grow rapidly.                                                                                           operations, nonlinear weights, and order-dependent temporary
+    The achieved speed-ups do not imply that directive-based                                                                                      storage. These features give more arithmetic work than a second-
+OpenMP automatically matches a hand-tuned architecture-specific                                                                                   order method, but they do not turn the solver into a dense linear-
+implementation. They show instead that a standards-based,                                                                                         algebra workload. Memory bandwidth, memory latency, and
+single-source strategy can deliver useful end-to-end acceleration                                                                                 irregular access patterns therefore remain central limitation of
+while preserving the CPU route. The fixed LUMI-G placements                                                                                       the unstructured mixed-element meshes used.
+
+                                                                                                                                             13
+                                                     20
+ Normalised time per iteration, T /Tv3 CPU,1 node
+
+
+
+                                                                                                                                               Speedup vs v3 CPU
+                                                                                                                                    nodes       1     2    4    8            16
+                                                    2−1                                                                             CPU        1.58 1.54 1.66 1.67          1.62
+                                                                                                                                    GPU        3.55 3.40 3.60 3.45          4.05
+
+
+                                                    2−2
+
+
+                                                    2−3
+                                                              v3 CPU measured
+                                                              v4 CPU measured
+                                                    2−4
+                                                              v4 GPU measured
+                                                              Ideal from v3 1 node
+                                                              Ideal from v4 CPU/GPU 1 node
+                                                    2−5
+                                                              V4 CPU scaling loss
+                                                              V4 GPU scaling loss
+
+                                                    2−6
+                                                          1                       2                           4                                         8                          16
+                                                                                                        Number of nodes
+                                                               Figure 8: Strong-scaling speed-up for the Taylor–Green vortex benchmark using the P3 reconstruction.
+
+
+
+     The second limiting factor is the strong-scaling communica-                                                         It must be stressed that the observed 2.71–4.05× node-level
+tion fraction. As the problem is divided over more nodes, the                                                       speed-up should not be compared directly with the approxi-
+local work per rank and per GCD decreases, and boundary and                                                         mately 60–70× ratio of theoretical GPU-to-CPU hardware peaks.
+inter-partition operations occupy a larger share of each iteration.                                                 Peak FP64 throughput assumes sustained, regular vector or ma-
+The halo-packing cost itself remains small in the profiles, which                                                   trix operations, while peak HBM bandwidth assumes contiguous
+supports the decision to use GPU-aware MPI and device-resident                                                      and coalesced streaming access; neither condition characterises
+buffers. The local maximum in the communication fraction at                                                         the dominant UCNS3D kernels. Reconstruction and flux eval-
+two nodes is consistent with the first introduction of inter-node                                                   uation involve indirect stencil gathers, irregular and limited
+transfers on LUMI, amplified by the partition interfaces and                                                        reuse, small order-dependent local operations, conditional con-
+rank-to-GCD mapping at that scale. Its reduction at four nodes                                                      trol flow, and private temporaries that increase register pressure
+reflects a more favourable communication-to-computation bal-                                                        and can reduce occupancy. The end-to-end measurements also
+ance rather than necessarily a lower absolute communication                                                         include boundary treatment, synchronisation, and MPI commu-
+cost; because the feature recurs across all implementations and                                                     nication, whose costs do not decrease in proportion to GPU
+three independent 100-iteration averages, it is more plausibly a                                                    FLOPS or HBM bandwidth. The measured acceleration there-
+systematic decomposition/topology effect than a cache or sam-                                                       fore represents a substantial application-level improvement over
+pling artefact. However, the boundary and communication share                                                       a fully populated 64-core CPU baseline for a production CFD
+still grows with node count, so further gains at scale will re-                                                     workload, rather than a claim of approaching the accelerator’s
+quire attention to partition quality, overlap of communication                                                      dense-arithmetic peak.
+and computation, and reduction of boundary-side work.
+     The comparison between P3 and P4 as shown in Figure 8                                                          6.3. Implications for future exascale systems
+and Figure 9 respectively, also shows that higher polynomial                                                            Future exascale systems are likely to be more heterogeneous,
+order does not guarantee proportionally larger GPU speed-up.                                                        not less. For high-order CFD solvers, this means that perfor-
+The P4 case carries more reconstruction work and larger private                                                     mance portability must become part of the numerical software
+temporaries, which increases register and memory pressure as                                                        design rather than an afterthought. The present results suggest
+well as indirect memory access. The port therefore benefits from                                                    that OpenMP can provide a practical route when the solver is
+case-specialised compile-time bounds and from keeping local                                                         refactored around explicit data lifetime, flat run-time arrays, reg-
+algebra explicit, but reconstruction remains the kernel family                                                      ular outer loops, target-callable routines, and GPU-aware MPI
+where further optimisation will have the largest effect.                                                            communication.
+
+                                                                                                               14
+                                                     20
+ Normalised time per iteration, T /Tv3 CPU,1 node
+
+
+
+                                                                                                                                               Speedup vs v3 CPU
+                                                                                                                                    nodes       1     2    4    8          16
+                                                    2−1                                                                             CPU        1.30 1.27 1.33 1.29        1.33
+                                                                                                                                    GPU        3.03 2.95 2.89 2.71        3.52
+
+
+                                                    2−2
+
+
+                                                    2−3
+                                                              v3 CPU measured
+                                                              v4 CPU measured
+                                                    2−4
+                                                              v4 GPU measured
+                                                              Ideal from v3 1 node
+                                                              Ideal from v4 CPU/GPU 1 node
+                                                    2−5
+                                                              V4 CPU scaling loss
+                                                              V4 GPU scaling loss
+
+                                                    2−6
+                                                          1                       2                           4                                         8                        16
+                                                                                                        Number of nodes
+                                                               Figure 9: Strong-scaling speed-up for the Taylor–Green vortex benchmark using the P4 reconstruction.
+
+
+
+    The benchmark-wide results in Figure 7 are particularly                                                         tems while keeping the scientific algorithm visible in Fortran
+promising because they cover both compact structured TGV                                                            and avoiding a permanent split between CPU and GPU solver
+cases and substantially larger hybrid unstructured aerodynamic                                                      branches.
+meshes. Although the production cases naturally exhibit differ-
+ent scaling behaviour from the canonical case, they maintain                                                        7. Conclusions
+strong practical efficiency and reveal a consistent set of optimisa-
+tion opportunities. This suggests that the current OpenMP target                                                         This paper has presented the transition of UCNS3D from
+strategy provides a robust foundation, with further gains ex-                                                       the v3 OpenMP CPU implementation to the v4 OpenMP target
+pected from focused improvements to reconstruction, boundary                                                        GPU implementation under the principle of one language, one
+processing, communication overlap, and rank/GCD placement.                                                          directive model, and one code base. The technical strategy
+    The 2.71–4.05× same-node acceleration is substantial in this                                                    combines MPI domain decomposition with OpenMP threading
+context because it is measured end-to-end against all 64 CPU                                                        for CPU builds and OpenMP target offload for the LUMI GPU
+cores and includes reconstruction, flux integration, boundary                                                       runs, while the ARCHER2 GPU development platform provides
+treatment, and MPI communication. The remaining gap relative                                                        an independent single-node P2 portability check. The main
+to theoretical hardware peak ratios is consistent with the indi-                                                    implementation themes are persistent device data management,
+rect addressing, irregular memory access, small local operations,                                                   flat run-time arrays, compile-time sizing of temporary storage,
+branch divergence, and register pressure inherent to high-order                                                     GPU-aware MPI halo exchange, target-compatible Fortran call
+unstructured CFD. These results therefore demonstrate practical                                                     structures, explicit target-clause auditing, and acceleration of
+and portable full-solver acceleration while identifying recon-                                                      the complete explicit reconstruction, gradient, flux, boundary,
+struction locality and temporary-storage pressure as the principal                                                  communication, and update path.
+targets for further optimisation.                                                                                        The port also audited OpenMP accelerated-region syntax
+    These results also point to a clear path for future devel-                                                      and target data clauses, including variable scope, mapping, and
+opment. Adaptive algorithms, implicit solvers, dynamic load                                                         declarations within device regions. Where appropriate, auto-
+balancing, and mixed-precision strategies can now be pursued                                                        mated code-review assistants supported source navigation and
+within the same accelerator-ready framework, with careful at-                                                       checklist-based inspection, while all findings remained subject
+tention to their numerical and performance implications. The                                                        to developer-led verification.
+one-language, one-directive-model approach therefore offers a                                                            The results demonstrate that the accelerated solver preserves
+sustainable route for extending UCNS3D on heterogeneous sys-                                                        the numerical behaviour of the CPU implementation while reduc-
+                                                                                                                    ing wall-clock iteration time on current heterogeneous systems.
+                                                                                                               15
+The Taylor–Green vortex dissipation histories are reproducible             [3] Jülich Supercomputing Centre, JUPITER Technical
+between accelerated and non-accelerated variants to machine                    Overview,    https://www.fz-juelich.de/en/jsc/
+precision on LUMI, and the single-node P2 ARCHER2 GPU                          jupiter/tech/, last updated 26 June 2026; accessed:
+development run independently reproduces the corresponding                     2026-07-30 (2026).
+LUMI result. The strong-scaling measurements show that the
+v4 restructuring improves the CPU-only code before additional              [4] Jülich Supercomputing Centre, JUPITER User Documenta-
+GPU acceleration is applied. More broadly, the work shows that                 tion: Hardware Overview, https://apps.fz-juelich.
+non-vendor-specific OpenMP can be a viable path for preparing                  de/jsc/hps/jupiter/configuration.html,            ac-
+mature high-order CFD solvers for future exascale architectures,               cessed: 2026-07-30 (2026).
+provided that the port is treated as a full run-time transforma-           [5] High-Performance Computing Center Stuttgart, HPE Cray
+tion rather than a kernel-by-kernel annotation exercise. For                   EX4000 (Hunter), https://www.hlrs.de/solutions/
+UCNS3D, the decisive changes were keeping data resident on                     systems/hunter, accessed: 2026-07-30 (2026).
+the device, replacing GPU-unfriendly derived-type access with
+flat arrays, making temporary storage explicit at compilation,             [6] F. Witherden, A. Farrington, P. Vincent, Pyfr: An open
+avoiding non-portable dependencies for small local algebra, and                source framework for solving advection-diffusion type
+communicating halo data directly from device buffers. Build-                   problems on streaming architectures using the flux recon-
+ing on this foundation, future work will pursue accelerating the               struction approach, Computer Physics Communications
+implicit time stepping, real-gas models, and introducing mixed-                185 (11) (2014) 3028–3040. doi:10.1016/j.cpc.2014.
+precision arithmetic within the same single-source OpenMP                      07.011.
+framework.
+                                                                           [7] D. Moxey, C. D. Cantwell, Y. Bao, A. Cassinelli, G. Cas-
+                                                                               tiglioni, E.-J. Chun, E. Juda, E. Kazemi, K. Lackhove,
+Acknowledgements                                                               J. Marcon, G. Mengaldo, D. Serson, M. Turner, H. Xu,
+                                                                               J. Peiró, R. M. Kirby, S. J. Sherwin, Nektar++: Enhancing
+    Software development and associated technical staff effort
+                                                                               the capability and application of high-fidelity spectral/hp
+underpinning this work were funded under the embedded Com-                     element methods, Computer Physics Communications 249
+putational Science and Engineering (eCSE) programme of the                     (2020) 107110. doi:10.1016/j.cpc.2019.107110.
+UKRI-funded ARCHER2 UK National Supercomputing Service,
+through project ARCHER2-eCSE11-3, “Evolving UCNS3D                         [8] D. Renner, J. Xing, B. Xia, H. Wüstenberg, J. Ye,
+CFD Software to Heterogeneous Exascale Systems via OpenMP”.                    D. Moxey, M. Kirby, S. Sherwin, C. Cantwell, From ker-
+This work used the ARCHER2 UK National Supercomputing                          nels to solvers: Performance-portable high-order pde sim-
+Service (https://www.archer2.ac.uk). We also acknowledge the                   ulation in Nektar++, Poster, ARCHER2 Celebration of
+EuroHPC Joint Undertaking for awarding project ID EHPC-                        Science (2026). doi:10.5281/zenodo.19254088.
+DEV-2025D04-111, “High-Order Finite-Volume Optimisation”
+(HOVE4), access to the EuroHPC supercomputer LUMI, hosted                  [9] E. Ferrer, G. Rubio, G. Ntoukas, W. Laskowski, O. A. Mar-
+by CSC (Finland) and the LUMI consortium, through a Eu-                        iño, S. Colombo, A. Mateo-Gabín, H. Marbona, F. Man-
+roHPC Development Access call.                                                 rique de Lara, D. Huergo, J. Manzanero, A. M. Rueda-
+                                                                               Ramírez, D. A. Kopriva, E. Valero, HORSES3D: A high-
+                                                                               order discontinuous galerkin solver for flow simulations
+Data availability                                                              and multi-physics applications, Computer Physics Com-
+                                                                               munications 287 (2023) 108700. doi:10.1016/j.cpc.
+    The datasets, meshes, input files, and post-processing scripts
+                                                                               2023.108700.
+used in this study will be made available at a free-access reposi-
+tory upon publication.                                                    [10] NUMATH Group, HORSES3D GPU repository, https:
+                                                                               //github.com/loganoz/horses3d-gpu/, accessed 28
+References                                                                     July 2026 (2026).
+                                                                          [11] M. Kurz, D. Kempf, M. P. Blind, P. Kopper, P. Offenhäuser,
+ [1] G. Beckett, J. Beech-Brandt, K. Leach, Z. Payne, A. Simp-
+     son, L. Smith, A. Turner, A. Whiting, ARCHER2 Ser-                        A. Schwarz, S. Starr, J. Keim, A. Beck, GALÆXI: Solving
+     vice Description, Tech. rep., Zenodo (Dec. 2024). doi:                    complex compressible flows with high-order discontinuous
+     10.5281/zenodo.14507040.                                                  galerkin methods on accelerator-based systems, Computer
+     URL https://doi.org/10.5281/zenodo.14507040                               Physics Communications 306 (2025) 109388. doi:10.
+                                                                               1016/j.cpc.2024.109388.
+ [2] LUMI User Documentation, LUMI System Ar-
+                                                                          [12] OpenMP Architecture Review Board, OpenMP Applica-
+     chitecture   and    Hardware Overview, https:
+     //docs.lumi-supercomputer.eu/hardware/,                                   tion Programming Interface Version 5.2 (2021).
+     accessed: 2026-07-30 (2026).                                              URL https://www.openmp.org/specifications/
+
+
+
+                                                                     16
+[13] A. F. Antoniadis, D. Drikakis, P. S. Farmakis, L. Fu,               [23] P. Tsoutsanis, D. Drikakis, A high-order finite-volume
+     I. Kokkinakis, X. Nogueira, P. A. Silva, M. Skote,                       method for atmospheric flows on unstructured grids, Jour-
+     V. Titarev, P. Tsoutsanis, UCNS3D: An open-source high-                  nal of Coupled Systems and Multiscale Dynamics 4 (2016)
+     order finite-volume unstructured CFD solver, Computer                    170–186. doi:10.1166/jcsmd.2016.1104.
+     Physics Communications 279 (2022) 108453. doi:https:
+     //doi.org/10.1016/j.cpc.2022.108453.                                [24] P. Tsoutsanis, N. Simmonds, A. Gaylard, Implementation
+                                                                              of a low-Mach number modification for high-order finite-
+[14] P. Tsoutsanis, V. Titarev, D. Drikakis, WENO schemes                     volume schemes for arbitrary hybrid unstructured meshes,
+     on arbitrary mixed-element unstructured meshes in three                  in: ECCOMAS Congress 2016, Crete, Greece, 2016. doi:
+     space dimensions, Journal of Computational Physics                       10.7712/100016.2004.8545.
+     230 (4) (2011) 1585–1601.
+                                                                         [25] A. Antoniadis, D. Drikakis, I. W. Kokkinakis, P. Tsout-
+[15] P. Tsoutsanis, A. Antoniadis, D. Drikakis, WENO schemes                  sanis, Z. Rana, High-order methods for hypersonic shock
+     on arbitrary unstructured meshes for laminar, transitional               wave turbulent boundary layer interaction flow, in: 20th
+     and turbulent flows, Journal of Computational Physics 256                AIAA International Space Planes and Hypersonic Sys-
+     (2014) 254–276.                                                          tems and Technologies Conference, Vol. 3524, 2015. doi:
+                                                                              10.2514/6.2015-3524.
+[16] P. Tsoutsanis, M. Dumbser, Arbitrary high order central
+     non-oscillatory schemes on mixed-element unstructured               [26] A. Antoniadis, P. Tsoutsanis, D. Drikakis, Numerical accu-
+     meshes, Computer and Fluids 225 (2021). doi:10.1016/                     racy in RANS computations of high-lift multi-element air-
+     j.compfluid.2021.104961.                                                 foil and aircraft configurations, in: 53rd AIAA Aerospace
+                                                                              Sciences Meeting, Vol. 0317, 2015. doi:10.2514/6.
+[17] P. Tsoutsanis, Stencil selection algorithms for WENO                     2015-0317.
+     schemes on unstructured meshes, Journal of Computa-
+     tional Physics: X 4 (2019). doi:10.1016/j.jcpx.2019.                [27] A. F. Antoniadis, P. Tsoutsanis, D. Drikakis, Assess-
+     100037.                                                                  ment of high-order finite volume methods on unstructured
+                                                                              meshes for RANS solutions of aeronautical configurations,
+[18] P. Tsoutsanis, Extended bounds limiter for high-order                    Computers and Fluids 146 (2017) 86–104. doi:https:
+     finite-volume schemes on unstructured meshes, Journal                    //doi.org/10.1016/j.compfluid.2017.01.002.
+     of Computational Physics 362 (2018) 69–94. doi:https:
+     //doi.org/10.1016/j.jcp.2018.02.009.                                [28] F. Ricci, P. A. Silva, P. Tsoutsanis, A. F. Antoniadis,
+                                                                              Hovering rotor solutions by high-order methods on un-
+[19] P. Tsoutsanis, A. E. Mayowa, M. A. Carriba, A. A.                        structured grids, Aerospace Science and Technology 97
+     Perez, S. Martin, CWENO Finite-Volume Interface                          (2020) 105648. doi:https://doi.org/10.1016/j.
+     Capturing Schemes for Multicomponent Flows Using                         ast.2019.105648.
+     Unstructured Meshes, Journal of Scientific Comput-
+     ing 89 (2021) 64. doi:https://doi.org/10.1007/                      [29] P. A. Silva, P. Tsoutsanis, A. F. Antoniadis, Simple multi-
+     s10915-021-01673-y.                                                      ple reference frame for high-order solution of hovering
+                                                                              rotors with and without ground effect, Aerospace Sci-
+[20] P. Tsoutsanis, M. S. S. Pavan Kumar, P. S. Farmakis, A                   ence and Technology 111 (2021) 106518. doi:https:
+     relaxed a posteriori MOOD algorithm for multicompo-                      //doi.org/10.1016/j.ast.2021.106518.
+     nent compressible flows using high-order finite-volume
+     methods on unstructured meshes, Applied Mathematics                 [30] P. A. Silva, P. Tsoutsanis, A. Antoniadis, Numerical in-
+     and Computation 437 (2023) 127544. doi:https://doi.                      vestigation of full helicopter with and without ground ef-
+     org/10.1016/j.amc.2022.127544.                                           fect, Aerospace Science and Technology 122 (2) (2022).
+                                                                              doi:10.1016/j.ast.2022.107401.
+[21] E. M. Adebayo, P. Tsoutsanis, K. W. Jenkins, Applica-
+     tion of central-weighted essentially non-oscillatory finite-        [31] P. A. S. F. D. Silva, P. Tsoutsanis, J. R. Pinheiro Vaz,
+     volume interface-capturing schemes for modeling cavi-                    M. M. Macias, A comprehensive cfd investigation of tip
+     tation induced by an underwater explosion, Fluids 9 (2)                  vortex trajectory in shrouded wind turbines using compress-
+     (2024). doi:10.3390/fluids9020033.                                       ible RANS solver, Energy 294 (2024). doi:10.1016/j.
+                                                                              energy.2024.130929.
+[22] P. Tsoutsanis, I. W. Kokkinakis, L. Könözsy, D. Drikakis,
+     R. J. Williams, D. L. Youngs, Comparison of structured-             [32] T. Piovesan, M. Migliorini, P. K. Zachos, P. Tsoutsanis, Dy-
+     and unstructured-grid, compressible and incompressible                   namic swirl distortion characteristics in S-shaped diffusers
+     methods using the vortex pairing problem, Computer Meth-                 using UCNS3D and time-resolved, stereo PIV methods, in:
+     ods in Applied Mechanics and Engineering 293 (2015) 207–                 AIAA SCITECH 2024 Forum, 2024, pp. 5–9.
+     231. doi:https://doi.org/10.1016/j.cma.2015.
+     04.010.                                                             [33] P. Tsoutsanis, A. Antoniadis, K. Jenkins, Improvement of
+                                                                              the computational performance of a parallel unstructured
+
+                                                                    17
+     WENO finite volume CFD code for Implicit Large Eddy                  [45] D. Lusher, N. Sandham, Assessment of low-dissipative
+     Simulation, Computers and Fluids 173 (2018) 157–170.                      shock-capturing schemes for the compressible Taylor-
+     doi:10.1016/j.compfluid.2018.03.012.                                      Green vortex, AIAA Journal 59 (2) (2021) 533–545.
+                                                                               doi:10.2514/1.J059672.
+[34] T. Ponweiser, P. Tsoutsanis, Optimising UCNS3D, a high-
+     order finite-volume WENO scheme code for arbitrary un-               [46] J.-B. Chapelier, D. J. Lusher, W. Van Noordt, C. Wen-
+     structured meshes, PRACE-HOVE 1 report (2017).                            zel, T. Gibis, P. Mossier, A. Beck, G. Lodato, C. Brehm,
+     URL https://prace-ri.eu/wp-content/uploads/                               M. Ruggeri, C. Scalo, N. Sandham, Comparison of high-
+     WP222.pdf                                                                 order numerical methodologies for the simulation of the su-
+                                                                               personic taylor-green vortex flow, Physics of Fluids 36 (5)
+[35] A. Shamakina, P. Tsoutsanis, Optimisation of the higher-                  (2024). doi:10.1063/5.0206359.
+     order finite-volume unstructured code enhancement for
+     compressible turbulent flows, PRACE-HOVE 2 report                    [47] M. Park, J. Morgenstern, Summary and statistical analysis
+     (2019).                                                                   of the first AIAA sonic boom prediction workshop, Jour-
+     URL https://prace-ri.eu/wp-content/uploads/                               nal of Aircraft 53 (2) (2016) 578–598. doi:10.2514/1.
+     WP288.pdf                                                                 C033449.
+[36] P. Tsoutsanis, Knl performance comparison UCNS3D,                    [48] NASA, AIAA CFD High-Lift Prediction Workshop, page
+     ARCHER performance report (2017) 157–170.                                 last updated January 30, 2026; accessed July 22, 2026
+     URL www.archer.ac.uk/community/benchmarks/                                (2026).
+     archer-knl/KNLperfUCNS3D.pdf                                              URL             https://www.nasa.gov/reference/
+                                                                               aiaa-cfd-high-lift-prediction-workshop/
+[37] V. Titarev, P. Tsoutsanis, D. Drikakis, WENO schemes for
+     mixed-element unstructured meshes, Communications in                 [49] AIAA CFD High Lift Prediction Workshop Committee,
+     Computational Physics 8 (3) (2010) 585–609.                               5th AIAA CFD High Lift Prediction Workshop (HLPW-5),
+                                                                               accessed July 22, 2026 (2024).
+[38] M. Dumbser, M. Kaser, V. Titarev, E. Toro, Quadrature-                    URL       https://hiliftpw.larc.nasa.gov/index.
+     free non-oscillatory finite volume schemes on unstructured                html
+     meshes for nonlinear hyperbolic systems, Journal of Com-
+     putational Physics 226 (1) (2007) 204–243.                           [50] D. S. Lacy, A. M. Clark, Definition of initial landing and
+                                                                               takeoff reference configurations for the high lift common
+[39] D. Levy, G. Puppo, G. Russo, Central weno schemes for                     research model (CRM-HL), in: AIAA AVIATION 2020
+     hyperbolic systems of conservation laws, ESAIM: Mathe-                    Forum, 2020. doi:10.2514/6.2020-2771.
+     matical Modelling and Numerical Analysis 33 (3) (1999)
+     547–571. doi:10.1051/m2an:1999152.                                   [51] J. C. Lin, L. P. Melton, J. A. Hannon, M. Koklu, M. Y.
+                                                                               Andino, Semispan test results of a conventional high-lift
+[40] R. Borges, M. Carmona, B. Costa, W. S. Don, An im-                        common research model in landing configuration, Tech.
+     proved weighted essentially non-oscillatory scheme for                    Rep. NASA/TP-20220008270, NASA Langley Research
+     hyperbolic conservation laws, Journal of Computational                    Center (2022).
+     Physics 227 (6) (2008) 3191–3211. doi:https://doi.                        URL             https://ntrs.nasa.gov/citations/
+     org/10.1016/j.jcp.2007.11.038.                                            20220008270
+[41] V. Maltsev, M. Skote, P. Tsoutsanis, High-order hybrid               [52] NASA Advanced Supercomputing Division, High-lift
+     DG-fv framework for compressible multi-fluid problems                     common research model (CRM-HL) WMLES, page last
+     on unstructured meshes, Journal of Computational Physics                  updated June 15, 2026; accessed July 22, 2026 (2026).
+     502 (2024). doi:10.1016/j.jcp.2024.112819.                                URL        https://www.nas.nasa.gov/LAVA/unst_
+[42] E. Toro, M. Spruce, W. Speares, Restoration of the contact                docs/tutorials/crm_highlift/crm_highlift/
+     surface in the HLL-Riemann solver, Shock Waves 4 (1)                 [53] AIAA CFD High Lift Prediction Workshop Committee,
+     (1994) 25–34.                                                             HLPW6 Test Cases, last updated July 1, 2026; accessed
+[43] S. Gottlieb, C.-W. Shu, Total variation diminish-                         July 22, 2026 (2026).
+     ing Runge-Kutta schemes, Mathematics of Compu-                            URL https://aiaa-hlpw.org/HLPW6/cases
+     tation 67 (221) (1998) 73–85.      doi:10.1090/                      [54] V. Maltsev, D. Yuan, K. W. Jenkins, M. Skote, P. Tsout-
+     S0025-5718-98-00913-2.                                                    sanis, Hybrid discontinuous Galerkin-finite volume tech-
+[44] R. J. Spiteri, S. J. Ruuth, A new class of optimal high-order             niques for compressible flows on unstructured meshes,
+     strong-stability-preserving time-stepping schemes, SIAM                   Journal of Computational Physics 473 (2023) 111755. doi:
+     Journal of Numerical Analysis 40 (2) (2002) 469–491.                      https://doi.org/10.1016/j.jcp.2022.111755.
+
+
+
+                                                                     18
+

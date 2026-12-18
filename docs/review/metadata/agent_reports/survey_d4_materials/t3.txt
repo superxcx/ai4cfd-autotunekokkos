@@ -1,0 +1,1465 @@
+Mapping Sparse Triangular Solves to GPUs
+via Fine-grained Domain Decomposition
+
+arXiv:2508.04917v1 [cs.PF] 6 Aug 2025
+
+Atharva Gondhalekar∗
+
+Kjetil Haugen†
+
+Abstract. Sparse linear systems are typically
+solved using preconditioned iterative methods, but applying preconditioners via sparse triangular solves introduces bottlenecks due to irregular memory accesses and
+data dependencies. This work leverages fine-grained domain decomposition to adapt triangular solves to the
+GPU architecture. We develop a fine-grained domain
+decomposition strategy that generates non-overlapping
+subdomains, increasing parallelism in the application of
+preconditioner at the expense of a modest increase in
+the iteration count for convergence. Each subdomain
+is assigned to a thread block and is sized such that the
+subdomain vector fits in the GPU shared memory, eliminating the need for inter-block synchronization and reducing irregular global memory accesses.
+Compared to other state-of-the-art implementations using the ROCmTM software stack, we achieve a
+10.7× speedup for triangular solves and a 3.2× speedup
+for the ILU0-preconditioned biconjugate gradient stabilized (BiCGSTAB) solver on the AMD InstinctTM
+MI210 GPU.
+1 Introduction Partial differential equations
+(PDEs) model complex phenomena in fields such as astrophysics [20], finance [13], and fluid dynamics [18].
+Discretizing PDEs using time-implicit methods generates systems of sparse linear systems, typically solved
+using iterative methods. To accelerate convergence,
+iterative solvers often rely on preconditioners applied
+through triangular solves, which introduce challenges
+due to irregular memory access and data dependencies. Figure 1.1 shows the kernel runtime breakdown for preconditioned biconjugate gradient stabilized
+(BiCGSTAB) solver in the Open Porous Media (OPM)
+simulator [4] on the AMD InstinctTM MI210 GPU. The
+solver operates on a 3 × 3 block sparse row (BSR)
+matrix from a 3D Laplacian [2] with 4M rows and
+∗ Dept. of Electrical and Computer Engineering, Virginia Tech,
+Blacksburg, VA, USA (atharva1@vt.edu).
+† Haugen Labs, (kjteil@haugenlabs.com).
+‡ Advanced
+Micro Devices, Inc., Austin, TX, USA
+(thomas.gibson@amd.com).
+§ Dept. of Computer Science, Virginia Tech, Blacksburg, VA,
+USA (wfeng@vt.edu).
+
+Thomas Gibson‡
+
+Wu-chun Feng§
+
+28M columns. Over 90% of the runtime is spent in
+rocSPARSE [9] triangular solve kernels. Commonly used
+strategies for improving the performance of these iterative solvers are (1) synchronization-free parallel algorithms [27, 28], (2) DAG-based solves with explicit
+dependency mapping [21, 5], (3) reduced and mixedprecision solvers [17, 16], (4) Krylov subspace recycling [14, 29], and (5) domain decomposition techniques
+for distributed systems [31, 30]; see §6 for details on this
+related work.
+
+Figure 1.1: Runtime breakdown of BiCGSTAB on AMD
+InstinctTM MI210.
+Some combination of the above optimizations is typically used with domain decomposition, which traditionally maps each subdomain to a separate node in multinode systems. In contrast, we propose a fine-grained
+domain decomposition approach such that when computing triangular solves, we map each subdomain to a
+compute unit (CU) on a GPU, enabling the use of fast
+shared memory for vector data, and confine dependency
+resolution within CUs via GPU thread block-level synchronization or busy-waiting, avoiding costly inter-block
+dependency resolution. Fine-grained domain decomposition increases parallelism in sparse triangular solves at
+the cost of more iterations for convergence. This work
+examines the effect of fine-grained decomposition on the
+performance and convergence of BiCGSTAB solver. In
+all, we make the following contributions in this work:
+• GPU-centric domain decomposition that maps subdomains to individual compute units (CUs) while computing triangular solves.
+• Multi-dimensional optimizations for triangular solves
+on matrices with subdomains, including:
+– Domain decomposition with subdomain sizes tuned
+to fit vector data in shared memory, reducing
+irregular accesses.
+
+– Spin-loop and DAG-based triangular solves for
+matrices with non-overlapping subdomains.
+– Fused lower/upper triangular solves within subdomains.
+• Sparse triangular solves on subdomains with associated optimizations achieving:
+– 10.7× geometric mean speedup over rocSPARSE for
+triangular solve on AMD Instinct MI210 GPU.
+– Overall 3.2× geometric mean speedup for
+BiCGSTAB solver on AMD Instinct MI210
+GPU, despite a 1.6× increase in iteration count.
+– Near-linear speedup for triangular solve kernel on
+up to 8 AMD Instinct MI210 GPUs for problems
+large enough to saturate all GPUs.
+We evaluate the impact of fine-grained domain decomposition on both the performance and convergence of a
+GPU-based BiCGSTAB solver using compressed sparse
+row (CSR) and BSR inputs. For BSR, we use a block
+size of 3 × 3, motivated by oil and gas applications where
+PDE discretizations yield three unknowns per cell. To
+the best of our knowledge, domain decomposition at this
+level of granularity has not been previously explored.
+2 Background In iterative solvers, a preconditioner is applied to the intermediate solution to accelerate convergence by reducing the iteration count [4, 30].
+This work employs the ILU0 preconditioner (i.e., incomplete LU factorization with 0 fill-in) for the BiCGSTAB
+solver. ILU0-preconditioned BiCGSTAB is an important solver in many industrial applications, for example,
+oil and gas applications such as reservoir simulations [4].
+Algorithm 2.1 describes the implementation of a
+preconditioned BiCGSTAB [30] solver. This work
+uses the BiCGSTAB implementation from the Open
+Porous Media (OPM) initiative [4] as the baseline and
+evaluates the impact of domain decomposition and
+associated optimizations for sparse triangular solves on
+the performance and convergence of the solver.
+We profile read/write bandwidths of the most expensive kernels in the ILU0-preconditioned BiCGSTAB
+solver [4] on an AMD InstinctTM MI210 GPU using the
+rocprof [8] profiler. As shown in Table 2.1, triangular
+solve kernels use only a small fraction of peak bandwidth, while kernels such as rocblas_dot reach up to
+75%. This evaluation highlights the limitations of triangular solve kernels in effectively utilizing the available memory bandwidth. We address these bottlenecks
+by using domain decomposition. The next section, §3,
+presents our approach for domain decomposition.
+aOur work differs from the existing work on sparse
+triangular solves and domain decomposition (as detailed
+in §6) in the following ways:
+• GPU-oriented domain decomposition: While
+domain decomposition has been explored previously,
+
+Algorithm 2.1 Preconditioned BiCGSTAB [33, 30]
+Input: Matrix A, right-hand side b, initial guess x0 , lower
+and upper preconditioners K1 and K2 , and tolerance ϵ0
+Output: Solution vector x
+Initialize y0 ← K2 x0
+Initialize r0 ← K1 −1 b − K1 −1 AK2 −1 y0
+Initialize p0 ← r0 , ρ0 ← (r0 · r0 )
+for j ← 0 to maximum iterations do
+vj ← K1 −1 AK2 −1 pj ; // rocSPARSE triangular
+solves [9]
+αj ← ρj /(vj · r0 )
+sj ← rj − αj vj
+tj ← K1 −1 AK2 −1 s; j
+// rocSPARSE triangular
+solves [9]
+ωj ← (tj · sj )/(tj · tj )
+yj+1 ← yj + αj pj + ωj sj
+rj+1 ← sj − ωj tj
+if ∥rj+1 ∥ < ϵ0 then
+break
+ρj+1 ← (rj+1 · r0 )
+βj ← (αj /ωj )(ρj+1 /ρj )
+pj+1 ← rj+1 + βj (pj − ωj vj )
+xj+1 ← K2 −1 yj+1 ; // rocSPARSE triangular solve [9]
+
+Table 2.1: Read/Write Bandwidth of Five Most Expensive Kernels in OPM BiCGSTAB on the AMD
+InstinctTM MI210 GPU [4]. The input matrix is a
+discretized Laplacian with 4-million rows & 28-million
+non-zeros. The peak read/write theoretical bandwidths
+on AMD InstinctTM MI210 GPU is 1.6 TB/s [1]. The
+kernel bsrxmv_3x3_kernel refers to the block sparse
+matrix-vector multiply computation.
+Kernel Name
+bsrsv_upper_shared
+bsrsv_lower_shared
+bsrxmv_3x3_kernel
+rocblas_axpy_kernel
+rocblas_dot_kernel_inc1
+
+Read
+Bandwidth
+(GB/s)
+229.23
+230.88
+832.55
+816.71
+1291.03
+
+Write
+Bandwidth
+(GB/s)
+23.82
+24.14
+31.02
+395.54
+2.83
+
+we focus on its effects with a GPU architecture
+in mind. We design subdomains such that each
+subdomain is mapped to a GPU compute unit. This
+approach increases parallelism but requires additional
+solver iterations.
+• Optimizations for triangular solves: Prior work
+on optimizing synchronization-free and DAG-based
+methods respect the dependencies between rows to
+correctly apply preconditioning. In contrast, we
+explore optimizations for triangular solves using
+synchronization-free and DAG-based methods on ma-
+
+trices with non-overlapping subdomains. To optimize
+performance, we keep subdomain sizes small enough
+for vector data to fit in shared memory, thus reducing
+irregular memory accesses to global memory.
+• Case study with BiCGSTAB and ILU0: We use
+the ILU0-preconditioned BiCGSTAB as a case study
+to evaluate the impact of our sparse triangular-solve
+optimizations enabled by fine-grained domain decomposition. While this solver-preconditioner pair is used
+for demonstration, our approach generalizes to other
+iterative solvers that rely on preconditioners involving triangular solves, such as conjugate gradient and
+Gauss-Seidel with preconditioners, like ILU-k and incomplete Cholesky. It can also extend to triangular solves used as smoothers in algebraic multigrid
+(AMG) methods.
+3 Fine-grained Domain Decomposition Domain decomposition methods are based on the principle of divide-and-conquer and are commonly used for
+solving partial differential equations in two- or threedimensional domains [30]. These techniques allow for
+added parallelism by dividing the computational domain into non-overlapping regions that can be processed
+simultaneously. However, this added parallelism often
+comes at the cost of additional iterations until the solver
+converges [15].
+The domain decomposition method employed in
+this work begins with partitioning the input matrix.
+When the geometry of the grid is known, simple geometric cuts along the domain can identify partition labels
+for matrix rows. Alternatively, graph-based partitioning can assign labels to vertices. This work leverages
+both techniques: (1) geometric cuts to partition the domain and reorder the input matrix and (2) graph-based
+partitioning using METIS [25, 12], followed by graph
+reordering.
+Algorithm 3.1 presents our implementation of partitioning based on geometric cuts. The algorithm maps
+each grid point to a unique subdomain, assigning the
+same label to all points within a single geometric cut.
+In this work, we use a domain decomposition approach
+that constructs a preconditioner with non-overlapping
+subdomains, enabling triangular solves to be computed
+in parallel across the subdomains. In addition, we use
+partitions of uniform size, where each partition contains
+the same number of rows.
+
+Algorithm 3.1 Partitioning Using Geometric Cuts for
+Cartesian Grids
+Input: Grid dimensions (nx , ny , nz ), subdomain dimensions
+(nblkx , nblky , nblkz )
+Output: Partition labels part_id for all vertices
+bx ← nx /nblkx
+by ← ny /nblky
+for i ← 0 to nx − 1 do
+ibx ← ⌊i/nblkx ⌋
+for j ← 0 to ny − 1 do
+jby ← ⌊j/nblky ⌋
+for k ← 0 to nz − 1 do
+kbz ← ⌊k/nblkz ⌋
+gidx ← i + nx (j + ny k)
+pidx ← ibx + bx (jby + by kbz)
+part_id[gidx] ← pidx
+
+permutation that rearranges the rows of the matrix
+according to their partition labels.
+We then apply the row permutation to the original
+sparse matrix, resulting in a reordered matrix where
+rows belonging to the same partition are arranged consecutively, ensuring that subdomains are clearly delineated. The final step involves removing the connections
+between the partitions.
+Algorithm 3.2 shows our CSR matrix reordering
+approach. For a given row r in the original matrix,
+pmap[r] gives the reordered row index. Conversely, for
+a row j in the reordered matrix, inv_pmap[j] gives the
+corresponding row index in the original matrix. The
+permutation map pmap is used to reorder the rows and
+populate the new CSR row pointers. When populating
+column indices, we use the inverse permutation map
+inv_pmap to map each column index in the original
+matrix to its new position in the reordered matrix.
+
+3.2 Removing inter-partition dependencies
+After applying the row permutation to the original matrix, we iterate over the reordered matrix and remove all
+nonzero elements outside the (P × P ) window along the
+diagonal, where P represents the number of rows in a
+partition. We perform ILU0 factorization on the matrix
+generated after dropping the inter-subdomain connections (nonzeros). The resulting matrix from the ILU0
+decomposition serves as our preconditioner, and triangular solves are applied using this preconditioner as the
+input matrix. For all operations other than triangu3.1 Matrix reordering After creating partition lar solves, we use the partitioned and reordered matrix
+labels for the entire grid, we map them to the vertices without dropping the inter-subdomain connections.
+Figure 3.1 below illustrates the domain decomposiof the sparse matrix representation of the grid. Next,
+we generate a row permutation by grouping matrix rows tion approach used in this work, starting from the disassociated with unique partition labels. We renumber cretization of the Laplacian equation. The unmodified
+the vertices based on their labels, producing a row discretization is shown in Figure 3.1a. The input matrix
+
+Algorithm 3.2 CSR Matrix Reordering Based on Row
+Permutation
+
+proaches. Synchronization-free methods rely on busywait loops, where threads stall until dependencies are
+Input: Original CSR matrix A, row permutation pmap[], resolved. DAG-based methods construct a dependency
+inverse inv_pmap[]
+graph during an analysis phase and traverse it in a soOutput: Reordered CSR matrix P
+lution phase. While DAG methods expose more paralnrows ← A.nrows
+lelism, they introduce nontrivial overhead during DAG
+nnz ← A.nnz
+construction [5, 27].
+Allocate CSR matrix P with nrows rows and nnz nonzeros
+Operating on matrices with non-overlapping subInitialize arrays rowptr, colidx, values
+domains
+enables optimizations that are not feasible for
+rowptr[0] ← 0
+triangular
+solve library implementations designed for
+for i ← 0 to nrows − 1 do
+general matrices. This section details how we map the
+k ← pmap[i]
+rowptr[i + 1] ← A.rowptr[k + 1] − A.rowptr[k]
+problem of triangular solves on subdomains to GPUs for
+both synchronization-free and DAG-based approaches.
+for i ← 0 to nrows − 1 do
+Each subdomain is assigned to a unique thread block
+rowptr[i + 1] ← rowptr[i + 1] + rowptr[i]
+on the GPU. The size of the subdomain is chosen to be
+n←0
+small enough so that the vector data associated with it
+for i ← 0 to nrows − 1 do
+can fit entirely in shared memory. For example, with
+m ← pmap[i]
+64 KB of shared memory per thread block on AMD
+for j ← A.rowptr[m] to A.rowptr[m + 1] − 1 do
+InstinctTM MI210 GPUs, the maximum subdomain size
+k ← inv_pmap[A.colidx[j]]
+that allows storing vector data entirely in shared memcolidx[n] ← k
+ory is 8,192 rows of double-precision data. This section
+values[n] ← A.values[j]
+also explores additional optimization opportunities via
+n←n+1
+ILDU0 decomposition and kernel fusion.
+Sort colidx[rowptr[i]. . . rowptr[i+1]]
+
+(a) Discretization (b) Partitioning & (c) Without interof 3D Laplacian reordering
+partition nonzeros
+
+Figure 3.1: Process of domain decomposition.
+is partitioned into eight partitions after computing the
+row permutation and reordering. The reordered matrix
+is shown in Figure 3.1b above. Finally, nonzero elements
+outside the partitions are removed from the sparse matrix, and the resulting matrix used in preconditioning is
+shown above in Figure 3.1c.
+Figure 3.1 above shows a significant reduction in
+nonzero elements after domain decomposition. In our
+implementation, we select the size of the subdomains
+such that the number of nonzeros removed remains
+a small fraction of the total nonzeros in the original
+matrix.
+
+4.1 Synchronization-free triangular solves
+on non-overlapping subdomains This work uses
+the synchronization-free sparse triangular solve kernels
+from the rocSPARSE [9] library as the baseline for
+comparison. Figure 4.1a below shows the design of a
+parallel triangular solve, where each thread is assigned
+to a row of the lower triangular matrix and enters
+a spin loop, waiting for dependent rows to complete.
+Figure 4.1b below shows the wavefront-based variant
+used in rocSPARSE, where wavefronts (group of threads)
+are assigned to rows and iterate over nonzero elements
+once dependencies are resolved.
+
+(a) Lower triangular solve
+with threads assigned to
+rows.
+
+(b) Triangular solve with
+wavefronts assigned to rows.
+
+Figure 4.1: Lower triangular solves: threads/wavefronts
+assigned to rows.
+
+We extend this baseline in two key ways: (1) each
+4 GPU-Centric Triangular Solves on Sub- subdomain is explicitly assigned to a thread block, and
+domains Parallel triangular solves are broadly clas- (2) partial sums are computed in shared memory. This
+sified into synchronization-free and DAG-based ap- is feasible because subdomain sizes are selected such
+
+that a shared array of size equal to the number of
+subdomain rows can fit entirely in shared memory (local
+data share or LDS —– the register-adjacent memory on
+AMD GPUs).
+Algorithm 4.1 below outlines our implementation of
+synchronization-free triangular solves using spin loops
+and shared memory. In our approach, the algorithm is
+applied to sparse matrices stored in either CSR or BSR
+formats. At runtime, each thread block is mapped to a
+subdomain, each wavefront in a thread block is assigned
+to a row, and threads within a wavefront process the
+row’s nonzero columns in parallel. For BSR inputs with
+3 × 3 blocks, each nonzero block, consisting of nine
+elements, is loaded into memory that is local to the
+thread responsible for processing it. This allows threads
+to have fast accesses to all the elements of the block
+during computation, minimizing latency from memory
+accesses.
+Algorithm 4.1 Lower Triangular Solve with Spin
+Loops and Shared Partial Sums
+Input: Lower triangular matrix L, RHS vector b, subdomain partitioning, per-subdomain done flags (initialized to 0)
+Output: Solution vector x (initialized to zero before call)
+// Process each subdomain in parallel
+foreach subdomain s in parallel do
+// Per-row partial sums buffer
+shared: sum[]
+// Zero out per-row partial sums
+foreach row i ∈ s in parallel do
+sum[ i − sstart ] ← 0
+__syncthreads()
+// Compute each row via spin-loops
+foreach row i ∈ s in parallel do
+for each j < i with L[i][j] ̸= 0 do
+while not atomic_load(done[j]) do
+continue
+sum[ i − sstart ] + = L[i][j] × x[j]
+// Update row solution and done array
+x[i]
+←
+(b[i] − sum[ i − sstart ]) / L[i][i]
+atomic_store(done[i],1)
+
+4.2 DAG-based triangular solves on subdomains Level-set or DAG-based approaches explicitly
+track dependencies in the form of a directed acyclic
+graph (DAG). Figure 4.2 on the next page illustrates
+the construction of a DAG corresponding to a system of
+sparse linear equations. Level 0 of the DAG contains all
+rows that can be updated at the start of the triangular
+solve, as these rows do not have off-diagonal nonzero entries. Subsequent levels are formed by adding rows that
+depend only on rows from earlier levels. To minimize
+the overhead associated with level assignment, we take
+advantage of the fact that there are no dependencies
+between subdomains
+Algorithm 4.2 GPU-based parallel level assignment
+for lower triangular matrix for subdomain rows
+Input: Lower triangular matrix L
+Output: level array hmap, initialized with all elements =
+#rows +1
+tid ← threadIdx.x, bdim ← blockDim.x start, end ←
+subdomain row range shared: marked[ ], level = 0,
+added = 0
+// Initialize: mark level 0 for diagonal-only rows
+for i ← start + tid, i < end; i+ = bdim do
+marked[i − start] ← 0
+if L[i][j] = 0 for all j < i then
+hmap[i] ← 0
+__syncthreads()
+while true do
+if tid == 0 then
+added ← 0
+__syncthreads()
+// Check eligibility of rows for current level
+for i ← start + tid, i < end; i+ = bdim do
+if hmap[i] > level then
+valid ← true for j < i such that L[i][j] ̸= 0 do
+if hmap[j] > level then
+valid ← false; break
+if valid then
+marked[i − start] ← 1 atomicOr(&added,
+1)
+__syncthreads()
+// Promote eligible rows to next level
+for i ← start + tid, i < end; i+ = bdim do
+if marked[i − start] then
+hmap[i] ← level + 1, marked[i − start] ← 0
+__syncthreads()
+if added == 0 then
+break
+if tid == 0 then
+level + +
+__syncthreads()
+
+While spin-loop-based variants avoid the need for
+explicit thread block-wide or GPU-wide synchronization, they suffer from excessive active waiting. Threads
+assigned to rows with deep dependency chains may
+remain in a spin loop for extended periods, leading
+to underutilized compute resources and memory bandwidth [21].
+As an alternative to the synchronization-free apand perform level assignments for each subdomain
+proach, we also explore DAG-based triangular solves in parallel on the GPU. This approach significantly
+that use explicit dependency tracking to coordinate reduces the overhead associated with sequential level
+computation across levels.
+assignment.
+
+4.2.1 Parallel level assignment for subdomain rows Algorithm 4.2 shown on the previous page
+outlines the construction of the level set of the DAG
+on GPU. Within a subdomain, which is assigned to a
+GPU thread block, we identify rows that contain only
+diagonal nonzeros and assign them a level of 0. The
+main loop then iteratively searches for rows whose dependencies have already been assigned a level. A shared
+array, marked, is used to track rows that are eligible for
+promotion to the next level during each iteration.
+After marking all eligible rows, we perform a blockwide synchronization to prevent race conditions before
+updating the level assignments. The level map is then
+incremented for all marked rows. To determine whether
+progress has been made in the current iteration, we use
+an atomicOr operation on a shared flag, which signals
+if any row was marked for update. The algorithm
+terminates when no new rows are marked for level
+assignment. We perform this process for all subdomains
+in parallel.
+4.2.2 Parallelization of DAG-based solves
+on subdomains Algorithm 4.3 describes the parallelization of triangular solves using a DAG. All rows
+within a current level are updated in parallel, and
+synchronization between levels is required to ensure
+correctness. This work evaluates the performance of
+DAG-based triangular solves on matrices with nonoverlapping subdomains.
+Instead of using a conditional statement to check
+which rows need to be processed at the current level,
+we explicitly construct a version of the directed acyclic
+graph (DAG) that tracks both the number of rows to
+be processed at a given level and the corresponding row
+indices.
+Figure 4.3 below shows the generation of DAGs for
+matrices with subdomains. Instead of constructing a
+DAG for the entire matrix, we create separate DAGs for
+each subdomain. Since there are no dependencies outside of the subdomains, the DAG for each subdomain is
+disconnected from the DAGs of other subdomains. We
+assign thread blocks to the DAGs corresponding to each
+
+Algorithm 4.3 DAG-based lower triangular solve on
+GPU using shared memory
+Input: Lower triangular matrix L, input vector b, level
+array hmap, subdomain partitioning
+Output: Solution vector x
+// Subdomain assigned to thread block
+foreach subdomain s in parallel do
+shared: sum[ ] ;
+// Buffer for forward
+substitution
+foreach row i ∈ s in parallel do
+sum[i − sstart ] ← b[i]
+__syncthreads()
+max_level ← max(hmap[i]) for i ∈ s
+for ℓ ← 0 to max_level do
+foreach row i ∈ s such that hmap[i] = ℓ in parallel
+do
+for j < i such that L[i][j] ̸= 0 do
+sum[i − sstart ] −= L[i][j] · sum[j − sstart ]
+sum[i − sstart ] /= L[i][i]
+__syncthreads()
+// Write final result to global memory
+foreach row i ∈ s in parallel do
+x[i] ← sum[i − sstart ]
+
+subdomain. Synchronization between successive levels
+of the DAG is achieved using thread block-wide synchronization via (__syncthreads). As a result, DAG-based
+triangular solves on matrices with subdomains can be
+performed within a single kernel invocation from the
+host CPU. We explore the impact of two variants of
+DAG traversal:
+4.2.3 Vertex-Centric DAG Traversal After
+creating a DAG, threads within a thread block are
+assigned to all the rows in a given level. A thread
+operating on a given row processes the nonzeros of the
+row
+
+Figure 4.3: DAG-based triangular solves on subdomains.
+
+(a) System of sparse linear
+equations
+
+(b) DAG based on the
+dependencies
+
+Figure 4.2: DAG construction for a sparse linear system.
+
+serially. This approach is conceptually similar to vertexcentric parallelism, as explored in graph workloads,
+where the neighbors of a vertex are processed sequentially by each thread.
+4.2.4 Edge-Centric DAG Traversal In this
+approach, threads are assigned to the nonzero elements
+of the rows at a given level. All nonzeros are updated in
+
+parallel, requiring atomic operations to correctly compute the unknown corresponding to each row. Edgecentric parallelism, as previously explored in graph
+workloads, provides greater parallelism than vertexcentric approaches and achieves higher bandwidth utilization [24].
+This work evaluates the impact of edge-centric and
+vertex-centric DAG traversal on both performance and
+convergence. Edge-centric kernels use atomic updates
+in a non-deterministic order, which can lead to variation in iteration counts, unlike vertex-centric kernels
+that compute row-wise in a fixed order. DAG-based
+solves can achieve higher bandwidth utilization than
+synchronization-free approaches [21], even without nonoverlapping subdomains. By restricting DAG traversal
+to subdomains and using shared memory for vector accesses, we expect substantial speedups over spin-loop
+variants.
+
+Algorithm 4.4 ILU0 and ILDU0 Factorizations [30]
+
+4.3 ILDU0
+decomposition
+In
+both
+synchronization-free and DAG-based lower solves
+(Algorithms 4.1 and 4.3), the updated value of the
+unknown for each row is divided by the diagonal
+element of that row. When a wavefront is assigned a
+row, only a representative thread from the wavefront
+performs the diagonal scaling step. Consequently,
+the scaling operation is carried out within a branch
+executed exclusively by the representative thread.
+Branch divergence, introduced by this scaling
+process, can negatively impact kernel performance by
+causing other threads in the warp to stall. To address
+this issue, we modify the ILU0 calculation by isolating
+diagonal entries from the lower and upper triangular
+matrices, as illustrated in Figure 4.4 below. Each row
+
+non-unit diagonals by its diagonal values, and explicitly
+store the inverse of the diagonal entries in a separate
+array. Once the lower triangular solve is complete, the
+scaling operation for vector rows is performed. At this
+stage, threads can independently scale their respective
+vector elements, avoiding branch divergence.
+
+Figure 4.4: ILDU0 decomposition.
+
+Input: Matrix A of size n × n
+Output: For ILU0: L, U ;
+For ILDU0: L, U , inverse
+diagonal array inv_D
+ILU0:
+Initialize L ← I, U ← A
+for i ← 1 to n do
+for j ← 1 to i − 1 where A[i, j] ̸= 0 do
+L[i, j] ← U [i, j]/U [j, j] for k ← j to n where
+A[i, k] ̸= 0 do
+U [i, k] ← U [i, k] − L[i, j] · U [j, k]
+ILDU0 (postprocessing):
+Initialize array inv_D of length n
+for i ← 1 to n do
+inv_D[i] ← 1/U [i, i] for j ← 1 to i − 1 where U [i, j] ̸=
+0 do
+U [i, j] ← U [i, j] · inv_D[i]
+
+4.4 Kernel fusion Figure 4.4 illustrates the application of the ILDU0 preconditioner on a matrix with
+two independent subdomains. Since the subdomains do
+not overlap, all dependencies within a subdomain are
+confined to that subdomain. When thread blocks are assigned to subdomains, this structure provides a unique
+opportunity to fuse the lower triangular solve, diagonal
+scaling, and upper triangular solve into a single kernel. Thread block-wide synchronization is invoked after
+completing the lower triangular solve and after scaling
+to ensure the required results are available before proceeding to the next step.
+The advantages of kernel fusion extend beyond reducing kernel launch overhead. Without fusion, each of
+the three steps (lower triangular solve, diagonal scaling,
+and upper triangular solve) would need to load vector
+data from global memory separately. With fusion, the
+results of the lower triangular solve are directly updated
+in shared memory and are immediately available for the
+scaling step. Similarly, results of the scaling step are
+directly accessible for the upper triangular solve. This
+approach not only reduces the number of kernel invocations but also reduces the number of expensive global
+memory loads.
+
+of the triangular matrix with non-unit diagonals and
+the input vector is divided by the corresponding diagonal value, ensuring the diagonal elements of the updated
+triangular matrix are all equal to one. This modification eliminates the need for diagonal scaling within a
+divergent branch.
+Algorithm 4.4 shows the steps for computing the
+ILU0 and ILDU0 factorizations. In our implementation, we use the rocSPARSE library [9] to generate the
+ILU0 decomposition of the reordered matrix with non4.5 Multi-GPU realization of ILDU0 applioverlapping subdomains. rocSPARSE generates ILU0
+decomposition with one of the two triangular matrices cation As row dependencies for triangular solve kernels
+having unit diagonals. We then compute the ILDU0 de- are confined within subdomains, our ILDU0 strategy excomposition by dividing the elements of the matrix with tends naturally to multi-GPU systems. We expect near-
+
+linear scaling, provided subdomains are sufficiently large
+to utilize a compute unit and their total count exceeds
+the number of available CUs.
+In this work, we evaluate the performance of a
+multi-GPU ILDU0 application, comprising the lower
+triangular solve, diagonal scaling, and upper triangular
+solve. Although the entire BiCGSTAB solver can, in
+principle, be parallelized across GPUs, steps such as
+sparse matrix-vector multiplication (SpMV) and norm
+evaluations would introduce inter-GPU communication.
+To isolate the performance characteristics of the ILDU0
+component without communication-induced overheads,
+we restrict the scope of our multi-GPU evaluation to
+ILDU0. Full solver parallelization is left for future
+exploration.
+In §5,
+we analyze the performance of
+synchronization-free and DAG-based triangular solves
+and evaluate the impact of domain decomposition on
+the overall performance of the BiCGSTAB solver.
+
+5 Performance evaluation We conduct our experiments on a system with an AMD EPYCTM 7763
+64-core CPU and eight AMD InstinctTM MI210 GPUs,
+using the hipcc compiler along with rocSPARSE and
+rocBLAS from ROCm 6.1.2. Table 5.1 summarizes the
+sparse datasets used. Laplacian1 and Laplacian2
+are 3 × 3 block sparse matrices (BSR) derived from
+3D Laplacian discretizations. All matrices other than
+the variants of Laplacian discretizations are in CSR format. Next, parabolic_fem, taken from the SuiteSparse Matrix Collection [19, 26], is generated from
+diffusion-convection-reaction equations, while spe10 is
+based on permeability data from an oil reservoir simulation [10, 18]. Lastly, rhd, rhd-3T, and oil are provided
+by Zong et al. [36, 11].
+spe10 is an important stress test for our approach,
+as it originates from a porous medium with significant permeability variation (Figure 5.1 above), both
+within (Figure 5.1a) and across layers (Figures 5.1a–
+5.1b). These variations lead to a poorly conditioned
+system that requires more solver iterations. We use a
+convergence tolerance of 10-8 for all matrices in Table 5.1, except spe10, where we relax it to 10-6 .
+We categorize the performance evaluation into four
+parts: (1) performance of rocSPARSE and our triangular
+solve kernels, (2) performance of the preconditioner
+application, including the lower triangular solve with
+diagonal scaling and the upper triangular solve, (3)
+performance evaluation of the iterative solver with and
+without domain decomposition, and (4) multi-GPU
+implementation of ILDU0 preconditioner application on
+subdomains.
+
+(a) Layer 0
+
+(b) Layer 80
+
+Figure 5.1: Variation in permeability of spe10 [10, 18]
+layers.
+5.1 Evaluation of lower triangular solves
+We evaluate the performance of the following implementations of triangular solves on matrices with nonoverlapping subdomains:
+• rocSPARSE lower triangular solve: Baseline kernel
+using synchronization free solves from the rocSPARSE
+library.
+The following implementations were developed
+in this work:
+• spin_loop_lds: This is our extension to rocSPARSE
+triangular solves. We assign a subdomain to each
+thread block, and store partial sums per row in shared
+memory. The solve proceeds in a synchronization-free
+manner.
+• dag_ec_no_lds: We construct a DAG for each subdomain and assign it to a thread block. The kernel
+performs edge-centric traversal using global memory
+for vector access to isolate DAG-related benefits.
+• dag_ec_lds: We extend dag_ec_no_lds by loading
+vector data into shared memory before performing the
+DAG-based triangular solve.
+• dag_ec_lds_ud: ILDU0 variant of dag_ec_lds. We
+assume a unit diagonal (UD) and defer diagonal
+scaling until after the triangular solve, unlike ILU0
+where scaling follows each row’s off-diagonal updates.
+Table 5.1: Matrices used in the evaluation.
+Matrix
+
+Data
+structure
+
+Laplacian1
+
+BSR
+
+Laplacian2
+
+BSR
+
+parabolic_fem
+
+CSR
+
+spe10
+
+CSR
+
+rhd
+
+CSR
+
+rhd-3T
+
+CSR
+
+oil
+
+CSR
+
+Description
+Discretization of
+Laplacian PDE
+Discretization of
+Laplacian PDE
+Diffusionconvection reaction
+Reservoir
+simulation on
+geocellular models
+Radiation
+hydrodynamics
+Radiation
+hydrodynamics
+3T - 3 components,
+(radiation, electron,
+ion)
+Petroleum reservoir
+simulation
+
+#Rows
+(M=millions)
+
+#Nonzeros
+(M=millions)
+
+Real
+world?
+
+6.3M
+
+131.2M
+
+No
+
+12.6M
+
+262.8M
+
+No
+
+0.5M
+
+3.6M
+
+Yes
+
+1.1M
+
+7.7M
+
+Yes
+
+2.1M
+
+14.5M
+
+Yes
+
+6.3M
+
+52.1M
+
+Yes
+
+31.5M
+
+219.0M
+
+Yes
+
+Table 5.2: Runtime of single invocation of lower trianversal.
+gular solve kernels (milliseconds).
+Table 5.3 below presents the runtimes of the preImplementation
+conditioner application kernels on the AMD InInput
+rocsparse_lower spin_loop_lds dag_ec_no_lds dag_ec_lds dag_ec_lds_ud
+stinct MI210 GPU. Figure 5.3 below shows the
+laplacian1
+7.221
+5.912
+2.363
+0.907
+0.793
+laplacian2
+15.109
+12.487
+4.576
+1.834
+1.579
+speedup of our implementations over the baseline
+parabolic_fem 0.556
+0.858
+0.182
+0.060
+0.055
+spe10
+1.612
+2.244
+0.537
+0.185
+0.178
+rocSPARSE_ILU0 implementation. The edge-centric kerrhd
+3.192
+3.304
+1.387
+0.285
+0.268
+nel with fused ILDU0 (dag_ec_ILDU0_fused) outperrhd-3T
+8.044
+8.298
+2.488
+0.778
+0.737
+oil
+48.781
+40.939
+16.623
+4.393
+4.180
+forms the rocSPARSE_ILU0 implementation by 10.7×.
+Table 5.2 presents the runtimes of the lower triangular
+solve kernels. The spin-loop-based kernel with shared
+memory usage outperforms the baseline rocSPARSE kernels for larger graphs (e.g., laplacian1, laplacian2, oil )
+by a factor of up to 1.7×. Overall, DAG-based approaches demonstrate significant performance improvements over synchronization-free variants. Notably, the
+dag_ec_lds_ud kernel outperforms the rocSPARSE kernel by a factor of up to 11.9×. Figure 5.2 below shows
+the speedup of our implementations over the rocSPARSE
+triangular solve kernel, highlighting the performance
+gains achieved with our approach. Next, we evaluate
+the impact of DAG-based solves on the performance of
+preconditioner application kernels and explain the observed trends using memory bandwidth and VALU utilization metrics.
+
+Table 5.3: Runtime (milliseconds) of the single invocation of preconditioner using ILU0/ILDU0.
+Implementation
+rocsparse_ILU0 dag_ec_ILD_U0 dag_vc_ILDU0_fused dag_ec_ILDU0_fused
+laplacian1
+14.33
+1.68
+2.21
+1.53
+laplacian2
+29.12
+3.40
+4.51
+3.16
+parabolic_fem 1.11
+0.11
+0.18
+0.10
+spe10
+3.22
+0.36
+0.68
+0.34
+rhd
+6.38
+0.55
+1.03
+0.51
+rhd-3T
+16.09
+1.52
+2.34
+1.44
+oil
+97.56
+8.57
+12.68
+7.60
+
+Figure 5.4 shows the average read bandwidth of preconditioner application kernels. Edge-centric variants
+consistently outperform rocSPARSE and vertex-centric
+kernels, as parallelism over nonzeros allows concurrent row accesses, unlike the serialized reads in vertexcentric solves. Figure 5.5 reports vector ALU utilization (VALUUtilization) collected via rocProf [8].
+A VALUUtilization value of 100 indicates full thread
+5.2 Evaluation of the application of precon- activity across a wavefront. Edge-centric kernels exditioner We evaluate four implementations of the pre- hibit significantly higher vector ALU utilization than
+conditioner application using lower and upper triangular rocSPARSE_ILU0.
+solves:
+Overall, the performance improvements of DAG• rocSPARSE_ILU0: Uses two rocSPARSE kernels [9] for based solves over rocSPARSE kernels stem from three
+the lower and upper triangular solves.
+key factors: (1) the use of shared memory instead of
+The following implementations were developed global memory for irregular vector reads and writes,
+in this work:
+(2) higher bandwidth utilization enabled by explicit de• dag_ec_ILD_U0: Edge-centric DAG-based ILU0 with pendency tracking and elimination of inter-subdomain
+separate kernels for lower (LD) and upper solves. busy-waiting/synchronization, and (3) the elimination
+Both load vector data into shared memory.
+of inter-subdomain dependencies, which enables kernel
+• dag_vc_ILDU0_fused: Vertex-centric DAG traversal fusion for lower and upper triangular solves.
+for ILDU0 preconditioner, implemented as a single
+kernel for lower solver, diagonal scaling, and upper
+triangular solve. Vector data is loaded into shared
+memory once, with subsequent steps updating it inplace.
+• dag_ec_ILDU0_fused: Uses edge-centric DAG traFigure 5.3: Speedup over ILU0 application with rocSPARSE [9] triangular solves.
+
+5.3 Evaluation of solver runtime Table 5.4
+below shows the impact of domain decomposition on
+the number of nonzeros in the matrix. Domain decomFigure 5.2: Speedup over rocSPARSE [9] lower triangular position reduces the number of nonzeros in the preconsolves.
+ditioner matrix by 2-6.5%.
+
+Figure 5.4: Read bandwidth (GBPS): ILU0 application
+kernels.
+
+Figure 5.5: Vector ALU utilization for ILU0 application
+kernels.
+Table 5.4: Impact of partitioning.
+number
+# nonzeros
+nonzeros
+partitioning rows per
+of
+dropped
+# nonzeros post
+algorithm subdomain
+subdomains
+decomposition (%)
+geometric
+laplacian1
+2048
+1024
+131,235,840 122,683,392
+6.52
+cuts
+geometric
+laplacian2
+2048
+2048
+262,766,592 245,366,784
+6.62
+cuts
+parabolic
+metis
+8192
+61
+3,674,625
+3,600,658
+2.01
+-fem
+spe10
+metis
+8192
+137
+7,780,000
+7,403,366
+4.84
+rhd
+metis
+8192
+256
+14,581,760 13,831,024
+5.15
+rhd-3T
+metis
+8192
+768
+52,133,888 48,659,014
+6.67
+oil
+metis
+8192
+3841
+219,046,528 207,390,544
+5.32
+matrix
+
+For the laplacian1 and laplacian2 inputs, we use
+geometric cut partitioning to divide the matrix into
+uniform subdomains, each containing 2048 block rows
+(equivalent to 6144 CSR rows per subdomain). For realworld inputs, we use METIS [25] to partition the matrix.
+We ensure that the partitions have a uniform size of
+8192 rows by manually balancing the partition sizes if
+METIS does not produce uniform partitions.
+Tables 5.5 and 5.6 present the runtimes of the
+BiCGTSAB solver with dag_ec_ILDU0_fused and
+dag_vc_ILDU0_fused, respectively, along with the iteration count and total overhead associated with domain decomposition. Solvers with domain decomposition require more iterations to converge but outperform
+solvers with rocSPARSE triangular solves.
+As shown
+in Figure 5.6, without accounting for domain decomposition and other preprocessing overhead, our approach
+outperforms the baseline for all matrices. With overhead, our edge-centric kernel outperforms the baseline
+for all inputs except oil dataset which has partitioning
+overhead greater than the runtime of a single invocation
+of the solver. We emphasize performance improvement
+without accounting overhead for domain decomposition
+and other preprocessing steps for two primary reasons:
+1. METIS accounts for over 90% of the overhead associated with domain decomposition in real-world graphs
+
+Figure 5.6: Speedup over reference solver implementation [4] with rocSPARSE [9] triangular solves.
+Table 5.5: Performance comparison of solver with edgecentric ILDU0 vs. baseline implementation.
+Baseline OPM solver Solver with edge-centric fused ILDU0
+solver
+total overhead: solver
+runtime
+partitioning + runtime
+matrix
+iterations
+iterations
+on GPU
+DAG generation on GPU
+(sec.)
+(sec.)
+(sec.)
+laplacian1
+424
+7.15
+701
+0.38
+2.61
+laplacian2
+693
+26.27
+975
+0.78
+7.3
+parabolic_fem 1631
+3.03
+2191
+0.18
+0.79
+spe10
+2157
+6.63
+3663
+0.57
+2.21
+rhd
+902
+5.64
+1183
+1.13
+1.28
+rhd-3T
+597
+10.18
+925
+5.13
+3.12
+oil
+62
+7.03
+151
+25.72
+2.22
+
+Table 5.6: Performance comparison of solver with
+vertex-centric ILDU0 vs. baseline implementation.
+Baseline OPM solver Solver with vertex-centric fused ILDU0
+solver
+total overhead: solver
+runtime
+partitioning + runtime
+matrix
+iterations
+iterations
+on GPU
+DAG generation on GPU
+(sec.)
+(sec.)
+(sec.)
+laplacian1
+424
+7.15
+715
+0.38
+3.17
+laplacian2
+693
+26.27
+923
+0.78
+8.08
+parabolic_fem 1631
+3.03
+2369
+0.17
+0.98
+spe10
+2157
+6.63
+3659
+0.57
+3.26
+rhd
+902
+5.64
+1401
+1.13
+1.81
+rhd-3T
+597
+10.18
+953
+5.12
+3.91
+oil
+62
+7.03
+151
+25.72
+2.97
+
+(e.g., rhd-3T and oil ). This overhead can be further
+reduced using the parallel graph partitioning tools
+such as ParMETIS [6].
+2. More importantly, in many applications, the
+BiCGSTAB solver is repeatedly invoked on the same
+sparsity pattern, such as in nonlinear solvers, where
+the outer loop can call the iterative solver over
+1000 times [32]. In such cases, the one-time overhead—comparable to the runtime of a few solver invocations—becomes insignificant as the accumulated
+performance improvements over multiple runs bring
+overall improvements closer to those observed without overhead.
+Figure 5.7 shows the residual at the end of each iteration
+for three variants of the solver: (1) BiCGSTAB solver
+with rocSPARSE triangular solves [9] without domain
+decomposition; (2) solver with domain decomposition
+and vertex-centric fused ILDU0 implementation for
+DAG traversal, as explained in §4.2.3; and (3) solver
+
+(a) laplacian1
+
+(b) laplacian2
+
+(e) rhd
+
+(c) parabolic fem
+
+(f) rhd-3T
+
+(d) spe10
+
+(g) oil
+
+Figure 5.7: Convergence of solver with rocSPARSE, dag_ec_ILDU0_fused, and dag_vc_ILDU0_fused kernels
+for triangular solves.
+with domain decomposition and the edge-centric fused
+ILDU0 kernel for triangular solves, as explained in
+§4.2.4.
+We observe variation in the iteration count for
+convergence of the solver when using the edge-centric
+kernels. However, the variation in iteration count was
+limited to ±10% of the iteration count of the vertexcentric variant, which computes triangular solves in
+a deterministic order. Overall, the solver with the
+edge-centric ILDU0 kernel outperformed the baseline
+Figure 5.8: Speedup of multi-GPU implementation of
+implementation by a factor of 3.2× (geometric mean).
+dag_ec_ILDU0_fused over single-GPU performance
+on AMD InstinctTM MI210.
+5.4 Multi-GPU performance of ILDU0 We
+evaluate the multi-GPU performance of our fastest preconditioner application kernel, dag_ec_ILDU0_fused, a single GPU—we observe little or no speedup. For
+on up to 8 AMD Instinct MI210 GPUs. In addition example, parabolic_fem has only 61 subdomains,
+to the inputs listed in Table 5.1, we include three ad- which underutilizes a single GPU. When distributed
+ditional block-sparse Laplacian discretizations: lapla- across multiple GPUs, and the overhead from multician3 (grid size 256×256×128, approximately 8 million GPU kernel launches and synchronization, results in
+block rows), laplacian4 (256×256×256, approximately a net performance loss. For larger matrices such
+16 million block rows), and laplacian5 (256×512×256, as laplacian3, laplacian4, laplacian5, and oil, we
+approximately 32 million block rows). We use RCCL observe near-linear speedup, as expected.
+(ROCm Communication Collectives Library) to distrib6 Related Work We categorize related work
+ute the ILDU0 computation across GPUs. Each AMD into three parts: (1) triangular solve algorithms on
+Instinct MI210 GPU contains 104 compute units (CUs), GPUs, (2) GPU-based BiCGSTAB solvers, and (3)
+and subdomains are mapped directly to CUs. As a re- domain decomposition techniques for iterative solvers.
+sult, no inter-GPU communication is needed during the
+execution of the multi-GPU kernel. For CSR-format in6.1 Parallel triangular solves Liu et al. [27]
+puts, the subdomain size is fixed at 8192 rows. For BSR- propose a spin-loop-based method that avoids expensive
+format Laplacians, we use subdomains of 2048 blocks DAG preprocessing by using row-wise nonzero counts
+rows (each block of size 3 × 3), resulting in 6144 individ- and on-chip scratchpad memory. Their method achieves
+ual rows per subdomain. Figure 5.8 shows the speedup a 2.14× speedup over vendor library implementation.
+of all inputs relative to single-GPU performance.
+Liu et al. [28] extend their previous work [27] by introFor smaller problems where the total number of ducing an adaptive scheme designed to efficiently hansubdomains is less than the number of CUs—even on dle multiple right-hand sides in triangular solves. Hu
+
+et al. [23] present AG-SpTRSV, an automated framework for optimizing sparse triangular solves through
+graph transformation, heuristic scheduling, and execution scheme selection.
+rocSPARSE [9] is the sparse linear algebra library for the AMD platform.
+rocSPARSE implements synchronization-free triangular solves with wavefronts assigned to matrix rows, and with wavefront
+threads processing nonzeros after dependency resolution. rocSPARSE supports both CSR and BSR formats.
+We use rocSPARSE triangular solves as our baseline.
+Naumov [5] proposes a DAG-based method with a onetime DAG generation followed by triangular solve. This
+method achieves up to 2× speedups over CPU MKL
+when applied to ILU and Cholesky preconditioners on
+NVIDIA GPUs. Helal et al. [21] optimize DAG-based
+solves via adaptive task aggregation (ATA) and sorted
+eager task (SET) scheduling, reporting 2.2×–3.7× mean
+speedups over existing DAG approaches. Xie et al. [34]
+develop a multi-GPU triangular solver using NVSHMEM for fine-grained dependency tracking and taskpool execution. Their method improves load balancing
+and scalability by reducing interconnect contention.
+
+non-uniform subdomain sizes, evaluating the optimizations in two-stage preconditioners, and applying the decomposition strategy to other preconditioners such as
+ILU-k. Another area of exploration is a coscheduled
+CPU-GPU implementation for triangular solves, where
+a subset of subdomains is assigned to the CPU while
+the GPU processes the remaining subdomains.
+
+8 Conclusion This work has explored the efficacy of GPU-centric optimizations for sparse triangular
+solves on matrices with non-overlapping subdomains.
+The fine-grained domain decomposition approach presented in this work generates subdomains that can be
+independently processed by GPU compute units. Each
+subdomain is sized such that the corresponding vector data fits entirely in shared memory, enabling fast
+data access during triangular solves. Key optimizations
+for sparse triangular solves—such as edge-centric traversal on per-subdomain directed acyclic graphs (DAGs),
+shared memory usage, and kernel fusion—deliver a geometric mean speedup of 10.7× over rocSPARSE triangular solve kernels.
+When evaluating the biconjugate gradient stabilized
+(BiCGSTAB) solver on both synthetic and real-world
+6.2 BiConjugate
+Gradient
+Stabilized matrices, our approach achieves a 3.2× geometric mean
+(BiCGSTAB) BiCGSTAB [33] is a Krylov subspace speedup over the rocSPARSE-based baseline on a single
+method suited for unsymmetric or numerically unstable AMD InstinctTM MI210 GPU, despite requiring 1.6×
+systems [30]. Ahuja et al. [14] present BiCGSTAB more iterations to converge. Additionally, on a multiwith Krylov subspace recycling for sequences of related GPU system with 8 AMD Instinct MI210 GPUs, our
+systems. Yamazaki et al. [35] accelerate BiCGSTAB method achieves near-linear scaling relative to single
+on GPU clusters using variable-size batched kernels, GPU for problems large enough to saturate all GPUs.
+achieving 4× speedup over single-node performance by
+References
+addressing irregular computation and communication
+bottlenecks. A CUDA-based BiCGSTAB implemen- [1] AMD MI210 Peak Bandwidth.
+AMD,
+tation [3], using cuSPARSE and cuBLAS, shows 2×
+https://www.futurewithamd.com/en/wp-content/
+speedup over MKL-based CPU solvers. The Open Poruploads/sites/2/2023/03/20220407-MI210_
+ous Media (OPM) project [4] provides an AMD GPU
+Infographic.pdf. Accessed: 2025-01-01.
+implementation using rocSPARSE [9] and rocBLAS [7],
+[2] Finite difference method – Laplacian.
+AMD,
+with ILU0-based preconditioning.
+https://gpuopen.com/learn/amd-lab-notes/
+6.3 Domain decomposition for sparse linear
+amd-lab-notes-finite-difference-docs-laplacian_
+systems Domain decomposition methods apply the
+part1/#discretization-and-host-implementation.
+divide-and-conquer principle to solve PDEs in 2D and
+Accessed: 2025-01-01.
+3D domains [30]. Anzt et al. [15] show that approximate
+[3] Incomplete-LU and Cholesky Preconditioned
+triangular solves, despite requiring more iterations, can
+Iterative Methods Using cuSPARSE and
+outperform exact methods due to faster preconditioner
+cuBLAS.
+NVIDIA, https://docs.nvidia.com/
+application. Hong et al. [22] propose an adaptive
+cuda/incomplete-lu-cholesky/index.html.
+Acdomain decomposition strategy for multi-GPU systems,
+cessed:
+2025-01-01.
+achieving up to 6.6× speedup over a single GPU via load
+balancing, locality-aware clustering, and overlapping
+[4] OPM
+Simulators.
+OPM,
+https://
+computation with data transfer.
+github.com/OPM/opm-simulators/tree/
+7 Future Work Future direction for this work
+e667efe5227869b90117b75f57e2177b9683b585/
+include reordering matrices post-decomposition to imopm/simulators/linalg/gpubridge/rocm. Accessed:
+prove data locality, extending triangular solve kernels to
+2025-01-01.
+
+[5] Parallel Solution of Sparse Triangular Linear
+P. Luszczek, and S. Tomov, Accelerating scienSystems in the Preconditioned Iterative Methods
+tific computations with mixed precision algorithms,
+on the GPU. Maxim Naumov, NVIDIA, https:
+CoRR, abs/0808.2794 (2008), http://arxiv.org/
+//research.nvidia.com/sites/default/files/pubs/
+abs/0808.2794, https://arxiv.org/abs/0808.2794.
+2011-06_Parallel-Solution-of/nvr-2011-001.pdf.
+[17] E. Carson and N. Khan, Mixed precision itAccessed: 2025-01-01.
+erative refinement with sparse approximate in[6] ParMETIS,
+https://github.com/KarypisLab/
+verse preconditioning, SIAM Journal on Scientific
+ParMETIS. Accessed: 2025-01-01.
+Computing, 45 (2023), pp. C131–C153, https://
+doi.org/10.1137/22M1487709, https://doi.org/10.
+[7] rocBLAS. ROCm, https://github.com/ROCm/
+1137/22M1487709, https://arxiv.org/abs/https://
+rocBLAS. Accessed: 2025-01-01.
+doi.org/10.1137/22M1487709.
+[8] rocprof:
+ROCm Profiler.
+AMD, https: [18] M. A. Christie and M. J. Blunt, Tenth
+//rocm.docs.amd.com/projects/rocprofiler/en/
+spe comparative solution project:
+A comdocs-5.5.1/rocprof.html. Accessed: 2025-01-01.
+parison of upscaling techniques, SPE Reservoir Evaluation & Engineering, 4 (2001),
+[9] rocSPARSE. ROCm, https://github.com/ROCm/
+pp. 308–317, https://doi.org/10.2118/72469-PA,
+rocSPARSE. Accessed: 2025-01-01.
+https://doi.org/10.2118/72469-PA,
+https:
+[10] SPE Comparative Solution Project . Society of
+//arxiv.org/abs/https://onepetro.org/REE/
+Petroleum Engineers, https://www.spe.org/web/
+article-pdf/4/04/308/2586053/spe-72469-pa.pdf.
+csp/datasets/set02.htm/. Accessed: 2025-01-01.
+[19] T. A. Davis and Y. Hu, The univer[11] StructMG: A Fast and Scalable Structured Multisity of florida sparse matrix collection, ACM
+grid Experiment Data and Source Codes, https://
+Trans. Math. Softw., 38 (2011), https://doi.
+doi.org/10.5281/zenodo.10346358. Accessed: 2025org/10.1145/2049662.2049663, https://doi.org/10.
+01-01.
+1145/2049662.2049663.
+[12] METIS for Python,
+2023,
+https://metis. [20] Fortier, A., Alibert, Y., Carron, F., Benz,
+readthedocs.io/en/latest/.
+Accessed: 2025-01W., and Dittkrist, K.-M., Planet forma03.
+tion models: the interplay with the planetesimal
+disc, A&A, 549 (2013), p. A44, https://doi.org/
+[13] Y.
+Achdou,
+O.
+Bokanowski,
+and
+10.1051/0004-6361/201220241, https://doi.org/10.
+T. Lelièvre, Partial Differential Equations in Fi1051/0004-6361/201220241.
+nance, John Wiley & Sons, Ltd, 2012, https://doi.
+org/https://doi.org/10.1002/9781118182635.
+[21] A. E. Helal, A. M. Aji, M. L. Chu, B. M.
+efm0081,
+https://onlinelibrary.wiley.com/
+Beckmann, and W.-c. Feng, Adaptive task agdoi/abs/10.1002/9781118182635.efm0081,
+gregation for high-performance sparse solvers on
+https://arxiv.org/abs/https://onlinelibrary.wiley.
+gpus, in 2019 28th International Conference on
+com/doi/pdf/10.1002/9781118182635.efm0081.
+Parallel Architectures and Compilation Techniques
+(PACT), 2019, pp. 324–336, https://doi.org/10.
+[14] K. Ahuja, P. Benner, E. de Sturler, and
+1109/PACT.2019.00033.
+L. Feng, Recycling bicgstab with an application
+to parametric model order reduction, SIAM Jour- [22] S. Hong, G. Jang, and W.-K. Jeong, Mg-fim:
+nal on Scientific Computing, 37 (2015), pp. S429–
+A multi-gpu fast iterative method using adaptive
+S446, https://doi.org/10.1137/140972433, https:
+domain decomposition, SIAM Journal on Scien//doi.org/10.1137/140972433, https://arxiv.org/
+tific Computing, 44 (2022), pp. C54–C76, https://
+abs/https://doi.org/10.1137/140972433.
+doi.org/10.1137/21M1414644, https://doi.org/10.
+1137/21M1414644, https://arxiv.org/abs/https://
+[15] H. Anzt, E. Chow, and J. Dongarra, Iterdoi.org/10.1137/21M1414644.
+ative sparse triangular solves for preconditioning,
+in Euro-Par 2015: Parallel Processing, J. L. Träff, [23] Z. Hu, J. Sun, Z. Li, and G. Sun, Ag-sptrsv: An
+S. Hunold, and F. Versaci, eds., Berlin, Heidelberg,
+automatic framework to optimize sparse triangular
+2015, Springer Berlin Heidelberg, pp. 650–661.
+solve on gpus, ACM Trans. Archit. Code Optim.,
+21 (2024), https://doi.org/10.1145/3674911, https:
+[16] M. Baboulin, A. Buttari, J. J. Don//doi.org/10.1145/3674911.
+garra, J. Kurzak, J. Langou, J. Langou,
+
+[24] Y. Jia, V. Lu, J. Hoberock, M. Gar- [30] Y. Saad, Iterative Methods for Sparse Linear
+land, and J. C. Hart, Chapter 2 - edge
+Systems, Society for Industrial and Applied
+Mathematics, second ed., 2003, https://doi.
+v. node parallelism for graph centrality metorg/10.1137/1.9780898718003,
+https://epubs.
+rics, in GPU Computing Gems Jade Edition,
+siam.org/doi/abs/10.1137/1.9780898718003,
+W. mei W. Hwu, ed., Applications of GPU
+https://arxiv.org/abs/https://epubs.siam.org/
+Computing Series, Morgan Kaufmann, Bosdoi/pdf/10.1137/1.9780898718003.
+ton, 2012, pp. 15–28, https://doi.org/https:
+//doi.org/10.1016/B978-0-12-385963-1.00002-2,
+[31] B. F. Smith, P. E. Bjørstad, and W. D.
+https://www.sciencedirect.com/science/article/
+Gropp, Domain decomposition: parallel multilevel
+pii/B9780123859631000022.
+methods for elliptic partial differential equations,
+Cambridge University Press, USA, 1996.
+[25] G. Karypis and V. Kumar, A fast and high
+quality multilevel scheme for partitioning irreg[32] T. Spenke, N. Delaissé, J. Degroote, and
+ular graphs, SIAM Journal on Scientific ComN. Hosters, On the number of subproblem itputing, 20 (1998), pp. 359–392, https://doi.org/
+erations per coupling step in partitioned fluid10.1137/S1064827595287997, https://doi.org/10.
+structure interaction simulations, 2023, https://
+1137/S1064827595287997, https://arxiv.org/abs/
+arxiv.org/abs/2303.08513, https://arxiv.org/abs/
+https://doi.org/10.1137/S1064827595287997.
+2303.08513.
+[26] S. P. Kolodziej, M. Aznaveh, M. Bul[33] H. A. van der Vorst, Bi-cgstab: A fast and
+lock, J. David, T. A. Davis, M. Hendersmoothly converging variant of bi-cg for the soson, Y. Hu, and R. Sandstrom, The suiteslution of nonsymmetric linear systems, SIAM
+parse matrix collection website interface, Journal
+Journal on Scientific and Statistical Computing,
+of Open Source Software, 4 (2019), p. 1244, https:
+13 (1992), pp. 631–644, https://doi.org/10.1137/
+//doi.org/10.21105/joss.01244, https://doi.org/10.
+0913035, https://doi.org/10.1137/0913035, https:
+21105/joss.01244.
+//arxiv.org/abs/https://doi.org/10.1137/0913035.
+[27] W. Liu, A. Li, J. Hogg, I. S. Duff,
+[34] C. Xie, J. Chen, J. Firoz, J. Li, S. L.
+and B. Vinter, A synchronization-free algoSong, K. Barker, M. Raugas, and A. Li,
+rithm for parallel sparse triangular solves, in
+Fast and scalable sparse triangular solver for multiProceedings of the 22nd International Congpu based hpc architectures, in Proceedings of the
+ference on Euro-Par 2016: Parallel Process50th International Conference on Parallel Processing - Volume 9833, Berlin, Heidelberg, 2016,
+ing, ICPP ’21, New York, NY, USA, 2021, AsSpringer-Verlag, p. 617–630, https://doi.org/10.
+sociation for Computing Machinery, https://doi.
+1007/978-3-319-43659-3_45, https://doi.org/10.
+org/10.1145/3472456.3472478, https://doi.org/10.
+1007/978-3-319-43659-3_45.
+1145/3472456.3472478.
+[28] W. Liu, A. Li, J. D. Hogg, I. S. Duff, and
+[35] I. Yamazaki, A. Abdelfattah, A. Ida,
+B. Vinter, Fast synchronization-free algorithms
+S. Ohshima, S. Tomov, R. Yokota, and
+for parallel sparse triangular solves with multiJ. Dongarra, Performance of hierarchical-matrix
+ple right-hand sides, Concurrency and Computabicgstab solver on gpu clusters, 05 2018, pp. 930–
+tion: Practice and Experience, 29 (2017), https://
+939, https://doi.org/10.1109/IPDPS.2018.00102.
+doi.org/10.1002/cpe.4244, https://www.osti.gov/
+biblio/1557091.
+[36] Y. Zong, X. Wang, H. Huang, C. Zhang,
+X. Xu, J. Sun, B. Yan, Q. Wang, S. Li,
+[29] M. L. Parks, E. de Sturler, G. Mackey,
+Z. Ding, and W. Xue, Poster: Structmg: A fast
+D. D. Johnson, and S. Maiti, Recycling
+and scalable structured multigrid, in Proceedings of
+krylov subspaces for sequences of linear systhe 29th ACM SIGPLAN Annual Symposium on
+tems, SIAM Journal on Scientific ComputPrinciples and Practice of Parallel Programming,
+ing, 28 (2006), pp. 1651–1674, https://doi.
+PPoPP ’24, New York, NY, USA, 2024, Associaorg/10.1137/040607277, https://doi.org/10.1137/
+tion for Computing Machinery, p. 478–480, https:
+040607277, https://arxiv.org/abs/https://doi.org/
+//doi.org/10.1145/3627535.3638482, https://doi.
+10.1137/040607277.
+org/10.1145/3627535.3638482.
+
+

@@ -1,0 +1,949 @@
+                                                            Flexible and Efficient Grammar-Constrained Decoding
+
+
+                                                                            Kanghee Park 1 Timothy Zhou 1 Loris D’Antoni 1
+
+
+                                                                 Abstract                                    ognized by a lexer in a preprocessing phase, while the gram-
+                                                                                                             matical structure of how terminals can be arranged—e.g.,
+                                              Large Language Models (LLMs) are often asked
+                                                                                                             that the body of a loop should be a sequence of statements—
+                                              to generate structured outputs that obey precise
+                                                                                                             is enforced by an automaton operating over lexed terminals.
+                                              syntactic rules, such as code snippets or formatted
+arXiv:2502.05111v2 [cs.CL] 15 Jul 2025
+
+
+
+
+                                                                                                             A key challenge with implementing GCD algorithms is that
+                                              data. Grammar-constrained decoding (GCD) can
+                                                                                                             the tokens used by subword tokenizers in LLMs do not align
+                                              guarantee that LLM outputs matches such rules
+                                                                                                             with the terminals used by parsers.
+                                              by masking out tokens that will provably lead to
+                                              outputs that do not belong to a specified context-             Because of this misalignment, GCD approaches either incur
+                                              free grammar (CFG). To guarantee soundness,                    high online token-masking overhead (>1 second per token),
+                                              GCD algorithms have to compute how a given                     or high offline preprocessing costs (>30 minutes) to precom-
+                                              LLM subword tokenizer can “align” with the to-                 pute a lookup table that relates LLM tokens to terminals
+                                              kens used by a given context-free grammar and                  (Beurer-Kellner et al., 2024; Ugare et al., 2024). Thus, ex-
+                                              compute token masks based on this information.                 isting GCD algorithms are impractical for domains where
+                                              Doing so efficiently is challenging and existing               the constraining grammar frequently changes. Examples of
+                                              GCD algorithms require tens of minutes to pre-                 such domains include program synthesis (Alur et al., 2019),
+                                              process common grammars. We present a new                      where a grammar is provided for every program one may try
+                                              GCD algorithm together with an implementation                  to synthesize, and grammar prompting (Wang et al., 2024),
+                                              that offers 17.71x faster offline preprocessing than           where grammars are predicted from a given prompt to then
+                                              existing approaches while preserving state-of-the-             guide the LLM towards a particular output structure.
+                                              art efficiency in online mask computation.
+                                                                                                             In this paper, we introduce a new approach for grammar-
+                                                                                                             constrained decoding that is both flexible—i.e., handles di-
+                                                                                                             verse grammars without incurring prohibitive offline prepro-
+                                         1. Introduction                                                     cessing costs—and efficient—i.e., maintains state-of-the-art
+                                         Constrained decoding guides the output of Large Language            efficiency in online token masking. The key innovation is
+                                         Models (LLMs) by greedily enforcing user-given constraints          a combined analysis of the LLM token vocabulary and set
+                                         in highly structured settings. Grammar-constrained decod-           of CFG terminals. The analysis efficiently precomputes a
+                                         ing (GCD) (Geng et al., 2023) refers to the specific case           lexer-state-dependent mapping between sequences of CFG
+                                         where the constraint is given as a formal grammar that the          tokens and individual LLM tokens. This precomputation al-
+                                         LLM’s output must conform to. This is done by applying              lows the decoder to efficiently identify valid LLM tokens at
+                                         parsing algorithms to build an automaton that interfaces            decoding time while avoiding wasteful processing of token
+                                         with the LLM’s decoding algorithm to mask away all tokens           combinations that are not realizable within the given LLM
+                                         that will provably lead to outputs not in the grammar. For          vocabulary.
+                                         example, GCD can be used to ensure that an LLM generates            We implement our approach in a tool, G REAT G RAMMA,
+                                         programs that only use a specific set of function names.            which compares favorably to existing GCD approaches.
+                                         Parsing algorithms for Context-Free Grammars (CFG)                  G REAT G RAMMA achieves an average 17.71x speedup in of-
+                                         achieve efficiency by processing input strings in two phases.       fline preprocessing compared to related approaches (Ugare
+                                         Terminals—e.g., variable names or string literals—are rec-          et al., 2024) while maintaining state-of-the-art online mask-
+                                                                                                             ing efficiency (5-32ms per token). Furthermore, our evalua-
+                                             1
+                                              Department of Computer Science and Engineering,                tion reveals that GCD implementations from existing pub-
+                                         UCSD, San Diego, USA. Correspondence to: Kanghee park               lished papers contain soundness bugs (e.g., they mask tokens
+                                         <kap022@ucsd.edu>.
+                                                                                                             that should not be masked or do not terminate when pre-
+                                         Proceedings of the 42 nd International Conference on Machine        processing simple grammars), whereas our approach lends
+                                         Learning, Vancouver, Canada. PMLR 267, 2025. Copyright 2025         itself to an elegant implementation consisting of simple
+                                         by the author(s).
+
+                                                                                                         1
+                                    Flexible and Efficient Grammar-Constrained Decoding
+
+modules.                                                              2.2. Using Parsing for Constrained Decoding
+This paper makes two contributions:                                   We recall the general structure of a constrained decoder.
+                                                                      When given a sequence of tokens t1:k , C ONSTRAINED D E -
+                                                                      CODING (Alg. 1 in Appendix A) uses a checker C during
+   • A flexible (low offline overhead) and efficient (low on-         the decoding process to mask out any next token tk+1 that
+     line token-masking overhead) algorithm for grammar-              would result in a prefix t1:k+1 for which no possible com-
+     constrained decoding (Sec. 3-4).                                 pletion satisfies the constraint. Specifically, given a prefix
+                                                                      t1:k and vocabulary V ⊆ Σ+ , a checker C computes a
+                                                                      Boolean mask C(t1:k ; V) = m ∈ {0, 1}|V| , where a value
+   • A tool implementing our algorithm, called G REAT-                of 1 denotes a viable token (i.e., one for which there exists a
+     G RAMMA, that is up to 17.71x faster than other tools in         sentence completion that can lead to constraint satisfaction),
+     offline preprocessing while retaining low online token-          and 0 denotes an invalid one (i.e., one for which no sen-
+     masking overhead (Sec. 5).                                       tence completion can lead to constraint satisfaction). The
+                                                                      mask is then applied to the logits (Deutsch et al., 2019)
+2. Approach Overview                                                  produced by the language model to exclude invalid tokens
+                                                                      from consideration.
+In this section, we give some brief background about parsing
+(Sec. 2.1) and grammar-constrained decoding (Sec. 2.2),               Going back to grammars, a parser either accepts or rejects a
+overview the high-level structure of our decoding approach            string. A simple extension is to make this process online—
+(Sec. 2.3), and discuss our improvements over prior work.             the parser rejects as soon as it consumes a token that will
+                                                                      ensure the input string fails to parse. Intuitively, the key idea
+2.1. Lexing and Parsing                                               behind grammar-constrained decoding is that the parser
+                                                                      primitive for checking if a token will be allowed or not by
+While it is possible to build parsers that operate directly           the parser can be used to build the checker C.
+on input text, practical parsing tools first perform a prepro-
+cessing pass using a lexer for efficiency. A lexer is built           However, there is a key problem with using a parser as a
+from a set of regular expressions which define terminals              checker for constrained decoding: a parser reads language
+(e.g. identifiers, keywords, or integer literals). Fig. 1a il-        level tokens (which this paper calls terminals to avoid confu-
+lustrates two regular expressions defining two terminals B            sion), while an LLM outputs tokens according to its subword
+(strings consisting of an a followed by a sequence of b’s)            vocabulary. The LLM tokens may span multiple or only
+and C (strings consisting of an a followed by a sequence of           fragments of language terminals, complicating the decod-
+c’s).                                                                 ing process. This problem is known as token misalignment
+                                                                      (Poesia et al., 2022), and is the chief source of complexity
+The lexer then takes as input a string and tokenizes it so            for GCD implementations. For example some of the LLM
+that substrings matching regular expressions for terminals            tokens in Fig. 1c correspond to terminals whereas others
+are grouped together. Here, our terminals consist of an a             can span multiple terminals.
+followed by either a sequence of b or c. For instance, the
+string “abaccab” lexes as ab acc ab.                                  2.3. Our Approach
+The pass by the lexer ensures that the parser can be de-              Fig. 1 illustrates the overall structure of our approach, which
+fined directly over terminals instead of individual characters.       is based on a data structure we introduce called a token
+This separation of concerns avoids mixing character-level             spanner table. Intuitively, the token spanner table stores
+processing with higher-level grammar rules, making both               what sequences of terminals could be emitted by the lexer if
+components easier to implement and maintain. In particular,           it reads an LLM token from a given state.
+the grammar for the language can be defined at the terminal
+level. In our example, the grammar shown in Fig. 1e accepts           Our GCD approach is split into two parts: an offline pre-
+sequences of terminals of the form BCBCBC... (where B and             processing phase in which the table is constructed and an
+C can be any strings matching those terminals).                       online phase where the table is then used to generate token
+                                                                      masks during decoding.
+One way of defining a parser is as an automaton: it takes as
+input a sequence of terminals and either accepts or rejects           The offline portion of our algorithm takes two inputs: the
+the sequence. To handle all context-free grammars the au-             LLM vocabulary V (Fig. 1c) and the definitions (as regexes)
+tomaton needs to be a pushdown automaton (PDA) that is                for terminals (Fig. 1a). It then constructs a finite state au-
+equipped with a stack. In our example, the simple stack-free          tomaton (FSA) with a set of states Q representing the lexer
+automaton shown in Fig. 1f is enough to describe all valid            (Fig. 1b). For example, state q2 represents a state where the
+sequences of terminals.                                               lexer has already read the substring ab and can (optionally)
+
+                                                                  2
+                                        Flexible and Efficient Grammar-Constrained Decoding
+
+                  B: ab+
+                  C: ac+                             "a", "b", "c", "ab", "ac", "aba"                              S := BC | BCS
+(a) Terminals and regular expressions.                (c) Subword vocabulary for the LLM.                         (e) Grammar GBC .
+                                    b
+                        b
+                              q2B
+              a
+        q0         q1                                    a      b       c   ab    ac        aba                           S0
+                                    c                                                                                 B         ϵ
+                        c                       q0    B,C       ∅       ∅    B    C      BB, BC
+                              q3C               q1     ∅        B       C   ∅     ∅        ∅
+                                                q2   BB, BC     B       ∅   BB    BC    BBB, BBC                          C
+(b) Lexing automaton obtained                                                                                    S1                 S2
+                                                q3   CB, CC     ∅       C   CB    CC    CBB, CBC
+from terminal definitions in Fig. 1a.
+                                            (d) Token spanner table computed from lexing automaton             (f) Automaton for the
+                                            (Fig. 1b) and subword vocabulary (Fig. 1c).                        grammar in Fig. 1e.
+
+                             Figure 1: Illustrative example of the approach implemented in G REAT G RAMMA.
+
+
+read more b’s to emit a B terminal. We use this automaton               (i.e., grammar-level tokens). A lexer is a function Lex that
+together with the LLM’s vocabulary to build the token span-             given an input string w ∈ Σ∗ , returns a pair (T1 . . . Tk , wr ),
+ner table (Fig. 1d). The keys of the token spanner table are            where T1 . . . Tk ∈ Γ∗ is a sequence of terminals and wr ∈
+pairs (q, v) where q ∈ Q is a state of the lexer automaton              Σ∗ is the suffix of w that has not been lexed (i.e., mapped
+and v ∈ V is an LLM token. The (q, v) entry of the token                to language terminals) yet.
+spanner table contains the set of sequences of terminals that
+                                                                        Typically lexers resolve ambiguity by making some sim-
+can eventually be produced if the lexer is in state q and is
+                                                                        plifying assumptions that also help improve efficiency and
+fed in one additional LLM token v. For example, given state
+                                                                        avoid backtracking. We use the same assumptions and de-
+q2 and LLM token aba we can either produce a sequence of
+                                                                        scribe them next.
+terminals BBB or BBC—this is because we are in a lexer state
+corresponding to having started a B token, lex a complete B
+                                                                        Maximal Munch Principle and Lookahead Consider a
+token from ab, and then start an arbitrary new token.
+                                                                        language that contains two different tokens for the increment
+In the online portion, our algorithm uses the token spanner             operator ++ and the addition operator +. Although the input
+table together with the parser to construct masks stating               string ++ could be tokenized as two separate + addition
+which LLM tokens are valid at each step. During decoding,               tokens, in practice lexers prioritize the longer valid token to
+the algorithm tracks the state of the lexer (Fig. 1b) and the           resolve ambiguity (and which usually captures the intended
+state of the parser PDA (Fig. 1f) on the prefix the LLM has             syntax of the programming language). This behavior is
+generated so far. The algorithm then analyzes the state the             called the maximal munch principle: the lexer matches the
+parser is in to determine the possible sequences of termi-              longest possible substring starting at the current position
+nal the parser could consume next. Then, the algorithms                 that aligns with a defined token pattern.
+consult the token spanner table using these sequences and
+                                                                        Under a strict interpretation of the maximal munch princi-
+the current state of the lexer to determine what LLM tokens
+                                                                        ple, if the lexer reaches the end of the input stream while
+should be masked and kept.
+                                                                        processing a partial triple-quoted Python string """a", the
+                                                                        lexer should tokenize the input as two strings "" and "a".
+3. Offline Token Preprocessing                                          However, supporting such cases would require either wait-
+                                                                        ing until the end of the input string to produce any tokens
+Our approach starts by preprocessing the lexer to efficiently
+                                                                        or allowing backtracking. As such, in practice many lexers
+construct a lookup table that relates LLM tokens to terminal
+                                                                        (including Python’s) will raise an error and stop lexing if
+sequences (Sec. 3.1) and vice versa (Sec. 3.2). The prepro-
+                                                                        the scanned prefix cannot be tokenized as a single terminal.
+cessed lexer is then used to analyze the parser to determine
+                                                                        This greedy behavior disallows some strings, but guarantees
+what terminal sequences are actually possible sequences in
+                                                                        that the lexer can resolve all tokenization ambiguities by
+the grammar (Sec. 3.3).
+                                                                        inspecting only the next character at each step.
+3.1. Lexer Preprocessing                                                Definition 3.1 (1-lookahead). A lexer Lex is 1-lookahead if
+                                                                        for every string w ∈ Σ∗ and valid continuation c ∈ Σ of w,
+Let Σ denote the set of string characters, Σ∗ denote the set of         whenever Lex(w) = (T1 . . . Tk , r) then Lex(wc) is either
+strings over this alphabet, and Γ denote the set of terminals           (T1 . . . Tk Tk+1 , c) for some Tk+1 ∈ Γ or (T1 . . . Tk , rc).
+
+                                                                    3
+                                     Flexible and Efficient Grammar-Constrained Decoding
+
+                           EOS:B$                        b:ϵ                                                           aba:a
+         EOS:$                                     q2B                      a:a, b:b, c:c
+                                       a:B
+
+
+                    a:ϵ
+                                                                                               ϵ:a
+                                             b:ϵ                                                                               ϵ:b
+           q0                 q1                                                 qϵ                              qa                           qab
+                                             c:ϵ
+                                                                                            ab:b, ac:c
+                                                         c:ϵ
+                                       a:C         q3C                 Figure 3: Detokenizing transducer for vocabulary V                           =
+                           EOS:C$
+                                                                       {a, b, c, ab, ac, aba}.
+Figure 2: A lexing transducer TA derived from FSA A in Fig. 1.
+                                                                                                     EOS:B$
+                                                                                                                                             b:ϵ,
+Terminals are specified as a set of regular expressions. It                                                                                  ab:B
+                                                                                                     ab:ϵ              a:B,
+is oftentimes convenient to work with a lexing automaton,                                                             aba:BB
+                                                                                                                                       q2B
+                                                                              EOS:$
+which is the finite state automaton (FSA) that accepts strings
+matching any terminal definition (McNaughton & Yamada,
+                                                                                        a:ϵ, aba:B                      b:ϵ     ac:B         ab:C
+1960). We refer the reader to Sec. B.1 for formal definitions                   q0                          q1
+                                                                                                                        c:ϵ
+of the semantics of FSA, but recall that an FSA is a tuple
+A = (Σ, Q, q0 , δ, F ) where Σ is the alphabet, Q is the set                                                                                 c:ϵ,
+                                                                                                                                             ac:C
+of states with initial state q0 ∈ Q, δ contains transitions of                                                         a:C,
+the form q →
+            c
+            − q ′ , and F ⊆ Q is the set of final states.                                            ac:ϵ             aba:CB
+                                                                                                                                       q3C
+
+
+Lexing Transducer A 1-lookahead maximal munch lexer                                                  EOS:C$
+can be defined from a lexing automaton as follows: The
+input is processed character-by-character by transitioning             Figure 4: A determinized token-level lexing transducer TA◦V ,
+through the FSA’s states. When no valid transition exists for          which is formed by composing TV from Fig. 3 and TA from Fig. 2.
+the next character c, the lexer checks whether the current
+state corresponds to a valid language token. If it does and the
+tokenizer has at this point produced a pair (T1 . . . Tk , wr ),       detokenizing transducer simply maps LLM tokens to their
+the not-yet tokenized string wr is tokenized with token Tk+1           corresponding sequence of text characters (i.e., the input
+corresponding to the reached state, the FSA is reset to its            alphabet is V and the output alphabet is Σ). A detokenizing
+initial state q0 (and the tokenizer state (T1 . . . Tk Tk+1 , ε)       transducer is nondeterministic and can contain ε-transitions
+with the empty string ε), and the character c is consumed              that produce outputs without consuming inputs.
+as the starting character of a new token q0 . If the current           Fig. 3 illustrates the detokenizing transducer TV derived
+state does not correspond to a valid token or if c cannot be           from the vocabulary V = {a, b, c, ab, ac, aba} in Fig. 1.
+consumed at q0 , then c is invalid. Invalid characters inform          Note that as an optimization common prefixes of tokens
+what tokens should be masked during constrained decoding.              form a trie-like structure (e.g., state qa denotes the state
+This process can be formalized as a finite-state transducer            reached when producing the first a for all tokens that start
+(FST), an extension of a finite-state automaton that can pro-          with that character), reducing computational overhead by
+duce output terminals when reading characters. Given the               reusing shared prefix computation. Fig. 4 depicts the com-
+original lexing automaton A representing valid tokens, we              bined token-level lexing transducer TA◦V = TA ◦ TV , which
+write TA to denote the lexing transducer, the FST corre-               is the determinized FST capturing the sequential functional
+sponding to A. The construction of TA from A is formal-                composition of the two transducers—i.e., the output of TV
+ized in Alg. 2 in Appendix A, but at a high level the process          is fed as input to TA . This token-to-terminal transducer
+simply adds transitions to handle cases where no valid tran-           enables efficient lookup of valid next tokens and produced
+sition exists for the current character c, outputting terminals        terminal symbols in each state.
+and exiting final states. Fig. 2 shows the lexing transducer
+derived from the FSA in Fig. 1.                                        3.2. Realizable Terminal Sequences
+                                                                       Now that we have defined the formal machinery behind
+LLM Token to Terminals Processing LLM tokens
+                                                                       lexing, we are ready to explain how LLM tokens can be
+character-by-character with the lexing transducer at runtime
+                                                                       mapped to possible sequences of terminals.
+would incur significant overhead. To address this problem,
+we instead construct a token-to-terminal transducer by com-            When the transducer TA◦V in Fig. 4 consumes the LLM
+posing the character-to-terminal lexing transducer with the            token aba from the initial state q0 , it produces the terminal
+detokenizing transducer introduced by Koo et al. (2024). A             B and moves to state q1 . If we inspect the grammar GBC in
+
+
+                                                                   4
+                                       Flexible and Efficient Grammar-Constrained Decoding
+
+Algorithm 4 B UILD I NVERSE T OKEN S PANNERTABLE                        Definition 3.4 (Inverse Token Spanner Table). Given a
+  Input: Combined FST TA◦V = (V, Γ, Q, q0 , δ, F )                      lexer state q ∈ QA◦V and T1 . . . Tk T ∈ Re A◦V , the en-
+  Output: Realizable token sequences Re A◦V ,                           try Tinv (q, T1 . . . Tk T ) in the inverse token spanner table
+  Inverse lookup table Tinv : Re A◦V × Q → 2V                           Tinv is the set of tokens that generates T1 . . . Tk T from state
+  Re A◦V := ∅, Tinv (·, ·) := ∅                                         q. Formally,
+         t:T ...T
+  for q −−− 1   k
+              −−→   q ′ ∈ δ do                                            Tinv (q, T1 . . . Tk T ) =
+    for T recognized at q ′′ , that is reachable from q ′ do                                    t:T ...T
+       Re A◦V := Re A◦V ∪ {T1 . . . Tk T }
+                                                                                                1
+                                                                                       {t | q −−−   k
+                                                                                                  −−→ q ′ ∈ δ and T ∈ Prod (q ′ )}
+       Tinv (q, T1 . . . Tk T ) := Tinv (q, T1 . . . Tk T ) ∪ {t}
+  return Re A◦V , Tinv                                                  Note that, for a given state q ′ , the set of producible terminals
+                                                                        T in the lexing transducer can be precomputed using reach-
+                                                                        ability algorithm (Floyd, 1962). This table allows a decoder
+Fig. 1e, we can deduce that the parser, which receives as in-           to determine which LLM tokens can result in a given realiz-
+put sequences of tokens, expects/requires the next language             able terminal sequence T1 . . . Tk T being produced from a
+token to be C. Since TA◦V in state q1 does not immediately              specific lexer state.
+produce any output when consuming b, the generated termi-               Going back to the example in Fig. 1, the table in Fig. 1d
+nal sequence so far (i.e., B) is still a valid prefix according         illustrates the terminal sequences produced by the lexing
+to the grammar GBC . However, after transitioning to q2 , no            transducer for each pair of state and token. The set of all
+possible path can generate C next.                                      realizable terminal sequences, Re A◦V , is obtained by taking
+As illustrated by the above example, for each transition                the union of all entries in this table.
+   t:T1 ...Tk
+q −−−  −−→ q ′ in the lexing transducer TA◦V , we should                Building on Fig. 1d, we can also derive an inverse token
+check whether there is a terminal T such that (i) T can be              spanner table, Tinv . For a given state q and terminal se-
+generated along some path from q ′ , and (ii) T1 . . . Tk T is          quences α, the table Tinv provides the set of tokens that can
+accepted by the grammar. This observation leads to the                  generate the sequence α from the state q. For example, the
+following definition, which describes which terminal se-                terminal sequence BC is generated by the token aba in state
+quences need to be considered by the parser.                            q0 (i.e., aba ∈ Tinv (q0 , BC)). The same sequence is generated
+Definition 3.2 (Producible Terminals). Given a state q, the             by the token ac in state q2 (i.e., ac ∈ Tinv (q2 , BC)).
+set of producible terminals Prod (q) is defined as the set
+                                                                        3.3. Parser Preprocessing
+              w:T1 ...Tk ∗
+{T1 ∈ Γ | q −−−−−−→ q ′ ∈ δ ∗ for some q ′ ∈ Q, w ∈ Σ∗ }                We do not formally define context-free grammars (CFG)
+                                                                        for brevity and refer the reader to Sec. B.2 for details. For
+Definition 3.3 (Realizable Terminal Sequences). Given a                 the sake of this paper, the reader only needs to know that a
+token vocabulary V and FSA A, let δ be the set of transi-               CFG parser is typically formalized as a pushdown automa-
+tions in the token-level lexing transducer TA◦V . The set of            ton (PDA), an extension of FSA with an execution stack
+realizable terminal sequences Re A◦V is defined as                      (Schützenberger, 1963). The definition of a PDA is sim-
+                                                                        ilar to that of an FSA, but transitions are also allowed to
+  Re A◦V = {T1 . . . Tk T |                                             manipulate a stack over symbols Π via push and pop oper-
+                      t:T ...T                                          ations. Therefore, in a PDA, a configuration after reading
+         ∃q, q ′ , t. q −−−
+                          1   k
+                            −−→ q ′ ∈ δ and T ∈ Prod (q ′ )}.           a sequence of input characters is a pair of automaton state
+                                                                        q ∈ Q and execution stack γ ∈ Π∗ .
+Note that the LLM vocabulary V contains all characters in
+                                                                        We refer the reader to Sec. B.4 for the formal definition   of a
+Σ, ensuring that Σ∗ = V ∗ . Therefore, any next terminal                                                               c[β→β ′ ]  ′
+producible in TA is also producible in the combined trans-              PDA, but informally, each PDA transition q −−−−−→ q can
+ducer TA◦V and vice versa. This equivalence allows us to                only be activated if the character being read is a c and the
+simplify producibility checks: instead of analyzing the large           top of the current stack configuration γ matches to sequence
+combined transducer TA◦V , we need only compute reacha-                 of stack symbols β ∈ Π∗ . If the transitions is activated, the
+bility to accepting states within TA to determine producible            current state becomes q ′ , and the top β elements of the stack
+next terminals.                                                         are replaced with new stack elements β ′ ∈ Π∗ .
+                                                                        As with lexer preprocessing, our goal is to also preprocess
+Inverse Token Spanner Table Alg. 4 computes the set of                  the parser to avoid iterating over every terminal sequence
+realizable terminal sequences and constructs the key data               generated by the lexer at runtime. The challenge with push-
+structure we use to perform constrained decoding.                       down automata (PDAs), compared to lexers (NFAs), is their
+
+                                                                    5
+                                    Flexible and Efficient Grammar-Constrained Decoding
+
+requirement for a stack to parse context-free grammars. This         Algorithm 6 C OMPUTE VALID T OKEN M ASK
+reliance on the stack prevents us from fully determining at            Input: PDA P, FSA A, Inverse token spanner table Tinv
+preprocessing time whether a given terminal sequence is ac-            Always-accepted token table A,
+ceptable from a particular state, as the stack’s contents must         Context-dependent sequence table D,
+be examined during execution. However, we can still iden-              Lexer state q A , Parser state q P , Stack configuration γ
+tify many terminal sequences that will always be accepted              Output: Set of allowed tokens Vallowed
+or always rejected, independent of the current stack.                  Vallowed := A(q A , q P )
+To compute which terminal sequences will always be ac-                 for α ∈ D(q A , q P ) do
+cepted or always rejected, we directly compose the detok-                if α is accepted by P in state q P with stack γ then
+enizing transducer Re A◦V (Definition 3.3), with the PDA                     Vallowed := Vallowed ∪ Tinv (q A , α)
+P produced by a parser generator (and where transitions                return Vallowed
+operate over single terminals) (Allauzen & Riley, 2012)
+to obtain a new pushdown automaton P ◦ TRe A◦V where
+transitions operate over terminal sequences.
+This last pushdown automaton can efficiently determine
+valid sequences of terminal symbols from each parser state.          dependent sequences D.
+We note that preprocessing both the lexer and parser in              Note that one key source of efficiency resulting from our ap-
+tandem is a key feature that distinguishes our work from             proach is that many transitions in the combined transducer
+prior work (Beurer-Kellner et al., 2024; Ugare et al., 2024).        TA◦V produce the same terminal sequence T1 . . . Tk T , mak-
+Stack invariance provides a sufficient condition for knowing         ing |Re A◦V | smaller than |V| or |δ|. Thus, the set of real-
+when a sequence of terminals is accepted.                            izable terminal sequences Re A◦V enables efficient precom-
+                                                                     putation of what sequences of terminals the parser should
+Proposition 3.5 (Stack Invariance). If a PDA P accepts
+                                                                     consider.
+an input sequence w in state q with stack configuration γ,
+then w is also accepted in the same state q when the stack
+configuration is γ ′ · γ for some γ ′ (i.e., when γ appears at       4. Online Token Masking
+the top of the stack with additional symbols beneath it).
+                                                                     With a preprocessed inverse token spanner table Tinv , along
+It follows that a terminal sequence accepted by the PDA              with the table of always-accepted tokens A and context-
+starting with an empty stack configuration is accepted under         dependent sequences D, we are now ready to describe the
+any stack configuration.                                             online part of our grammar-constrained decoder (Alg. 6).
+
+The following proposition shows how to construct a stack-            At each decoding step, Alg. 6 analyzes the lexer state q A ,
+free finite-state automaton that overapproximates the set of         parser state q P , and the current stack configuration γ to
+sequences accepted by a PDA.                                         produce the set of exactly all LLM tokens Vallowed that can
+                                                                     lead to a sequence accepted by the the grammar.
+Proposition 3.6 (Overapproximation via FSA). Consider
+an FSA AP obtained by removing all stack operations from             Although we construct the combined PDA P ◦ TRe A◦V for
+a PDA P. If an input sequence w is not accepted by AP in             preprocessing what terminal sequences a token can result
+state q, then w cannot be accepted by P in state q with any          in, using the same automaton for checking at decoding time
+stack configuration.                                                 whether LLM tokens can lead to valid parsing sequences
+                                                                     would be inefficient. PDAs cannot always be determinized
+Following Proposition 3.6, a terminal sequence is always             and one would have to compute reachability for nodes in
+rejected if it is rejected by the FSA obtained by removing           P ◦TRe A◦V under different stack configurations to determine
+all stack operations.                                                valid language token sequences. This computation would ef-
+                                                                     fectively involve testing all sequences in Re A◦V at decoding
+The above reasoning can be formalized by computing the
+                                                                     time, making the preprocessing of the parser meaningless.
+set of always-accepted tokens A and of context-dependent
+                                                                     Therefore, Alg. 6 uses the set of always-accepted tokens
+terminal sequences D. Given a lexer state q A and a parser
+                                                                     A whenever possible to avoid traversing the PDA and only
+state q P , we denote by A(q A , q P ) the set of tokens that
+                                                                     analyzes what terminal the PDA can accept at decoding
+are accepted regardless of the stack configuration γ, and
+                                                                     time for context-dependent sequences described by D. The
+by D(q A , q P ) the set of terminal sequences that may be
+                                                                     set of next legal tokens is then obtained by looking up, for
+accepted by some configuration γ.
+                                                                     each sequence of terminals accepted by the grammar, the
+Alg. 5 in Appendix A describes how to preprocess a parser            set of tokens that can lead to that sequence. This is done by
+to build a table of always-accepted tokens A and context-            consulting the inverse token spanner table Tinv .
+
+                                                                 6
+                                   Flexible and Efficient Grammar-Constrained Decoding
+
+5. Experiments                                                      Measures. For each combination of tokenizer and gram-
+                                                                    mar, we measured the time taken to preprocess the grammar
+We implemented our algorithms for computing token masks             for that tokenizer and the average time taken by each GCD
+in a tool called G REAT G RAMMA. A testament to the sim-            implementation to produce a token at inference time. To
+plicity of our approach is that G REAT G RAMMA is imple-            fairly evaluate per-token computation time, we wanted to
+mented in just 900 lines of Python code built on top of the         ensure that all three tools followed the same token selection
+LALR parser provided by the L ARK library (Shinan et al.).          process and recorded the time required to compute the mask
+Specifically, we used L ARK to parse regular expressions and        at each step—i.e., the online overhead. We manually built 5
+context-free grammars, and used L ARK’s LALR parser to              programs in each grammar and used them to decide what
+generate a parse table representing a deterministic PDA for         sequence of tokens the decoder was going to produce—i.e.,
+parsing sequences of tokens in a given context-free gram-           for each example program, the decoder produced each token
+mar.                                                                in the program in order and computed the token masks at
+In this section, we evaluate G REAT G RAMMA by answering            each step. Following this setup, we could exactly measure
+the following two questions:                                        the same online average per-token overhead across all GCD
+                                                                    approaches.
+   • RQ1: How does the offline preprocessing overhead
+     of G REAT G RAMMA compares to existing GCD ap-                 Results. Tab. 1 reports the results. We do not include
+     proaches?                                                      XG RAMMAR in Tab. 1 because it encountered errors during
+                                                                    either preprocessing or decoding for all the grammars we
+   • RQ2: How does the online per-token decoding over-              considered—it failed to compile the Java grammar, and
+     head of G REAT G RAMMA compares to existing GCD                entered an infinite loop or encountered a segmentation fault
+     approaches?                                                    during decoding for Python and Go grammars.
+                                                                    On average (geomean), G REAT G RAMMA’s offline prepro-
+Because all GCD approaches in theory produce the same to-           cessing is 17.71x faster than S YN C ODE, but 30.01x slower
+ken masks and only differ in execution time, we do not need         than O UTLINES.
+to evaluate G REAT G RAMMA’s performance on specific
+downstream tasks; the effectiveness of GCD has already              For certain terminal sequences, S YN C ODE incorrectly
+been evaluated in prior work (Geng et al., 2023; Beurer-            masked a valid token (we suspect the source of this im-
+Kellner et al., 2024; Park et al., 2024).                           precision is that S YN C ODE only unrolls future terminal
+                                                                    sequences up to a fixed bound k). When considering the
+                                                                    remaining data points, G REAT G RAMMA’s online masking
+Models and Grammars. We conduct our experiments us-
+                                                                    is on average (geomean) 2.73x faster than S YN C ODE and
+ing three different tokenizers: Llama (32K tokens), Llama-3
+                                                                    550.57x faster than O UTLINES.
+(128K), and Qwen-2 (151K). We consider simplified Go,
+Java, and Python grammars from prior work on GCD (Ugare
+et al., 2024). We choose these grammars for three reasons:          Discussion. In summary, G REAT G RAMMA emerges as
+they are large grammars (87-99 terminals, 109-145 nonter-           the new state-of-the-art GCD approach. G REAT G RAMMA
+minals, 353-520 production rules, 7,441-9,319 bytes), they          is 17.71x faster at offline preprocessing than S YN C ODE,
+capture real programming languages that are used in exist-          the only other GCD tool with acceptable online overhead
+ing applications of constrained decoding, and they illustrate       (RQ1), and exhibits the lowest online masking overhead
+well the trade-off between offline preprocessing and online         than any other GCD tool (RQ2).
+masking times. While other smaller grammars appear in
+existing work on GCD, the tools we compare against all take         While O UTLINES has the lowest preprocessing offline over-
+slightly different grammar formats with various restrictions        head, its seconds-per-token online overhead does not meet
+(e.g., no left recursion was allowed in XG RAMMAR), and             the needs of most practical applications of LLMs. O UT-
+we had to manually translate all grammars we considered             LINES’ online overhead is due to the fact that its CFG mod-
+between these formats to perform our evaluation (a very             ule verifies the acceptability of each token at runtime.
+time-consuming task).                                               The improvement in offline pre-processing over S YN C ODE
+                                                                    is expected as our new approach targets the inefficiency
+Baselines. We compare G REAT G RAMMA against O UT-                  of S YN C ODE’s algorithm for token alignment. The slight
+LINES (Willard & Louf, 2023),S YN C ODE (Ugare et al.,              improvement in online token-mask computation over S YN -
+2024), and XG RAMMAR (Dong et al., 2024), the three state-          C ODE is likely due to how G REAT G RAMMA only consults
+of-the-art GCD tools that can nominally handle grammars             the PDA for context-dependent sequences, while S YN C ODE
+of practical sizes.                                                 does so for all terminal sequences up to a bound.
+
+                                                                7
+                                     Flexible and Efficient Grammar-Constrained Decoding
+
+                 Table 1: Offline and online processing times. X denotes when S YN C ODE masked incorrect tokens.
+
+                                    Offline preprocessing (seconds) Online per-token overhead (milliseconds)
+     Model       |V |   Grammar O UTLINES S YN C ODE G REAT G RAMMA O UTLINES S YN C ODE G REAT G RAMMA
+                           Go              2.51      556.10              24.76         3,213.05            X            5.08
+     Llama     32,000     Java             2.49      579.48              33.79         3,450.67        46.71            6.29
+                         Python            4.89      768.33              35.40         3,245.10        62.40            7.11
+                           Go              2.43    2,212.95            106.07        12,974.43             X          21.11
+    Llama-3 128,256       Java             2.46    2,294.26            166.87        13,725.58         49.03          24.69
+                         Python            4.86    2,789.31            170.71        13,167.83         71.49          30.17
+                           Go              2.38    2,635.00            132.27        14,756.47             X          21.32
+    Qwen-2 151,665        Java             2.39    2,734.27            260.80        15,235.25         50.32          25.12
+                         Python            4.81    3,268.09            155.32        15,146.38         70.87          32.30
+
+
+While of course we cannot guarantee that G REAT G RAMMA                LR(k) parser (Knuth, 1965). However, this approach can
+is free of bugs, the simplicity of our approach makes its              significantly increase the size of the resulting transducer.
+implementation easier (just 900 lines of code).
+                                                                       While our implementation uses a deterministic PDA as its
+Furthermore, G REAT G RAMMA’s offline preprocessing                    basis, our algorithm can be modified to handle nondetermin-
+times have allowed us to heavily test our implementation               ism by tracking multiple active states concurrently. This
+without incurring in multi-hour testing times.                         extension is applicable to nondeterministic PDAs without
+                                                                       ϵ-transition loops that push stack symbols. Handling multi-
+                                                                       ple states involves calculating the possible next tokens for
+Limitations. The current implementation of G REAT-                     each state individually and then taking the union of these
+G RAMMA works under the lexing assumptions described in                allowed tokens.
+Sec. 3.1: maximal munch principle and 1-lookahead lexing.
+It therefore does not support languages for which lexing
+                                                                       6. Related Work
+requires more than 1-lookahead or instances where the same
+input sequence must be lexed differently depending on the              There are many different implementations of grammar con-
+parsing context.                                                       strained decoding (Geng et al., 2023; Willard & Louf, 2023;
+For example, in Java, the end of the nested generic                    Lundberg et al.; Beurer-Kellner et al., 2024; Ugare et al.,
+List<List<T>> is erroneously tokenized by a lexer operating
+                                                                       2024; Dong et al., 2024; Gerganov, 2024), but we focus our
+under maximal munch as >>—i.e., the bitwise right-shift                comparison on the ones that can handle realistic grammars
+operator. However, in this context the parser instead ex-              (e.g., those of modern programming languages).
+pects two consecutive > terminals denoting the closure of a            S YN C ODE (Ugare et al., 2024) is the only that can pro-
+generic type. (The Java grammar we used in our evaluation,             vide low online overhead for the large grammars in our
+sourced from the S YN C ODE benchmark, does not support                evaluation. S YN C ODE speculatively unrolls future terminal
+generic types.)                                                        sequences up to a fixed bound (i.e., every terminal sequence
+To resolve this type of lexing ambiguity, the lexer must con-          in Γk ) and precomputes a table similar to our inverse token
+sider the current state of the parser, a task that for arbitrary       spanner table but for all sequences. Our evaluation shows
+regular expressions requires the lexer to perform unbounded            that our table can be computed significantly faster since it
+lookahead. It is possible to modify our approach to han-               only contains the set of realizable terminal sequences.
+dle practically occuring ambiguities by allowing the lexing            D OMINO (Beurer-Kellner et al., 2024) precomputes a tree
+transducer to nondeterministically generate both possible              of terminal sequences similar to our lexing transducer. How-
+tokenizations (e.g., a single >> terminal or two separate >            ever, at decoding time, D OMINO must traverse the entire
+terminals), specifically for such cases that do not require            tree because the set of realizable terminal sequences varies
+arbitrary lookahead, and enabling the parser to select the             for each lexer state. In contrast, our approach computes a
+valid interpretation based on grammatical constraints.                 single global set of realizable terminal sequences Re A◦V ,
+For a lexer requires k > 1 lookahead, a k-lookahead lexing             which we then use to preprocess the parser. D OMINO’s im-
+transducer can be implemented by encoding the state and                plementation is not publicly available, but their paper reports
+its k-lookahead as a single combined state, similar to an              20s for offline preprocessing and 22% online overhead for
+
+                                                                   8
+                                   Flexible and Efficient Grammar-Constrained Decoding
+
+an extremely simplified C grammar with approximately 70             LLM tokens in a given lexer state. This data structure also
+rules when using the smaller Llama tokenizer. For the same          speeds up online masking compared to similar approaches
+tokenizer, G REAT G RAMMA can preprocess much larger                by further reducing the number of inputs the parser has to
+grammars (353-520 rules) with similar times (25-35s).               check during decoding.
+XG RAMMAR (Dong et al., 2024) reduces runtime checks                G REAT G RAMMA is built with simple primitives that are
+by preprocessing context-independent tokens for character-          already supported by existing parsing libraries and lends
+based nondeterministic PDAs, but mentions the misalign-             itself to an easy implementation consisting of just 800 lines
+ment problem in their related work. By preprocessing the set        of Python. This simple implementation is easier to test
+of realizable terminal sequences and the inverse token span-        (we have identified that other tools often crash or produce
+ner table, we efficiently integrate their context-independent       incorrect outputs) and opens the door to many future possi-
+token caching approach with a parser that uses a separate           ble research directions—e.g., finding ways to leverage the
+lexer. Furthermore, our overapproximation via FSA can               PDA stack to perform more aggressive precomputation or
+identify more always-rejected sequences compared to their           implementing decoding directly on GPUs.
+expanded suffix analysis, as our method can also follow
+rule-reduction edges by treating them as ϵ-transitions.             Acknowledgments
+Existing research on the effectiveness of constrained decod-
+                                                                    Supported, in part, by a Microsoft Faculty Fellowship; a
+ing in structured generation shows mixed results. Some stud-
+                                                                    UCSD JSOE Scholarship; and NSF under grants CCF-
+ies (Geng et al., 2023; Beurer-Kellner et al., 2024) demon-
+                                                                    2422214, CCF-2402833, and CCF-2211968. Any opinions,
+strate that GCD can improve downstream task performance.
+                                                                    findings, and conclusions or recommendations expressed
+However, other recent work (Tam et al., 2024; Park et al.,
+                                                                    in this publication are those of the authors, and do not nec-
+2024) highlights that GCD can also negatively impact the
+                                                                    essarily reflect the views of the sponsoring entities. Loris
+quality of generated outputs. Our approach is orthogonal
+                                                                    D’Antoni holds concurrent appointments as a Professor at
+to these methods and can be integrated with techniques
+                                                                    the University of California San Diego and as an Amazon
+proposed by Park et al. (2024) or Banerjee et al. (2025) to
+                                                                    Scholar. This paper describes work performed at the Uni-
+mitigate such negative effects.
+                                                                    versity of California San Diego and is not associated with
+                                                                    Amazon.
+Comparison with LLG UIDANCE (Moskal et al., 2025)
+After we completed this paper, Moskal et al. (2025) released        Impact Statement
+LLG UIDANCE, a fast GCD tool written in Rust that incorpo-
+rates a memory-optimized tokenizer trie, a derivative-based         This paper presents work whose goal is to advance the field
+lazy lexer, and a highly optimized Earley parser. LLG UID -         of Machine Learning. There are many potential societal
+ANCE shares some similarities with our compositional ap-
+                                                                    consequences of our work, none which we feel must be
+proach, but it relies on derivative-based parsing instead of        specifically highlighted here.
+automata and transducers constructions.
+The evaluation provided on LLG UIDANCE’s website reports
+                                                                    References
+impressive performance (in the order of micro to millisec-          Allauzen, C. and Riley, M. A pushdown transducer ex-
+onds for both offline pre-processing and online per-token             tension for the openfst library. In Implementation and
+overhead) on benchmarks like JSONSchemaBench (Geng                    Application of Automata: 17th International Conference,
+et al., 2025). However, we could not compare this tool to             CIAA 2012, Porto, Portugal, July 17-20, 2012. Proceed-
+our approach because LLG UIDANCE (v.0.7.27) reports the               ings 17, pp. 66–77. Springer, 2012.
+“ParserTooComplex” error when applied to the grammars
+used in our experiments. However, we believe that some of           Alur, R., Fisman, D., Padhi, S., Singh, R., and Udupa, A.
+the optimizations employed by LLG UIDANCE can be also                 Sygus-comp 2018: Results and analysis, 2019.
+beneficial for G REAT G RAMMA.
+                                                                    Banerjee, D., Suresh, T., Ugare, S., Misailovic, S., and
+                                                                      Singh, G. Crane: Reasoning with constrained llm genera-
+7. Conclusion                                                         tion, 2025. URL https://arxiv.org/abs/2502.09061.
+We present G REAT G RAMMA, a tool for grammar-                      Beurer-Kellner, L., Fischer, M., and Vechev, M. Guiding
+constrained decoding that is both flexible (low offline over-         llms the right way: fast, non-invasive constrained genera-
+head) and efficient (low online overhead). G REAT G RAMMA             tion. 2024.
+precomputes a succinct and easy-to-generate data structure
+that only captures terminal sequences that are realizable by        Deutsch, D., Upadhyay, S., and Roth, D. A general-purpose
+
+                                                                9
+                                    Flexible and Efficient Grammar-Constrained Decoding
+
+  algorithm for constrained sequential inference. In Pro-               Thirty-eighth Annual Conference on Neural Information
+  ceedings of the 23rd Conference on Computational Natu-                Processing Systems, 2024. URL https://openreview.
+  ral Language Learning (CoNLL), pp. 482–492, 2019.                     net/forum?id=5G7ve8E1Lu.
+
+Dong, Y., Ruan, C. F., Cai, Y., Lai, R., Xu, Z., Zhao, Y.,            Poesia, G., Polozov, A., Le, V., Tiwari, A., Soares, G., Meek,
+  and Chen, T. Xgrammar: Flexible and efficient struc-                  C., and Gulwani, S. Synchromesh: Reliable code genera-
+  tured generation engine for large language models. arXiv              tion from pre-trained language models. In International
+  preprint arXiv:2411.15100, 2024.                                      Conference on Learning Representations, 2022. URL
+                                                                        https://openreview.net/forum?id=KmtVD97J43e.
+Floyd, R. W. Algorithm 97: Shortest path. Commun. ACM,
+  5(6):345, June 1962. ISSN 0001-0782. doi: 10.1145/                  Schützenberger, M. P. On context-free languages and push-
+  367766.368168. URL https://doi.org/10.1145/367766.                    down automata. Information and control, 6(3):246–264,
+  368168.                                                               1963.
+
+Geng, S., Josifoski, M., Peyrard, M., and West, R. Grammar-           Shinan, E., MegaIng, chanicpanic, Malard-Adam, J., Chil-
+  constrained decoding for structured NLP tasks without                 amkurthy, S., Lannigan, P., Emanuel, K., konstantin, evan-
+  finetuning. In Bouamor, H., Pino, J., and Bali, K. (eds.),            drocoan, Chang, Y., Schreiner, H., ThatXliner, Chammas,
+  Proceedings of the 2023 Conference on Empirical Meth-                 N., ornariece, Rogdham, Makukha, M., Lauer, K., K.,
+  ods in Natural Language Processing, Singapore, De-                    M., Rose, R., decorator factory, orcharddweller, Grit-
+  cember 2023. Association for Computational Linguistics.               senko, D., Rydzewski, J., starwarswii, Y-M, J., Raekye,
+  URL https://aclanthology.org/2023.emnlp-main.674.                     Wienemann, P., PJCampi, ldbo, and Latimer, K. lark-
+                                                                        parser/lark. URL https://github.com/lark-parser/
+Geng, S., Cooper, H., Moskal, M., Jenkins, S., Berman, J.,              lark.
+  Ranchin, N., West, R., Horvitz, E., and Nori, H. Json-
+  schemabench: A rigorous benchmark of structured out-                Tam, Z. R., Wu, C.-K., Tsai, Y.-L., Lin, C.-Y., Lee, H.-y.,
+  puts for language models, 2025. URL https://arxiv.                    and Chen, Y.-N. Let me speak freely? a study on the
+  org/abs/2501.10868.                                                   impact of format restrictions on large language model
+                                                                        performance. In Dernoncourt, F., Preoţiuc-Pietro, D., and
+Gerganov, G. llama.cpp, 2024. URL https://github.com/                   Shimorina, A. (eds.), Proceedings of the 2024 Confer-
+  ggerganov/llama.cpp.
+                                                                        ence on Empirical Methods in Natural Language Pro-
+Knuth, D. E. On the translation of languages from left to               cessing: Industry Track, pp. 1218–1236, Miami, Florida,
+  right. Information and control, 8(6):607–639, 1965.                   US, November 2024. Association for Computational Lin-
+                                                                        guistics. doi: 10.18653/v1/2024.emnlp-industry.91. URL
+Koo, T., Liu, F., and He, L. Automata-based constraints                 https://aclanthology.org/2024.emnlp-industry.91/.
+  for language model decoding. 2024. URL https://
+  openreview.net/forum?id=BDBdblmyzY.
+                                                                      Ugare, S., Suresh, T., Kang, H., Misailovic, S., and Singh,
+                                                                        G. Syncode: Llm generation with grammar augmentation,
+Lundberg, S., Ribeiro, M. T. C., Edgar, R., Harsha-Nori,                2024. URL https://arxiv.org/abs/2403.01632.
+  Cooper, H., Koch, P., King, N., Markus, Marawan,
+  Moskal, M., Jenkins, S., cpcdoy, h-k nyosu, Chirculescu,            Wang, B., Wang, Z., Wang, X., Cao, Y., A Saurous, R., and
+  M., Viggiano, D., X, H., Rafael, J., Bell, A. G., Zivontsis,         Kim, Y. Grammar prompting for domain-specific lan-
+  S., sam rodriguez, Amemiya, R., SimFG, Peach, R.,                    guage generation with large language models. Advances
+  Heiner, N., JC1DA, Popan, F., Nguyen, A. M., Anil-                   in Neural Information Processing Systems, 36, 2024.
+  Turaga, Delaney, R., and Saibo-creator. guidance-                   Willard, B. T. and Louf, R. Efficient guided generation for
+  ai/guidance. 1 . URL https://github.com/guidance-ai/                 large language models. arXiv e-prints, pp. arXiv–2307,
+  guidance.                                                            2023.
+McNaughton, R. and Yamada, H. Regular expressions and
+ state graphs for automata. IRE transactions on Electronic
+ Computers, (1):39–47, 1960.
+
+Moskal, M., Cooper, H., Pham, A., Lucato, D., Wolski, S.,
+ and Xiong, Y. guidance-ai/llguidance. 5 2025. URL
+ https://github.com/guidance-ai/llguidance.
+
+Park, K., Wang, J., Berg-Kirkpatrick, T., Polikarpova, N.,
+  and D’Antoni, L. Grammar-aligned decoding. In The
+
+                                                                 10
+                                      Flexible and Efficient Grammar-Constrained Decoding
+
+A. Algorithms
+In this section we formalize several algorithms presented in the paper. Alg. 1 describes the abstract algorithm for general
+constrained decoding. 2 describes how to build the lexing transducer from a lexing automaton given as a FSA. Alg. 3
+describes the construction of the detokenizing transducer, which converts sequences of tokens to sequences of the characters
+they contain. Alg. 5 describes the parser preprocessing and how the always-accepted token table and context-dependent
+sequence table are built.
+
+Algorithm 1 C ONSTRAINED D ECODING
+  Input: Model M , Checker C, Tokenized prompt x
+  V := M.vocabulary
+  repeat
+    m := C(x; V)
+    logits := M (x)
+    tnext := sample(apply_mask(m, logits))
+    x := x.append(tnext )
+  until tnext ̸= EOS
+  return x
+
+
+
+Algorithm 2 B UILD L EXING FST
+  Input: FSA A = (Σ, Q, q0 , δ, F ), Output alphabet Γ
+  Output: FST TA = (Σ, Γ, Q, q0 , δFST , FFST )
+                 c:ϵ            c
+  δFST := {q −→ q ′ | q →      − q ′ ∈ δ}, FFST := {q0 }
+  for state q that recognizes language token T ∈ Γ do
+                                  c                  c
+    for (c, q ′ ) s.t. ∃q ′′ . q →− q ′′ ∈          − q ′ ∈ δ do
+                                         / δ and q0 →
+                                   c:T
+       δFST := δFST ∪ {q −−→ q ′ }
+                                EOS:T $             EOS:$
+    δFST := δFST ∪ {q −−−−→ q0 } ∪ {q0 −−−→ q0 }
+  return TA = (Σ, Γ, Q, q0 , δFST , FFST )
+
+
+Algorithm 3 B UILD D ETOKENIZING FST
+  Input: Vocabulary V ⊆ Σ+
+  Output: FST TV = (V, Σ, Q, q0 , δ, F )
+  Q := {qϵ }, F := {qϵ }, q0 := qϵ , δ := ∅
+  for c1 . . . ck ∈ V do
+    qprev := qϵ
+    for i = 1 to k − 1 do
+       Q := Q ∪ {qc1 ...ci }
+                             ϵ:ci
+       δ := δ ∪ {qprev −−→          qc1 ...ci }
+       qprev := qc1 ...ci
+                         c1 ...ck :ck
+    δ := δ ∪ {qprev −−     −−−−→ qϵ }
+  return TV = (V, Σ, Q, q0 , δ, F )
+
+
+
+B. Formal Definitions
+B.1. Finite-State Automata
+A finite-state automaton (FSA) is defined as a tuple A = (Σ, Q, q0 , δ, F ) where Σ is the input alphabet, Q is the set of states,
+q0 ∈ Q is the initial state, δ ⊆ Q × (Σ ∪ {ϵ}) × Q is the set of transitions, and F ⊆ Q is the set of accepting states. Each
+                                           c
+transition (q, c, q ′ ), also denoted by q →
+                                           − q ′ , indicates that, from state q, upon reading the input symbol c, the automaton
+                         ′
+transitions to state q .
+
+                                                                   11
+                                      Flexible and Efficient Grammar-Constrained Decoding
+
+Algorithm 5 P REPROCESS PARSER
+   Input: PDA P, Realizable sequences Re A◦V ,
+   FSA A, Inverse token spannar table Tinv
+   Output: Always-accepted token table A
+   Context-dependent sequence table D
+   AP := R EMOVE S TACKO PERATIONS(P)
+   for qP ∈ QP do
+     Ā(qP ) := {α ∈ Re A◦V | q with stack ϵ accepts α}
+     R̄(qP ) := {α ∈ Re A◦V \ A(q) | AP rejects α in q}
+     D̄(qP ) := Re A◦V \ A(q) \ R(q)
+     for qA ∈ QA do S
+        A(qA , qP ) := α∈Ā(q) Tinv (qA , α)
+        D(qA , qP ) := {α ∈ D̄(q) | Tinv (qA , α) ̸= ∅}
+   return A, D
+
+
+
+Given a transition relation δ of automaton A, the extended transition δ ∗ ⊆ Q × Σ × Q is the smallest relation defined by
+(i) (q, ϵ, q) ∈ δ ∗ and (ii) (q, wc, q ′ ) ∈ δ ∗ whenever (q, w, q ′′ ) ∈ δ ∗ and (q ′′ , c, q) ∈ δ for some q ′′ ∈ Q. We also denote
+                        w                                                                                                 w ∗
+(q, w, q ′ ) ∈ δ ∗ by q −
+                        → q ′ . A string w ∈ Σ∗ is accepted by automaton A when there exists q ′ ∈ F such that q −        → q′ ∈ δ∗ .
+However, in this paper, we use the term accepted in a broader sense than its standard definition. Specifically, we say that a
+                                                                w
+string w is accepted in state q if there exists q ′ such that q −
+                                                                → q ′ ∈ δ ∗ , meaningthat a valid transition for w exists from q.
+
+B.2. Context-Free Grammar
+A context-free grammar (CFG) G is a tuple (Γ, N , S, R) where Γ is a finite set of terminal symbols (e.g. constants, variable
+names, and keywords), N is a finite set of non-terminal symbols, S ∈ N is a start nonterminal, R is a set of production
+rules A → α1 , . . . , αn where A ∈ N and αi ∈ N ∪ Γ.
+Formally, a grammar G defines a single-step derivation relation on sequences of symbols α, β, γ ∈ (N ∪ Γ)∗ : αAγ ⇒ αβγ
+if A → β ∈ R. The reflexive transitive closure of this relation is called derivation and written ⇒∗ . A sequence of
+terminals w is a sentence if it is derivable from S; the set of all sentences is called the language of the grammar G, that is,
+L(G) = {w ∈ Γ∗ | S ⇒∗ w}.
+In addition, we define the prefix language of G as the set of all prefixes of sentences in L(G), that is, Lprefix (G) = {w ∈
+Γ∗ | ∃v ∈ Γ∗ . wv ∈ L(G)}.
+
+B.3. Finite State Transducer
+An FST is a tuple T = (Σ, Γ, Q, q0 , δ, F ) where all components are analogous to those of a FSA but each FST transition
+   c:T ...T
+q −−−1   n
+       −−→ q ′ in δ denotes that when reading a character c from state q, the FST moves to a new state q ′ and also outputs
+the sequence T1 . . . Tk of elements over the output alphabet Γ.
+
+B.4. Pushdown Automata
+A pushdown automaton is a tuple P = (Σ, Π, Q, q0 , Z0 , δ, F ) where Σ, Q, q0 and F are as in their FSA definitions, Π is
+the stack alphabet, Z0 ∈ Π is the initial stack symbol, and δ ⊆ Q × (Σ ∪ {ϵ}) × Π∗ × Q × Π∗ is the set of transitions.
+Each transition (q, c, α, q ′ , β) specifies that, in state q, upon reading the input symbol c and matching the top stack symbols
+to α, the PDA transitions to state q ′ and replaces α with the sequence β on the stack.
+
+C. Formalizations and Proofs
+C.1. Lexer
+A lexer specification is given as a finite set of pairs, each consisting of an automaton Ai = (Qi , Σi , q0i , δ i , F i ) and a terminal
+symbol T i ∈ Γ. Given a lexer specification {(Ai , T i )}i , a corresponding (1-lookahead) partial lexer is a partial function
+
+                                                                   12
+                                      Flexible and Efficient Grammar-Constrained Decoding
+
+Lex : Σ∗ →7 Γ∗ × Σ∗ in which defined as following:
+
+   • Lex(ϵ) = (ϵ, ϵ)
+   • Given Lex(w) = (T1 . . . Tk , wr ), the value of Lex(wc) is
+      (1) (T1 . . . Tk T j $, ϵ) if c = EOS and wr ∈ L(Aj ) for some j
+      (2) (T1 . . . Tk , wr c) if c ̸= EOS and wr c ∈ Lprefix (Ai ) for some i
+      (3) (T1 . . . Tk T j , c) if c ̸= EOS and wr ∈ L(Aj ) but wr c ∈ / Lprefix (Ai ) for all i
+      (4) ⊥ otherwise
+
+The lexing automaton A is defined as the product automaton of automata Ai specified in the lexer definition {(Ai , T i )}.
+Lemma C.1. Let TA = (Q, Σ, Γ, q0 , δ, F ) be a lexing transducer for the lexer specification {(Ai , T i )}i . Assume ϵ ∈
+                                                                                                                       / L(Ai )
+                    i                                                            ∗
+for all i and each A does not have any dead state. Then, for any string w ∈ Σ , Lex(w) = (T1 . . . Tk , wr ) if and only if
+    w:T ...T   ∗                 w :ϵ ∗
+      1
+q0 −−−−   k
+        −−→ q ′ ∈ δ ∗ and q0 −−r−→ q ′ ∈ δ ∗ for some q ′ ∈ Q.
+
+                                                                                                                       ϵ:ϵ ∗
+Proof. The proof proceeds by induction. For the base case, let w = ϵ. Then Lex(ϵ) = (ϵ, ϵ) and q0 −→ q0 ∈ δ ∗ . This is
+                                                   / L(Ai ) for each i.
+the only possible transition for empty input, as ϵ ∈
+Otherwise, we consider the remaining cases in the definition of Lex. Cases (1)-(3) are by construction. Assume Lex(wr) =
+                                                            w:T ...T   ∗                     w :ϵ ∗
+                                                             1
+(T1 . . . Tk , wr ), then by the induction hypothesis, q0 −−−−   k
+                                                               −−→ q ′ ∈ δ ∗ and q0 −−r−→ q ′ ∈ δ ∗ for some q ′ ∈ Q. The final
+case applies when Lex(wc) = ⊥, indicating that no valid tokenization of wc can be produced. By assumption, our component
+                                                                                                                        w :T ...T   ∗
+automata are constructed without dead states. This ensures that there doesn’t exists q ′ ∈ Q such that q0 −−
+                                                                                                           r 1
+                                                                                                            −−  k
+                                                                                                              −−→ q′ ∈ δ∗
+                                                                                                            w:T ...T    ∗
+when wr ∈  / Lprefix (Ai ) for all i. Conversely, if there doesn’t exist q ′ ∈ Q such that q0 −−−−
+                                                                                                 1   k
+                                                                                                   −−→ q ′ ∈ δ ∗ , then by
+construction, cases (1)-(3) cannot hold so Lex(wc) must be ⊥.
+
+
+
+The correctness of the detokenizing transducer is proven in the Appendix of (Koo et al., 2024). The correctness of the
+token-level lexing transducer follows from the correctness of transducer composition.
+Theorem C.2. Let TA◦V = (Q, V, Γ, q0 , δ, F ) be a token-level lexing transducer for the lexer specification {(Ai , T i )}i and
+                                   w:T ...T   ∗
+vocabulary V ⊆ Σ+ . Then q0 −−−−
+                               1   k
+                                 −−→ q ′ ∈ δ ∗ if and only if Lex(w) = (T1 . . . Tk , wr ) for some wr ∈ Σ∗ and q ′ ∈ Q
+              wr :ϵ ∗ ′
+such that q0 −−−→ q .
+
+C.2. Inverse Token Spanner Table
+By construction of inverse token spanner table, the following proposition holds.
+                                                                           w:T ...T   ∗
+Proposition C.3. Given a token sequence w ∈ V ∗ such that q0 −−−−
+                                                                1   k
+                                                                  −−→ q ′ , any v ∈ V and T ∈ Γ, the token v is in the
+                                                                                      wv:T1 ...Tk Tk+1 ...Tm ∗
+inverse token spanner table entry Tinv (q ′ , Tk+1 . . . Tm T ) if and only if q0 −−−−−−−−−−−−−→ q ′′ and T ∈ Prod (q ′′ ).
+
+C.3. Parser
+Given a context-free grammar G = (Γ, N , S, R) with a separate lexer Lex : Σ∗ →      7 Γ∗ × Σ∗ , we say that a token sequence
+       ∗
+w ∈ V is a sentence if there exists a derivable sequence of terminals T1 . . . Tk such that Lex(w) = (T1 . . . Tk $, ϵ).
+Formally,
+                   LLex (G) = {w ∈ V ∗ | ∃T1 . . . Tk . Lex(w) = (T1 . . . Tk $, ϵ) ∧ T1 . . . Tk $ ∈ L(G)}
+
+We also define the prefix language of G with separate lexer Lex as the set of all prefixes of sentences in LLex (G), that is,
+                     ∗          ∗
+LLex
+ prefix (G) = {w ∈ Σ | ∃v ∈ Σ . wv ∈ L
+                                         Lex
+                                             (G)}.
+                                                                                  w:T ...T   ∗
+Lemma C.4. Consider a string w ∈ V ∗ with an extended transition q −−−−         1
+                                                                                  −−→ k
+                                                                                         q ′ through the lexing transducer, where
+T1 . . . Tk is incomplete prefix of L(G) (i.e., T1 . . . Tk ∈ Lprefix (G) \ L(G)). If w ∈ LLexprefix (G) then there must exist some
+terminal T ∈ Prod (q ′ ) such that T1 . . . Tk T ∈ Lprefix (G).
+
+                                                                  13
+                                       Flexible and Efficient Grammar-Constrained Decoding
+
+                                                                                                                      +
+Proof. Suppose w ∈ LLex       prefix (G). By definition of the prefix language, there exists a non-empty suffix v ∈ V   such
+                 Lex
+that wv ∈ L (G). Consequently, Lex(wv) must yield a complete token sequence ending in a EOS token, say
+(T1 . . . Tk Tk+1 . . . Tm $, ϵ), where T1 . . . Tk Tk+1 . . . Tm $ ∈ L(G).
+Given our assumption that T1 . . . Tk ∈
+                                      / L(G), it follows that Tk+1 . . . Tm cannot be empty. Specifically, this means Tk+1
+must exist and be producible from the state q ′ , i.e.,q ′ ∈ Prod (q ′ ).
+Therefore, by combining T1 . . . Tk with the next token Tk+1 , we form a valid prefix of a complete token sequence
+T1 . . . Tk Tk+1 ∈ Lprefix (G).
+Theorem C.5 (Completeness). Let P = (Γ, Π, QP , q0P , Z0 , δ P , F P ) be a pushdown automaton such that L(P) = L(G).
+Given a string w ∈ LLex
+                      prefix (G) and a token v ∈ V, the token v is not masked by Alg. 6 (i.e., v ∈ Vallowed ) if the concatenation
+wv belongs to LLex
+                prefix (G).
+
+                                                                                                              w :ϵ ∗
+Proof. By Theorem C.2, the lexing transducer emitted T1 . . . Tk and reached a state q ′ such that q0 −−r−→ q ′ . If wv ∈
+                       wv:T1 ...Tk Tk+1 ...Tm
+                                            ′′                 ′′                  ′     Tk+1 ...Tm ′′
+LLex
+  prefix (G), then q0 −−−−−−−−−−−−−→ q for some state q , which implies q −−−−−−→ q . By Lemma C.4, there
+                     ′′                                                                         ′
+exists T ∈ Prod (q ) such that T1 . . . Tk Tk+1 . . . Tm T ∈ Lprefix (G). Therefore, v ∈ Tinv (q , Tk+1 . . . Tm T ), and hence
+v ∈ Vallowed .
+                                                                                     v:T ∗
+Lemma C.6. If T ∈ Prod (q), then there exist q ′ ∈ Q and v ∈ V ∗ such that q −−→ q ′ ∈ δ ∗ .
+
+                                                                               v:T α ∗
+Proof. Since T ∈ Prod (q ′ ), there exist q ′′ ∈ Q and v ∈ V ∗ such that q ′ −−−→ q ′′ ∈ δ ∗ . Note that Σ ⊆ V. A key property
+of the lexing transducer is that it produces at most one terminal for each input character. Consequently, there must exist a
+                                                            vp :T ∗
+prefix vp of v and a state q ′′′ ∈ Q such that q ′ −−−→ q ′′′ ∈ δ ∗ .
+                                                                           w v:T
+Lemma C.7. Assume that if there exists some v ∈ V ∗ such that q0 −−r−−→ q, then for any terminal sequence α ∈ Γ∗ , there
+                                                    ′
+                                                 w v :T α                                                            w:T ...T   ∗
+also exists some v ′ ∈ V ∗ such that q0 −−r−−−→ q ′ . Consider a string w ∈ V ∗ with an extended transition q −−−−   1
+                                                                                                                       −−→k
+                                                                                                                              q′
+through the lexing transducer, where T1 . . . Tk is incomplete prefix of L(G) (i.e., T1 . . . Tk ∈ Lprefix (G) \ L(G)). If there
+exists T ∈ Prod (q ′ ) such that T1 . . . Tk T ∈ Lprefix (G) then w ∈ LLex
+                                                                       prefix (G).
+
+
+Proof. Suppose there exists T ∈ Prod (q ′ ) such that T1 . . . Tk T ∈ Lprefix (G). By the definition of prefix language, there
+exists α ∈ Γ∗ such that T1 . . . Tk T α ∈ L(G). Furthermore, by Lemma C.6, for such a T , there exist some state q ′ ∈ Q
+                                      v:T ∗
+and a string v ∈ V ∗ such that q ′ −−→ q ′′ ∈ δ ∗ . Now, by the assumption, there also exists a string v ′ ∈ V ∗ such that for
+                                             ∗
+                          wv ′ :T ...T T α
+some state q ′′′ ∈ Q, q ′ −−−−−
+                              1   k
+                                −−− −→ q ′′′ ∈ δ ∗ . Here, since α must end with $, it implies that q ′′′ must be the initial state
+q0 by construction. Thus, we have Lex(wv ′ ) = (T1 . . . Tk T α, ϵ). Since T1 . . . Tk T α ∈ L(G), this final result implies that
+w ∈ LLex
+       prefix (G).
+
+Theorem C.8 (Soundness). Let P = (Γ, Π, QP , q0P , Z0 , δ P , F P ) be a pushdown automaton such that L(P) = L(G).
+Given a string w ∈ LLex
+                     prefix (G) and a token v ∈ V, the token v is not masked by Alg. 6 (i.e., v ∈ Vallowed ) only if the
+concatenation wv belongs to LLex
+                              prefix (G).
+
+                                                                                                         w :ϵ ∗
+Proof. By Theorem C.2, the lexing transducer emitted T1 . . . Tk and reached a state q ′ such that q0 −−r−→ q ′ . If v ∈ Vallowed ,
+then there must exist some T ∈ Γ such that v ∈ Tinv (q ′ , Tk+1 . . . Tm T ). By the construction of inverse token spanner table,
+this implies that the concatenation T1 . . . Tk Tk+1 . . . Tm T is in the prefix language Lprefix (G). Furthermore, this means that
+                                             Tk+1 ...Tm
+there exist some q ′′ ∈ Q such that q ′ −−−−−−→ q ′′ and T ∈ Prod (q ′′ ). Therefore, by Lemma C.7, the concatenation wv
+belongs to LLex
+             prefix (G).
+
+
+
+
+                                                                      14
+

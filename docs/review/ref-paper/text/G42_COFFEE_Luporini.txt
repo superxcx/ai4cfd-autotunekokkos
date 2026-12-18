@@ -1,0 +1,1291 @@
+                                                                                                                                                                A
+                                       COFFEE: an Optimizing Compiler for Finite Element Local Assembly
+                                       Fabio Luporini, Imperial College London
+                                       Ana Lucia Varbanescu, University of Amsterdam
+                                       Florian Rathgeber, Imperial College London
+                                       Gheorghe-Teodor Bercea, Imperial College London
+                                       J. Ramanujam, Louisiana State University
+                                       David A. Ham, Imperial College London
+                                       Paul H.J. Kelly, Imperial College London
+
+
+                                       The numerical solution of partial differential equations using the finite element method is one of the key
+                                       applications of high performance computing. Local assembly is its characteristic operation. This entails the
+arXiv:1407.0904v2 [cs.MS] 4 Jul 2014
+
+
+
+
+                                       execution of a problem-specific kernel to numerically evaluate an integral for each element in the discretized
+                                       problem domain. Since the domain size can be huge, executing efficient kernels is fundamental. Their op-
+                                       timization is, however, a challenging issue. Even though affine loop nests are generally present, the short
+                                       trip counts and the complexity of mathematical expressions make it hard to determine a single or unique
+                                       sequence of successful transformations. Therefore, we present the design and systematic evaluation of COF-
+                                       FEE, a domain-specific compiler for local assembly kernels. COFFEE manipulates abstract syntax trees
+                                       generated from a high-level domain-specific language for PDEs by introducing domain-aware composable
+                                       optimizations aimed at improving instruction-level parallelism, especially SIMD vectorization, and register
+                                       locality. It then generates C code including vector intrinsics. Experiments using a range of finite-element
+                                       forms of increasing complexity show that significant performance improvement is achieved.
+                                       Categories and Subject Descriptors: G.1.8 [Numerical Analysis]: Partial Differential Equations - Finite
+                                       element methods; G.4 [Mathematical Software]: Parallel and vector implementations
+                                       General Terms: Design, Performance
+                                       Additional Key Words and Phrases: Finite element integration, local assembly, compilers, optimizations,
+                                       SIMD vectorization
+                                       ACM Reference Format:
+                                       Fabio Luporini, Ana Lucia Varbanescu, Florian Rathgeber, Gheorghe-Teodor Bercea, J. Ramanujam, David
+                                       A. Ham, and Paul H. J. Kelly, 2014. COFFEE: an Optimizing Compilerfor Finite Element Local Assembly.
+                                       ACM Trans. Arch. & Code Opt. V, N, Article A (January YYYY), 22 pages.
+                                       DOI:http://dx.doi.org/10.1145/0000000.0000000
+
+
+
+                                       This research is partly funded by the MAPDES project, by the Department of Computing at Imperial Col-
+                                       lege London, by EPSRC through grants EP/I00677X/1, EP/I006761/1, and EP/L000407/1, by NERC grants
+                                       NE/K008951/1 and NE/K006789/1, by the U.S. National Science Foundation through grants 0811457 and
+                                       0926687, by the U.S. Army through contract W911NF-10-1-000, and by a HiPEAC collaboration grant. The
+                                       authors would like to thank Dr. Carlo Bertolli, Dr. Lawrence Mitchell, and Dr. Francis Russell for their
+                                       invaluable suggestions and their contribution to the Firedrake project.
+                                       Author’s addresses: Fabio Luporini & Florian Rathgeber & Gheorghe-Teodor Bercea & Paul H. J. Kelly, De-
+                                       partment of Computing, Imperial College London; Ana Lucia Varbanescu, Informatics Institute, University
+                                       of Amsterdam; David A. Ham, Department of Computing and Department of Mathematics, Imperial College
+                                       London; J. Ramanujam, iCenter for Computation and Technology and the School of Elec. Engr.& Comp. Sci.,
+                                       Louisiana State University.
+                                       Permission to make digital or hard copies of part or all of this work for personal or classroom use is granted
+                                       without fee provided that copies are not made or distributed for profit or commercial advantage and that
+                                       copies show this notice on the first page or initial screen of a display along with the full citation. Copyrights
+                                       for components of this work owned by others than ACM must be honored. Abstracting with credit is per-
+                                       mitted. To copy otherwise, to republish, to post on servers, to redistribute to lists, or to use any component
+                                       of this work in other works requires prior specific permission and/or a fee. Permissions may be requested
+                                       from Publications Dept., ACM, Inc., 2 Penn Plaza, Suite 701, New York, NY 10121-0701 USA, fax +1 (212)
+                                       869-0481, or permissions@acm.org.
+                                        c YYYY ACM 1539-9087/YYYY/01-ARTA $15.00
+                                       DOI:http://dx.doi.org/10.1145/0000000.0000000
+
+
+                                            ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:2                                                                                                 F. Luporini et al.
+
+1. INTRODUCTION
+In many fields such as computational fluid dynamics, computational electromagnetics
+and structural mechanics, phenomena are modelled by partial differential equations
+(PDEs). Numerical techniques, like the finite volume method and the finite element
+method, are widely employed to approximate solutions of these PDEs. Unstructured
+meshes are often used to discretize the computational domain, since they allow an
+accurate representation of complex geometries. The solution is sought by applying
+suitable numerical operations, or kernels, to the entities of a mesh, such as edges,
+vertices, or cells. On standard clusters of multicores, typically, a kernel is executed
+sequentially by a thread, while parallelism is achieved by partitioning the mesh and
+assigning each partition to a different node or thread. Such an execution model, with
+minor variations, is adopted, for example, in [Markall et al. 2013], [Logg et al. 2012],
+[AMCG 2010], [DeVito et al. 2011].
+   The time required to apply the numerical kernels is a major issue, since the equation
+domain needs to be discretized into an extremely large number of cells to obtain a
+satisfactory approximation of the PDE, possibly of the order of trillions [Rossinelli et al.
+2013]. For example, it has been well established that mesh resolution is critical in the
+accuracy of numerical weather forecasts. However, operational forecast centers have a
+strict time limit in which to produce a forecast - 60 minutes in the case of the UK Met
+Office. Producing efficient kernels has a direct scientific payoff in higher resolution,
+and therefore more accurate, forecasts. Computational cost is a dominant problem in
+computational science simulations, especially for those based on finite elements, which
+are the subject of this paper. We address, in particular, the well-known problem of
+optimizing the local assembly phase of the finite element method [Russell and Kelly
+2013; Olgaard and Wells 2010; Knepley and Terrel 2013; Kirby et al. 2005], which can
+be responsible for a significant fraction of the overall computation run-time, often in
+the range 30-60%. With respect to these studies, we propose a novel set of composable
+code transformations targeting, for the first time, instruction-level parallelism - with
+emphasis on SIMD vectorization - and register locality.
+   During the assembly phase, the solution of the PDE is approximated by executing
+a problem-specific kernel over all cells, or elements, in the discretized domain. In this
+work, we focus on relatively low order finite element methods, in which an assembly
+kernel’s working set is usually small enough to fit the L1 cache. Low order methods
+are by no means exotic: they are employed in a wide variety of fields, including climate
+and ocean modeling, computational fluid dynamics, and structural mechanics. High
+order methods such as the spectral element method [Vos et al. 2010] commonly require
+different algorithms to solve PDEs and therefore are excluded from our study.
+   An assembly kernel is characterized by the presence of an affine, often non-perfect
+loop nest, in which individual loops are rather small: their trip count rarely exceeds
+30, and may be as low as 3 for low order methods. In the innermost loop, a problem-
+specific, compute intensive expression evaluates a two dimensional array, representing
+the result of local assembly in an element of the discretized domain. With such a kernel
+structure, we focus on aspects like minimization of floating-point operations, register
+allocation and instruction-level parallelism, especially in the form of SIMD vectoriza-
+tion.
+   Achieving high-performance is non-trivial. The complexity of the mathematical ex-
+pressions, often characterized by a large number of operations on constants and small
+matrices, makes it hard to determine a single or specific sequence of transformations
+that is successfully applicable to all problems. Loop trip counts are typically small and
+can vary significantly, which further exacerbates the issue. A compiler-based approach
+is, therefore, the only reasonable option to obtain close-to-peak performance in a wide
+
+
+      ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                    A:3
+
+range of different local assembly kernels. Optimizations like padding, generalized loop-
+invariant code motion, vector-register tiling, and expression splitting, as well as their
+composition, are essential. but none are supported by state-of-the-art polyhedral and
+vendor compilers. BLAS routines could theoretically be employed, although a fairly
+complicated control and data flow analysis would be required to automate identifica-
+tion and extraction of matrix-matrix multiplies. In addition, as detailed in Section 5.9,
+the small dimension of the matrices involved and the potential loss in data locality can
+limit or eliminate the performance gain of this approach.
+   In order to overcome the constraints of the available compilers and specialized linear
+algebra libraries, we have automated a set of generic and model-driven code transfor-
+mations in COFFEE1 , a compiler for optimizing local assembly kernels. COFFEE is
+integrated with Firedrake [Firedrake contributors 2014], a system for solving PDEs
+through the finite element method based on the PyOP2 abstraction [Rathgeber et al.
+2012; Markall et al. 2013]. All problems expressible with this framework are supported
+by COFFEE, including equations that can be found at the core of real-world simula-
+tions, such as those used in our performance evaluation. In evaluating our code trans-
+formations for a range of relevant problems, we vary two key parameters that impact
+solution accuracy and kernel cost: the polynomial order of the method (we investigate
+from p = 1 to p = 4) and the geometry of elements in the discretized domain (2D trian-
+gle, 3D tetrahedron, 3D prism). From the point of view of the generated code, these two
+parameters directly impact the size of both loop nests and mathematical expressions,
+as elaborated in Section 5.2.
+   Our experiments show that the original generated code for non-trivial assembly ker-
+nels, despite following state-of-the-art techniques, remains suboptimal in the context
+of modern multicore architectures. Our domain-aware cost-model-driven sequence of
+code transformations, aimed at improving SIMD vectorization and register data lo-
+cality, can result in performance improvements up to 4.4× over original kernels, and
+around 70% of the test cases obtain a speed up greater than 2×. The contributions of
+this paper are
+(1) An optimization strategy for finite element local assembly that exploits domain
+    knowledge and goes beyond the limits of both vendor and research compilers.
+(2) The design and implementation of a compiler that automates the proposed code
+    transformations for any problems expressible in Firedrake.
+(3) A systematic analysis using a suite of examples of real-world importance that is
+    evidence of significant performance improvements on two Intel architectures, a
+    Sandy Bridge CPU and the Xeon Phi.
+   The paper is organized as follows. In Section 2 we provide some background on local
+assembly, show code generated by Firedrake and emphasize the critical computational
+aspects. Section 3 describes the various code transformations, highlighting when and
+how domain knowledge has been exploited. The design and implementation of our
+compiler is discussed in Section 4. Section 5 shows performance results. Related work
+is described in Section 6, while Section 7 reviews our contributions in the light of our
+results, and identifies priorities for future work.
+2. BACKGROUND AND MOTIVATING EXAMPLES
+Local assembly is the computation of contributions of a specific cell in the discretized
+domain to the linear system which yields the PDE solution. The process consists of
+numerically evaluating problem-specific integrals to produce a matrix and a vector
+[Olgaard and Wells 2010; AMCG 2010], whose sizes depend on the order of the method.
+1 COFFEE stands for COmpiler For FinitE Element local assembly.
+
+
+
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:4                                                                                                 F. Luporini et al.
+
+Input: element matrix (2D array, initialized to
+0), element coordinates (array), coefficient fields (array,
+e.g. velocity)
+Output: element matrix (2D array)
+- Compute Jacobian from coordinates
+- Define basis functions
+- Compute element matrix in an affine loop nest
+
+                              Fig. 1: Structure of a local assembly kernel
+
+This operation is applied to all cells in the discretized domain. In this work we focus on
+local matrices, or “element matrices”, which are more costly to compute than element
+vectors.
+  Given a finite element description of the input problem, expressed through the
+domain-specific Unified Form Language (UFL) [Alnæs et al. 2014], Firedrake employs
+the FEniCS form compiler (FFC) [Kirby and Logg 2006] to generate a C-code kernel
+implementing assembly using a numerical quadrature. This kernel can be applied to
+any element in the mesh, which follows from a mathematical property of the finite ele-
+ment method. The evaluation of a local matrix can be reduced to integration on a fixed
+“reference” element — a special element that does not belong to the domain — after
+a suitable change of coordinates. Firedrake triggers the compilation of an assembly
+kernel using an available vendor compiler, and manages its (parallel) execution over
+all elements in the mesh. As already explained, the subject of this paper is to enhance
+this execution model by adding an optimization stage prior to the generation of C code.
+  The structure of a local assembly kernel is shown in Figure 1. The inputs are a
+zero-initialized two dimensional array used to store the element matrix, the element’s
+coordinates in the discretized domain, and coefficient fields, for instance indicating
+the values of velocity or pressure in the element. The output is the evaluated element
+matrix. The kernel body can be logically split into three parts:
+(1) Calculation of the Jacobian matrix, its determinant and its inverse required for the
+    aforementioned change of coordinates from the reference element to the one being
+    computed.
+(2) Definition of basis functions used, intuitively, to interpolate the contribution to the
+    PDE solution over the element. The choice of basis functions is expressed in UFL
+    directly by users. In the generated code, they are represented as global read-only
+    two dimensional arrays (i.e., using static const in C) of double precision floats.
+(3) Evaluation of the element matrix in an affine loop nest, in which the integration is
+    performed.
+Table I shows the variable names we will use in the upcoming code snippets to refer to
+the various kernel objects.
+
+Table I: Type and variable names used in the various listings to identify local assembly
+objects.
+                                Object name                         Type       Variable name(s)
+                     Determinant of the Jacobian matrix            double             det
+                       Inverse of the Jacobian matrix              double         K1, K2, ...
+                                Coordinates                      double**           coords
+                                    Fields                       double**              w
+                       Numerical integration weights              double[]            W
+                      Basis functions (and derivatives)          double[][]      X, Y, X1, ...
+                              Element matrix                     double[][]            A
+
+
+      ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                    A:5
+
+
+LISTING 1: Local assembly code generated by Firedrake for a Helmholtz problem on a 2D
+triangular mesh using Lagrange p = 1 elements.
+void helmholtz(double A[3][3], double **coords) {
+ // K, det = Compute Jacobian (coords)
+
+    static const double W[3] = {...}
+    static const double X D10[3][3] = {{...}}
+    static const double X D01[3][3] = {{...}}
+
+    for (int i = 0; i<3; i++)
+     for (int j = 0; j<3; j++)
+      for (int k = 0; k<3; k++)
+        A[j][k] += ((Y[i][k]*Y[i][j]+
+          +((K1*X D10[i][k]+K3*X D01[i][k])*(K1*X D10[i][j]+K3*X D01[i][j]))+
+          +((K0*X D10[i][k]+K2*X D01[i][k])*(K0*X D10[i][j]+K2*X D01[i][j])))*
+          *det*W[i]);
+}
+
+
+LISTING 2: Local assembly code generated by Firedrake for a Burgers problem on a 3D tetra-
+hedral mesh using Lagrange p = 1 elements.
+void burgers(double A[12][12], double **coords, double **w) {
+ // K, det = Compute Jacobian (coords)
+
+    static const double W[5] = {...}
+    static const double X1 D001[5][12] = {{...}}
+    static const double X2 D001[5][12] = {{...}}
+    //11 other basis functions definitions.
+    ...
+    for (int i = 0; i<5; i++) {
+      double F0 = 0.0;
+      //10 other declarations (F1, F2,...)
+      ...
+      for (int r = 0; r<12; r++) {
+        F0 += (w[r][0]*X1 D100[i][r]);
+        //10 analogous statements (F1, F2, ...)
+        ...
+      }
+      for (int j = 0; j<12; j++)
+        for (int k = 0; k<12; k++)
+          A[j][k] += (..(K5*F9)+(K8*F10))*Y1[i][j])+
+            +(((K0*X1 D100[i][k])+(K3*X1 D010[i][k])+(K6*X1 D001[i][k]))*Y2[i][j]))*F11)+
+         +(..((K2*X2 D100[i][k])+...+(K8*X2 D001[i][k]))*((K2*X2 D100[i][j])+...+(K8*X2 D001[i][j]))..)+
+            + <roughly a hundred sum/muls go here>)..)*
+            *det*W[i]);
+    }
+}
+
+
+  The actual complexity of a local assembly kernel depends on the finite element prob-
+lem being solved. In simpler cases, the loop nest is perfect, has short trip counts (in the
+range 3–15), and the computation reduces to a summation of a few products involving
+basis functions. An example is provided in Listing 1, which shows the assembly kernel
+for a Helmholtz problem using Lagrange basis functions on 2D elements with polyno-
+mial order p = 1. In other scenarios, for instance when solving the Burgers equation,
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:6                                                                                                 F. Luporini et al.
+
+the number of arrays involved in the computation of the element matrix can be much
+larger. The assembly code is given in Listing 2 and contains 14 unique arrays that
+are accessed, where the same array can be referenced multiple times within the same
+expression. This may also require the evaluation of constants in outer loops (called F
+in the code) to act as scaling factors of arrays. Trip counts grow proportionally to the
+order of the method and arrays may be block-sparse. In addition to a larger number
+of operations, more complex cases like the Burgers equation are characterized by high
+register pressure.
+   The Helmholtz and Burgers equations exemplify a large class of problems and, as
+such, will constitute our benchmark problems, along with the Diffusion equation. We
+carefully motivate this choice in Section 5.2.
+   Despite the infinite variety of assembly kernels which Firedrake can generate, it
+is still possible to identify common domain-specific traits that can be exploited for
+effective code transformations and SIMD vectorization. These include: 1) memory ac-
+cesses along the three loop dimensions are always unit stride; 2) the j and k loops are
+interchangeable, whereas interchanges involving the i loop require pre-computation
+of values (e.g. the F values in Burgers) and introduction of temporary arrays, as ex-
+plained in Section 3; 3) depending on the problem being solved, the j and k loops could
+iterate over the same iteration space; 4) most of the sub-expressions on the right hand
+side of the element matrix computation depend on just two loops (either i-j or i-k).
+In Section 3 we show how to exploit these observations to define a set of systematic,
+composable optimizations.
+
+3. CODE TRANSFORMATIONS
+The code transformations presented in this section are applicable to all finite element
+problems that can be formulated in Firedrake. As already emphasized, the structure
+of mathematical expressions evaluating the element matrix and the variation in loop
+trip counts, although typically limited to the order of tens of iterations, render the
+optimization process challenging. It is not always the same set of optimizations that
+bring performance closest to the machine peak. For example, the Burgers problem in
+Listing 2, given the large number of arrays accessed, suffers from high register pres-
+sure, whereas the Helmholtz problem in Listing 1 does not; this intuitively suggests
+that the two problems require a different treatment, based on an in-depth analysis of
+both data and iteration spaces. Furthermore, domain-knowledge enables transforma-
+tions that a general-purpose compiler could not apply, making the optimization space
+even larger. In this context, our goal is to understand the relationship between distinct
+code transformations, their impact on local assembly kernels, and to what extent their
+composability is effective in a class of problems and architectures.
+
+3.1. Padding and Data Alignment
+The absence of stencils renders the element matrix computation easily auto-
+vectorizable by a vendor compiler. Nevertheless, auto-vectorization is not efficient if
+data are not aligned and if the length of the innermost loop is not a multiple of the
+vector length VL, especially when the loops are small as in local assembly.
+  Data alignment is enforced in two steps. Firstly, all arrays are allocated to addresses
+that are multiples of VL. Then, two dimensional arrays are padded by rounding the
+number of columns to the nearest multiple of VL. For instance, assume the original
+size of a basis function array is 3×3 and VL = 4 (e.g. AVX processor, with 256 bit long
+vector registers and 64-bit double-precision floats). In this case, a padded version of
+the array will have size 3×4. The compiler is explicitly informed about data alignment
+using a suitable pragma.
+
+      ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                    A:7
+
+   Padding of all two dimensional arrays involved in the evaluation of the element ma-
+trix also allows to safely round the loop trip count to the nearest multiple of VL. This
+avoids the introduction of a remainder (scalar) loop from the compiler, which would
+render vectorization less efficient. These extra iterations only write to the padded re-
+gion of the element matrix, and therefore have no side effects on the final result.
+3.2. Generalized Loop-invariant Code Motion
+From the inspection of the codes in Listings 1 and 2, it can be noticed that the com-
+putation of A involves evaluating many sub-expressions which only depend on two
+iteration variables. Since symbols in most of these sub-expressions are read-only vari-
+ables, there is ample space for loop-invariant code motion. Vendor compilers apply this
+technique, although not in the systematic way we need for our assembly kernels. We
+want to overcome two deficiencies that both Intel and GNU compilers exhibit. First,
+they only identify sub-expressions that are invariant with respect to the innermost
+loop. This is an issue for sub-expressions depending on i-k, which are not automati-
+cally lifted in the loop order ijk. Second, the hoisted code is scalar and therefore not
+subjected to auto-vectorization.
+   We work around these limitations with source-level loop-invariant code motion. In
+particular, we pre-compute all values that an invariant sub-expression assumes along
+its fastest varying dimension. This is implemented by introducing a temporary ar-
+ray per invariant sub-expression and by adding a new loop to the nest. At the price
+of extra memory for storing temporaries, the gain is that lifted terms can be auto-
+vectorized as part of an inner loop. Given the short trip counts of our loops, it is impor-
+tant to achieve auto-vectorization of hoisted terms in order to minimize the percentage
+of scalar instructions, which could otherwise be significant. It is also worth noting that,
+in some problems (e.g. Helmholtz), invariant sub-expressions along j are identical to
+those along k, and both loops iterate over the same iteration space, as anticipated in
+Section 2. In these cases, we safely avoid redundant pre-computation.
+   Listing 3 shows the Helmholtz assembly code after the application of loop-invariant
+code motion, padding, and data alignment.
+3.3. Model-driven Vector-register Tiling
+One notable problem of assembly kernels concerns register allocation and register lo-
+cality. The critical situation occurs when loop trip counts and the variables accessed
+are such that the vector-register pressure is high. Since the kernel’s working set fits
+the L1 cache, it is particularly important to optimize register management. Standard
+optimizations, such as loop interchange, unroll, and unroll-and-jam, can be employed
+to deal with this problem. In COFFEE, these optimizations are supported either by
+means of explicit code transformations (interchange, unroll-and-jam) or indirectly by
+delegation to the compiler through standard pragmas (unroll). Tiling at the level of
+vector registers is an additional feature of COFFEE. Based on the observation that
+the evaluation of the element matrix can be reduced to a summation of outer prod-
+ucts along the j and k dimensions, a model-driven vector-register tiling strategy can
+be implemented. If we consider the code snippet in Listing 3 and we ignore the pres-
+ence of the operation det*W3[i], the computation of the element matrix is abstractly
+expressible as
+                                    X
+                           Ajk =        xj · yk   j, k = 0, ..., 2                  (1)
+                                           x∈B 0 ⊆B
+                                           y∈B 00 ⊆B
+
+where B is the set of all basis functions (or temporary variables, e.g., LI 0) accessed in
+the kernel, whereas B 0 and B 00 are generic problem-dependent subsets. Regardless of
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:8                                                                                                                                 F. Luporini et al.
+
+
+LISTING 3: Local assembly code for the Helmholtz problem in Listing 1 after application of
+padding, data alignment, and licm, for an AVX architecture. In this example, sub-expressions
+invariant to j are identical to those invariant to k, so they can be precomputed once in the r loop.
+void helmholtz(double A[3][4], double **coords) {
+ #define ALIGN attribute ((aligned(32)))
+ // K, det = Compute Jacobian (coords)
+
+    static const double W[3] ALIGN = {...}
+    static const double X D10[3][4] ALIGN = {{...}}
+    static const double X D01[3][4] ALIGN = {{...}}
+
+    for (int i = 0; i<3; i++) {
+      double LI 0[4] ALIGN;
+      double LI 1[4] ALIGN;
+      for (int r = 0; r<4; r++) {
+        LI 0[r] = ((K1*X D10[i][r])+(K3*X D01[i][r]));
+        LI 1[r] = ((K0*X D10[i][r])+(K2*X D01[i][r]));
+      }
+      for (int j = 0; j<3; j++)
+        #pragma vector aligned
+        for (int k = 0; k<4; k++)
+         A[j][k] += (Y[i][k]*Y[i][j]+LI 0[k]*LI 0[j]+LI 1[k]*LI 1[j])*det*W[i]);
+    }
+}
+
+
+the specific input problem, by abstracting from the presence of all variables indepen-
+dent of both j and k, the element matrix computation is always reducible to this form.
+Figure 2 illustrates how we can evaluate 16 entries (j, k = 0, ..., 3) of the element ma-
+trix using just 2 vector registers, which represent a 4×4 tile, assuming |B 0 | = |B 00 | = 1.
+Values in a register are shuffled each time a product is performed. Standard compiler
+auto-vectorization for both GNU and Intel compilers, instead, executes 4 broadcast
+operations (i.e., “splat” of a value over all of the register locations) along the outer di-
+mension to perform the calculation. In addition to incurring a larger number of cache
+accesses, it needs to keep between f = 1 and f = 3 extra registers to perform the same
+16 evaluations when unroll-and-jam is used, with f being the unroll-and-jam factor.
+
+
+                      Intial configuration       After the first permutation   After the second permutation After the third permutation
+              x   0        1        2     3       0      1        2     3         0      1       2     3       0      1       2       3
+                                ×                             ×                              ×                            ×
+              y   0        1         2       3    1       0        3     2        2      3        0     1      3      2        1      0
+                                =                             =                              =                            =
+              A 0,0       1,1       2,2   3,3    0,1    1,0       2,3   3,2      0,2   1,3       2,0   3,1    0,3   1,2       2,1    3,0
+
+
+        Fig. 2: Outer-product vectorization by permuting values in a vector register.
+
+
+  The storage layout of A, however, is incorrect after the application of this outer-
+product-based vectorization (op-vect, in the following). It can be efficiently restored
+with a sequence of vector shuffles following the pattern highlighted in Figure 3, ex-
+ecuted once outside of the ijk loop nest. The generated pseudo-code for the simple
+Helmholtz problem when using op-vect is shown in Figure 4.
+
+       ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                                                             A:9
+
+
+                 Initial configuration          After the first set of shuffles     After the second set of shuffles             Layout restored
+
+            (0, 0)   (1, 1)   (2, 2)   (3, 3)   (0, 0)   (1, 1)   (2, 2)   (3, 3)   (0, 0)   (0, 1)   (2, 2)   (2, 3)   (0, 0)    (0, 1)   (0, 2)   (0, 3)
+
+            (0, 1)   (1, 0)   (2, 3)   (3, 2)   (0, 1)   (1, 0)   (2, 3)   (3, 2)   (1, 0)   (1, 1)   (3, 2)   (3, 3)   (1, 0)    (1, 1)   (1, 2)   (1, 3)
+
+            (0, 2)   (1, 3)   (2, 0)   (3, 1)   (0, 2)   (1, 3)   (2, 0)   (3, 1)   (0, 2)   (0, 3)   (2, 0)   (2, 1)   (2, 0)    (2, 1)   (2, 2)   (2, 3)
+
+            (0, 3)   (1, 2)   (2, 1)   (3, 0)   (0, 3)   (1, 2)   (2, 1)   (3, 0)   (1, 2)   (1, 3)   (3, 0)   (3, 1)   (3, 0)    (3, 1)   (3, 2)   (3, 3)
+
+
+
+Fig. 3: Restoring the storage layout after op-vect. The figure shows how 4×4 elements
+in the top-left block of the element matrix A can be moved to their correct positions.
+Each rotation, represented by a group of three same-colored arrows, is implemented
+by a single shuffle intrinsic.
+
+
+LISTING 4: Local assembly code generated by Firedrake for the Helmholtz problem after ap-
+plication of op-vect on top of the optimizations shown in Listing 3. In this example, the unroll-
+and-jam factor is 1.
+void helmholtz(double A[4][4], double **coords) {
+ // K, det = Compute Jacobian (coords)
+ // Declaration of basis function matrices
+
+    for (int i = 0; i<3; i++) {
+      // Do generalized loop-invariant code motion
+      for (int j = 0; j<4; j+=4)
+        for (int k = 0; k<4; k+=4) {
+          // load and set intrinsics
+          // Compute A[0,0], A[1,1], A[2,2], A[3,3]
+          // One permute pd intrinsic per k-loop load
+          // Compute A[0,1], A[1,0], A[2,3], A[3,2]
+          // One permute2f 128 pd intrinsic per k-loop load
+          // ...
+        }
+      // Remainder loop (from j = 4 to j = 6)
+    }
+    // Restore the storage layout:
+    for (int j = 0; j<4; j+=4) {
+         m256d r0, r1, r2, r3, r4, r5, r6, r7;
+      for (int k = 0; k<4; k+=4) {
+        r0 = mm256 load pd (&A[j+0][k]);
+        // Load A[j+1][k], A[j+2][k], A[j+3][k]
+        r4 = mm256 unpackhi pd (r1, r0);
+        r5 = mm256 unpacklo pd (r0, r1);
+        r6 = mm256 unpackhi pd (r2, r3);
+        r7 = mm256 unpacklo pd (r3, r2);
+        r0 = mm256 permute2f128 pd (r5, r7, 32);
+        r1 = mm256 permute2f128 pd (r4, r6, 32);
+        r2 = mm256 permute2f128 pd (r7, r5, 49);
+        r3 = mm256 permute2f128 pd (r6, r4, 49);
+         mm256 store pd (&A[j+0][k], r0);
+        // Store A[j+1][k], A[j+2][k], A[j+3][k]
+      }
+    }
+}
+
+
+
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:10                                                                                              F. Luporini et al.
+
+3.4. Expression Splitting
+
+
+LISTING 5: Local assembly code generated by Firedrake for the Helmholtz problem in which
+split has been applied on top of the optimizations shown in Listing 3. In this example, the split
+factor is 2.
+void helmholtz(double A[3][4], double **coords) {
+   // Same code as in Listing 3 up to the j loop
+   for (int j = 0; j<3; j++)
+     #pragma vector aligned
+     for (int k = 0; k<4; k++)
+      A[j][k] += (Y[i][k]*Y[i][j]+LI 0[k]*LI 0[j])*det*W3[i];
+   for (int j = 0; j<3; j++)
+     #pragma vector aligned
+     for (int k = 0; k<4; k++)
+      A[j][k] += LI 1[k]*LI 1[j]*det*W3[i];
+}
+
+
+   In complex kernels, like Burgers in Listing 2, and on certain architectures, achieving
+effective register allocation can be challenging. If the number of variables independent
+of the innermost-loop dimension is close to or greater than the number of available
+CPU registers, poor register reuse is likely. This usually happens when the number of
+basis function arrays, temporaries introduced by generalized loop-invariant code mo-
+tion, and problem constants is large. For example, applying loop-invariant code motion
+to Burgers on a 3D mesh requires 24 temporaries for the ijk loop order. This can make
+hoisting of the invariant loads out of the k loop inefficient on architectures with a rela-
+tively low number of registers. One potential solution to this problem consists of suit-
+ably “splitting” the computation of the element matrix A into multiple sub-expressions;
+an example, for the Helmholtz problem, is given in Listing 5. The transformation can
+be regarded as a special case of classic loop fission, in which associativity of the sum is
+exploited to distribute the expression across multiple loops. To the best of our knowl-
+edge, expression splitting is not supported by available compilers.
+   Splitting an expression has, however, several drawbacks. Firstly, it increases the
+number of accesses to A proportionally to the “split factor”, which is the number of
+sub-expressions produced. Also, depending on how the split is executed, it can lead
+to redundant computation. For example, the number of times the product det ∗ W 3[i]
+is performed is proportional to the number of sub-expressions, as shown in the code
+snippet. Further, it increases loop overhead, for example through additional branch
+instructions. Finally, it might affect register locality: for instance, the same array could
+be accessed in different sub-expressions, requiring a proportional number of loads be
+performed. This is not the case for the Helmholtz example. Nevertheless, as shown in
+Section 5, the performance gain from improved register reuse along inner dimensions
+can still be greater, especially if the split factor and the splitting itself use heuristics
+to minimize the aforementioned issues.
+   Table II summarizes the code transformations described so far. Given that many of
+these transformations depend on some parameters (e.g. tile size), we need a mecha-
+nism to prune such a large optimization space. This aspect is treated in Section 4.
+4. OVERVIEW OF COFFEE
+Firedrake users employ the Unified Form Language to express problems in a notation
+resembling mathematical equations. At run-time, the high-level specification is trans-
+lated by a modified version of the FEniCS Form Compiler (FFC) [Kirby and Logg 2006]
+
+    ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                A:11
+
+
+Table II: Overview of code transformations for Firedrake-generated assembly kernels.
+                              Name (Abbreviation)                               Parameter
+                   Generalized loop-invariant code motion (licm)
+                                     Padding
+                                 Data Alignment
+                                 Loop interchange                                   loops
+                                  Loop unrolling                                unroll factor
+                      Outer-product vectorization (op-vect)                       tile size
+                            Expression splitting (split)                  split point, split factor
+
+into an abstract syntax tree (AST) representation of one or more finite element assem-
+bly kernels. ASTs are then passed to COFFEE to apply the transformations described
+in Section 3. The output of COFFEE, C code, is eventually provided to PyOP2 [Rathge-
+ber et al. 2012; Markall et al. 2013], where just-in-time compilation and execution over
+the discretized domain take place. The flow is summarized in Figure 4.
+   Because of the large number of parametric transformations, COFFEE needs a mech-
+anism to select the most suitable optimization strategy for a given problem. Auto-
+tuning might be used, although it would significantly increase the run-time overhead,
+since the generation of ASTs occurs at run-time as soon as problem-specific data are
+available. Our optimization strategy, based on heuristics and a simple cost model, is
+described in the following, along with an overview of the compiler.
+   The compiler structure is outlined in Figure 5. Initially the AST is inspected, look-
+ing for the presence of iteration spaces and domain-specific information provided by
+the higher layer. If the kernel lacks an iteration space, then so-called inter-kernel vec-
+torization, in which the outer, non-affine loop over mesh elements is vectorized, can be
+applied. This feature, currently under development, has been shown to be useful in sev-
+eral finite volume applications [Reguly et al. 2007]. Subsequently, an ordered sequence
+of optimization steps are executed. Application of licm must precede padding and data
+alignment, due to the introduction of temporary arrays. Based on a cost model, loop
+interchange, split, and op-vect may be introduced. Their implementation is based on
+analysis and transformation of the kernel’s AST. When op-vect is selected, the compiler
+outputs AVX or AVX-512 intrinsics code. Any possible corner cases are handled: for ex-
+ample, if op-vect is to be applied, but the size of the iteration space is not a multiple of
+the vector length, then a remainder loop, amenable to auto-vectorization, is inserted.
+   All loops are interchangeable, provided that temporaries are introduced if the nest
+is not perfect. For the employed storage layout, the loop permutations ijk and ikj are
+
+                           UFL               Kernel              Kernel
+                           code               AST                C code
+                  UFL               FFC                COFFEE              PyOP2
+
+                                                                                  Run-time compilation
+                                                                                 Execution over the mesh
+                                                                                   Handle parallelism
+
+                             Unstructured mesh used to
+                         discretized the domain of the PDE.
+                              A local assembly kernel is
+                                 executed in all cells
+
+
+
+Fig. 4: High-level view of Firedrake. COFFEE is at the core, receiving ASTs from a
+modified version of the FEniCS Form compiler and producing optimized C code ker-
+nels.
+
+
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:12                                                                                              F. Luporini et al.
+
+Input:
+ast: abstract syntax tree of a local assembly kernel produced by FFC
+wrapper: the function within which the kernel is invoked
+isa: represents the SIMD Instruction Set Architecture
+Output: assembly code (C string)
+// Analyze ast and build optimization plan
+it space = analyze(ast)
+if not it space
+  ast.apply inter kernel vectorization(wrapper, isa)
+  return wrapper + ast.from ast to c()
+plan = cost model(it space.n inner arrays, isa.n regs)
+// Optimize ast based on plan
+ast.licm()
+ast.padding()
+ast.align data()
+if plan.permute
+  ast.permute assembly loops()
+if plan.split factor
+  ast.split(plan.split factor)
+if plan.uaj factor
+  uaj = MIN(plan.uaj factor, it space.j.size/isa.vf)
+  ast.op vect(uaj)
+return wrapper + ast.from ast to c()
+
+                           Fig. 5: Outline of the COFFEE architecture.
+
+
+likely to maximize performance. Conceptually, this is motivated by the fact that if the i
+loop were in an inner position, then a significantly higher number of load instructions
+would be required at every iteration. We tested this hypothesis in manually crafted
+kernels. We found that the performance loss is greater than the gain due to the possi-
+bility of accumulating increments in a register, rather than memory, along the i loop.
+The choice between ijk and ikj depends on the number of load instructions that can
+be hoisted out of the innermost dimension. Our compiler chooses as outermost the loop
+along which the number of invariant loads is smaller so that more registers remain
+available to carry out the computation of the element matrix.
+   Loop unroll (or unroll-and-jam of outer loops) is fundamental to the exposure of
+instruction-level parallelism, and tuning the unroll factor is particularly important.
+However, we noticed, by comparison with implementations having manually-unrolled
+loops, that recent versions of the Intel compiler estimate close-to-optimal unroll fac-
+tors when the loops are affine and their bounds are small and known at compile-time,
+which is the case of our kernels. We therefore leave the backend compiler in charge
+of selecting unroll factors. This choice also simplifies COFFEE’s cost model. The only
+situation in which we explicitly unroll-and-jam a loop is when op-vect is used, since the
+transformed code prevents the Intel compiler from applying this optimization, even if
+specific pragmas are added.
+   The cost model is shown in Figure 6. It takes into account the number of avail-
+able logical vector registers, n regs, and the number of unique variables accessed:
+n consts counts variables independent of both j and k loops and temporary registers,
+n outer arrays counts j-dependent variables, and n inner arrays counts k-dependent
+variables, assuming the ijk loop order. These values are used to estimate unroll-and-
+jam and split factors for op-vect and split. If a factor is 0, then the corresponding trans-
+formation is not applied. The split transformation is triggered whenever the number
+of hoistable terms is larger than the available registers along the outer dimension
+(lines 3-8), which is approximated as half of the total (line 3). A split factor of n means
+that the assembly expression should be “cut” into n sub-expressions. Depending on
+
+    ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+     COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                A:13
+
+ 1   Input: n outer arrays, n inner arrays, n consts, n regs
+ 2   Output: uaj factor, split factor
+ 3   n outer regs = n regs / 2
+ 4   split factor = 0
+ 5   // Compute spltting factor
+ 6   while n outer arrays > n outer regs
+ 7     n outer arrays = n outer arrays / 2
+ 8     split factor = split factor + 1
+ 9   // Compute unroll-and-jam factor for op-vect
+10   n regs avail = n regs - (n outer arrays + n consts)
+11   uaj factor = n reg avail / n inner arrays
+12   // Estimate the benefit of permuting loops
+13   permute = n outer arrays > n inner arrays
+14   return <permute, split factor, uaj factor>
+
+     Fig. 6: The cost model is employed by the compiler to estimate the most suitable unroll-
+     and-jam (when op-vect is used) and split factors, avoiding the overhead of auto-tuning.
+
+     the structure of the assembly expression, each sub-expression might end up access-
+     ing a different number of arrays; the cost model is simplified by assuming that all
+     sub-expressions are of the same size. The unroll-and-jam factor for the op-vect trans-
+     formation is determined as a function of the available logical registers, i.e., those not
+     used for storing hoisted terms (line 9-11). Finally, the profitability of loop interchange
+     is evaluated (line 13).
+     5. PERFORMANCE EVALUATION
+     5.1. Experimental Setup
+     Experiments were run on a single core of two Intel architectures, a Sandy Bridge (I7-
+     2600 CPU, running at 3.4GHz, 32KB L1 cache and 256KB L2 cache) and a Xeon Phi
+     (5110P, running at 1.05Ghz in native mode, 32KB L1 cache and 512KB L2 cache). We
+     have chosen these two architectures because of the differences in the number of logi-
+     cal registers and SIMD lanes, which can impact the effectiveness of the optimization
+     strategy. The icc 13.1 compiler was used. On the Sandy Bridge, the compilation flags
+     used were -O2 and -xAVX for auto-vectorization. On the Xeon Phi, optimization level
+     -O3 was used. Other optimization levels performed, in general, slightly worse.
+     5.2. The Helmholtz, Diffusion, and Burgers equations
+     Our code transformations were evaluated in three real-world problems based on the
+     following PDEs
+     (1) Helmholtz
+     (2) Advection-Diffusion
+     (3) Burgers
+     The three chosen benchmarks are real-life kernels and comprise the core differential
+     operators in some of the most frequently encountered finite element problems in sci-
+     entific computing. The Helmholtz and Diffusion kernels are archetypal second order
+     elliptic operators. They are complete and unsimplified examples of the operators oc-
+     curring for diffusion and viscosity in fluids, and for imposing pressure in compressible
+     fluids. As such, they are both extensively used in climate and ocean modeling. Very
+     similar operators, for which the same optimisations are expected to be equally effec-
+     tive, apply to elasticity problems, which are at the base of computational structural
+     mechanics. The Burgers kernel is a typical example of a first order hyperbolic conser-
+     vation law, which occurs in real applications whenever a quantity is transported by a
+     fluid (the momentum itself, in our case). We chose this particular kernel since it ap-
+
+     ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:14                                                                                              F. Luporini et al.
+
+
+Table III: Performance improvement due to generalized loop-invariant code motion,
+for different element shapes (triangle, tetrahedron, prism) and polynomial orders (p ∈
+[1, 4]), over the original non-optimized code, for the Helmholtz, Diffusion and Burgers
+problems.
+                                                  Sandy Bridge                      Xeon Phi
+               problem         shape        p1      p2     p3      p4      p1      p2      p3     p4
+              Helmholtz       triangle     1.05    1.46   1.68    1.67    1,49    1,06    1,05   1,17
+              Helmholtz     tetrahedron    1.36    2.10   2.64    2.27    1,28    1,29    2,05   1,73
+              Helmholtz        prism       2.16    2.28   2.45    2.06    1,04    2,26    1,93   1,64
+              Diffusion       triangle     1.09    1.68    1.97   1.64    1,07    1,06   1,18    1,16
+              Diffusion     tetrahedron    1.30    2.20    3.12   2.60    1,00    1,38   2,02    1,74
+              Diffusion        prism       2.15    1.82    2.71   2.32    1,11    2,16   1,85    2,83
+               Burgers        triangle     1.53    1.81    2.68   2.46    1,21    1,42   2,34    2,97
+               Burgers      tetrahedron    1.61    2.24    1.69   1.59    1,01    2,55   0,98    1,21
+               Burgers         prism       2.11    2.20    1.66   1.32    1,39    1,56   1,18    1,04
+
+
+
+
+plies to a vector-valued quantity, while the elliptic operators apply to scalar quantities;
+this impacts the generated code, as explained next. In this way, the operators we have
+selected are characteristic of both the second and first order operators that dominate
+in fluids and solids simulations, and a wide variety on local assembly codes can be
+tested.
+   The benchmarks were written in UFL (code available at [Luporini 2014]) and exe-
+cuted over real unstructured meshes through Firedrake. The Helmholtz code has al-
+ready been shown in Listing 1. For Advection-Diffusion, the Diffusion equation, which
+uses the same differential operators as Helmholtz, is considered. In the Diffusion ker-
+nel code, the main differences with respect to Helmholtz are the absence of the Y
+array and the presence of a few more constants for computing the element matrix.
+Burgers is a non-linear problem employing differential operators different from those
+of Helmholtz and relying on vector-valued quantities, which has a major impact on
+the generated assembly code (see Listing 2), where a larger number of basis function
+arrays (X1, X2, ...) and constants (F 0, F 1, ..., K0, K1, ...) are generated.
+   These problems were studied varying both the shape of mesh elements and the poly-
+nomial order p of the method, whereas the element family, Lagrange, is fixed. As might
+be expected, the larger the element shape and p, the larger the iteration space. Trian-
+gles, tetrahedron, and prisms were tested as element shape. For instance, in the case
+of Helmholtz with p = 1, the size of the j and k loops for the three element shapes is,
+respectively, 3, 4, and 6. Moving to bigger shapes has the effect of increasing the num-
+ber of basis function arrays, since, intuitively, the behavior of the equation has now
+to be approximated also along a third axis. On the other hand, the polynomial order
+affects only the problem size (the three loops i, j, and k, and, as a consequence, the
+size of X and Y arrays). A range of polynomial orders from p = 1 to p = 4 were tested;
+higher polynomial orders are excluded from the study because of current Firedrake
+limitations. In all these cases, the size of the element matrix rarely exceeds 30×30,
+with a peak of 105×105 in Burgers with prisms and p = 4.
+
+
+5.3. Loop permutation
+In the following, only results for the loop order ijk are shown. For the considerations
+exposed in Section 4, loop interchanges having an inner loop along i caused slow
+downs; also, interchanging j and k loops while keeping i as outermost loop did not
+provide any benefits.
+
+    ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                A:15
+
+
+Table IV: Performance improvement due to generalized loop-invariant code motion,
+data alignment, and padding, for different element shapes (triangle, tetrahedron,
+prism) and polynomial orders (p ∈ [1, 4]), over the original non-optimized code, for
+the Helmholtz, Diffusion and Burgers problems.
+                                                    Sandy Bridge                    Xeon Phi
+                 problem        shape         p1     p2     p3       p4     p1      p2    p3       p4
+                Helmholtz      triangle      1.32   1.88    2.87    4.13   1,50    2,41    1,30   1,96
+                Helmholtz    tetrahedron     1.35   3.32    2.66    3.27   1,41    1,50    2,79   2,81
+                Helmholtz       prism        2.63   2.74    2.43    2.75   2,38    2,47    2,15   1,71
+                Diffusion      triangle      1.38   1.99    3.07    4.28   1,08    1,88    1,20   1,97
+                Diffusion    tetrahedron     1.41   3.70    3.18    3.82   1,05    1,51    2,76   3,00
+                Diffusion       prism        2.55   3.13    2.73    2.69   2,41    2,52    2,05   2,48
+                 Burgers       triangle      1.56   2.28    2.61    2.77   2,84    2,26    3,96   4,27
+                 Burgers     tetrahedron     1.61   2.10    1.60    1.78   1,48    3,83    1,55   1,29
+                 Burgers        prism        2.19   2.32    1.64    1.42   2,18    2,82    1,24   1,25
+
+5.4. Impact of Generalized Loop-invariant Code Motion
+Table III illustrates the performance improvement obtained when licm is applied. In
+general, the speed ups are notable. The main reasons were anticipated in Section 3.2:
+in the original code, 1) sub-expressions invariant to outer loops are not automatically
+hoisted, while 2) sub-expressions invariant to the innermost loop are hoisted, but their
+execution is not auto-vectorized. These observations come from inspection of assembly
+code generated by the compiler.
+   The gain tends to grow with the computational cost of the kernels: bigger loop nests
+(i.e., larger element shapes and polynomial orders) usually benefit from the reduction
+in redundant computation, even though extra memory for the temporary arrays is
+required. Some discrepancies to this trend are due to a less effective auto-vectorization.
+For instance, on the Sandy Bridge, the improvement at p = 3 is larger than that at
+p = 4 because, in the latter case, the size of the innermost loop is not a multiple of the
+vector length, and a reminder scalar loop is introduced at compile time. Since the loop
+nest is small, the cost of executing the extra scalar iterations can have a significant
+impact. The reminder loop overhead is more pronounced on the Xeon Phi, where the
+vector length is twice as big, which leads to proportionally larger scalar reminder loops.
+5.5. Impact of Padding and Data Alignment
+Table IV shows the cumulative impact of licm, data alignment, and padding over
+the original code. In the following, this version of the code is referred to as licm-ap.
+Padding, which avoids the introduction of a reminder loop as described in Section 5.4,
+as well as data alignment, enhance the quality of auto-vectorization. Occasionally the
+run-time of licm-ap is close to that of licm, since the non-padded element matrix size
+is already a multiple of the vector length. Rarely licm-ap is slower than licm (e.g. in
+Burgers p = 3 on the Sandy Bridge). One possible explanation is that the number of
+aligned temporaries introduced by licm is so large to induce cache associativity con-
+flicts.
+5.6. Impact of Vector-register Tiling
+In this section, we evaluate the impact of vector-register tiling. We compare two ver-
+sions: the baseline, licm-ap; and vector-register tiling on top of licm-ap, which in the
+following is referred to simply as op-vect.
+   Figures 7 and 8 illustrate the speed up achieved by op-vect over licm-ap in the Hel-
+moltz and Diffusion kernels, respectively. As explained in Section 4, the op-vect version
+requires the unroll-and-jam factor to be explicitly set. To distinguish between the two
+ways this parameter was determined, for each problem instance (equation, element
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:16                                                                                              F. Luporini et al.
+
+shape, polynomial order) we report two bars: one shows the best speed-up obtained
+after all feasible unroll-and-jam factors were tried; the other shows the speed up when
+the unroll-and-jam factor was retrieved via the cost model. In a plot legend, cost model
+bars are suffixed with “CM”.
+   It is worth noticing that, in most cases, the cost model successfully determines how
+to transform a kernel to maximize its performance. This is chiefly because assembly
+kernels fit the L1 cache, so, within a certain degree of confidence, it is possible to pre-
+dict how to obtain a fast implementation by simply reasoning on the register pressure.
+For each problem, the cost model stated to use the default loop permutation, to apply
+a particular unroll-and-jam factor, and not to perform expression splitting, which, as
+explained in Section 5.7, only deteriorates performance in Helmholtz and Diffusion.
+   The rationale behind these results is that the effect of op-vect is significant in prob-
+lems in which the assembly loop nest is relatively big. When the loops are short, since
+the number of arrays accessed at every loop iteration is rather small (between 4 and 8
+temporaries, plus the element matrix itself), there is no need for vector-register tiling;
+extensive unrolling is sufficient to improve register re-use and, therefore, to maxi-
+mize the performance. However, as the iteration space becomes larger, op-vect leads
+to improvements up to 1.4× on the Sandy Bridge (Diffusion, prismatic mesh, p = 4
+- increasing the overall speed up from 2.69× to 3.87×), and up to 1.4× on the Xeon
+Phi (Helmholtz, tetrahedral mesh, p = 3 - bringing the overall speed up from 1.71× to
+2.42×).
+   Using the Intel Architecture Code Analyzer tool [Intel Corporation 2012] on the
+Sandy Bridge, we confirmed that speed ups are a consequence of increased register
+re-use. In Helmholtz p = 4, for example, the tool showed that when using op-vect the
+number of clock cycles to execute one iteration of the j loop decreases by roughly 17%,
+and that this is a result of the relieved pressure on both of the data (cache) ports
+available in the core.
+   On the Sandy Bridge, we have also measured the performance of individual kernels
+in terms of floating-point operations per second. The theoretical peak on a single core,
+with the Intel Turbo Boost technology activated, is 30.4 GFlop/s. In the case of Diffu-
+sion using a prismatic mesh and p = 4, we achieved a maximum of 21.9 GFlop/s with
+op-vect enabled, whereas 16.4 GFlop/s was obtained when only licm-ap is used. This
+result is in line with the expectations: analysis of assembly code showed that, in the
+jk loop nest, which in this problem represents the bulk of the computation, 73% of
+instructions are actually floating-point operations.
+   Application of op-vect to the Burgers problem induces significant slow downs due to
+the large number of temporary arrays that need to be tiled, which exceeds the available
+logical registers on the underlying architecture. Expression splitting can be used in
+combination with op-vect to alleviate this issue; this is discussed in the next section.
+
+
+5.7. Impact of Expression Splitting
+Expression splitting relieves the register pressure when the element matrix evaluation
+needs to read from a large number of basis function arrays. As detailed in Section 3.4,
+in the price to pay for this optimazion, there are an increased number of accesses to the
+element matrix and, potentially, redundant computation. Similarly to the analysis of
+vector-register tiling, we compare two versions: the baseline, licm-ap; and expression
+splitting on top of licm-ap, which, for simplicity, in the following is referred to as split.
+  For the Helmholtz and Diffusion kernels, in which only between 4 and 8 temporaries
+are read at every loop iteration, split tends to slow down the computation, because of
+the aforementioned drawbacks. Slow downs up to 1.4× and up to 1.6× were observed,
+respectively, on the Sandy Bridge and the Xeon Phi. Note that the cost model prevents
+
+    ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                                                                                                                   A:17
+
+
+
+                                                 Impact of op-vect on the Helmholtz kernel (Sandy Bridge)                                                    Impact of op-vect on the Helmoltz kernel (Xeon Phi)
+                                          1.6                                                                                                      1.6
+   Performance improvement over licm-ap
+
+
+
+
+                                                                                                            Performance improvement over licm-ap
+                                                    Triangles          Tetrahedrons-CM                                                                       Triangles          Tetrahedrons-CM
+                                                Triangles-CM                     Prisms                                                                  Triangles-CM                     Prisms
+                                                Tetrahedrons                 Prisms-CM                                                                   Tetrahedrons                 Prisms-CM
+                                          1.4                                                                                                      1.4
+
+
+                                          1.2                                                                                                      1.2
+
+
+                                           1                                                                                                        1
+
+
+                                          0.8                                                                                                      0.8
+
+
+                                          0.6                                                                                                      0.6
+                                                      p1            p2             p3             p4                                                           p1            p2             p3             p4
+                                                                     Polynomial Order                                                                                         Polynomial Order
+
+                                                           (a) Sandy Bridge                                                                                              (b) Xeon Phi
+
+Fig. 7: Performance improvement over licm-ap obtained by op-vect in the Helmholtz
+kernel. Bars suffixed with “CM” indicate that the cost model was used to transform
+the kernel.
+
+
+
+                                                  Impact of op-vect on the Diﬀusion kernel (Sandy Bridge)                                                    Impact of op-vect on the Diﬀusion kernel (Xeon Phi)
+                                          1.6                                                                                                      1.6
+   Performance improvement over licm-ap
+
+
+
+
+                                                    Triangles          Tetrahedrons-CM                      Performance improvement over licm-ap             Triangles          Tetrahedrons-CM
+                                                Triangles-CM                     Prisms                                                                  Triangles-CM                     Prisms
+                                                Tetrahedrons                  Prism-CM                                                                   Tetrahedrons                  Prism-CM
+                                          1.4                                                                                                      1.4
+
+
+                                          1.2                                                                                                      1.2
+
+
+                                           1                                                                                                        1
+
+
+                                          0.8                                                                                                      0.8
+
+
+                                          0.6                                                                                                      0.6
+                                                      p1            p2             p3             p4                                                           p1            p2             p3             p4
+                                                                     Polynomial Order                                                                                         Polynomial Order
+
+                                                           (a) Sandy Bridge                                                                                              (b) Xeon Phi
+
+Fig. 8: Performance improvement over licm-ap obtained by op-vect in the Diffusion
+kernel. Bars suffixed with “CM” indicate that the cost model was used to transform
+the kernel.
+
+the adoption of the transformation: the while statement in Figure 6 is indeed never
+entered.
+   In the Burgers kernels, between 12 and 24 temporaries are accessed at every loop
+iteration, so split plays a key role on the Sandy Bridge, where the number of available
+logical registers is only 16. Figure 9 shows the performance improvement achieved by
+split over licm-ap. In almost all cases, a split factor of 1, meaning that the original
+expression was divided into two parts, ensured close-to-peak perforance. The trans-
+formation negligibly affected register locality, so speed ups up to 1.5× were observed.
+For instance, on the Sandy Bridge, when p = 4 and a prismatic mesh is employed, the
+overall performance improvement (i.e., the one over the original code) increases from
+1.44× to 2.11×. On the Xeon Phi, the impact of split is only marginal, since register
+spilling is limited by the presence of 32 logical vector units.
+   On the Sandy Bridge, the performance of the Burgers kernel on a prismatic mesh
+was 20.0 GFlop/s from p = 1 to p = 3, while it was 21.3 GFlop/s in the case of p = 4.
+These values are notably close to the peak performance of 30.4 GFlop/s. Disabling split
+makes the performance drop to 17.0 GFlop/s for p = 1, 2, 18.2 GFlop/s for p = 3, and
+14.3 GFlop/s for p = 4. These values are in line with the speedups shown in Figure 9.
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:18                                                                                                                                                                                                 F. Luporini et al.
+
+   The split transformation was also tried in combination with op-vect (split-op-vect), al-
+though the cost model prevents its adoption on both platforms. Despite improvements
+up to 1.22×, split-op-vect never outperforms split. This is motivated by two factors: for
+small split factors, such as 1 and 2, the data space to be tiled is still too big, and regis-
+ter spilling affects run-time; for higher ones, sub-expressions become so small that, as
+explained in Section 5.6, extensive unrolling already allows to achieve a certain degree
+of register re-use.
+
+
+                                                     Impact of split on the Burgers kernel (Sandy Bridge)                                                      Impact of split on the Burgers kernel (Xeon Phi)
+                                          1.6                                                                                                      1.6
+  Performance improvement over licm-ap
+
+
+
+
+                                                                                                            Performance improvement over licm-ap
+                                                     Triangles          Tetrahedrons-CM                                                                      Triangles          Tetrahedrons-CM
+                                                 Triangles-CM                     Prisms                                                                 Triangles-CM                     Prisms
+                                                 Tetrahedrons                 Prisms-CM                                                                  Tetrahedrons                 Prisms-CM
+                                          1.4                                                                                                      1.4
+
+
+                                          1.2                                                                                                      1.2
+
+
+                                           1                                                                                                        1
+
+
+                                          0.8                                                                                                      0.8
+
+
+                                          0.6                                                                                                      0.6
+                                                       p1             p2             p3             p4                                                         p1             p2             p3             p4
+                                                                      Polynomial Order                                                                                        Polynomial Order
+
+                                                            (a) Sandy Bridge                                                                                             (b) Xeon Phi
+
+Fig. 9: Performance improvement over licm-ap obtained by split in the Burgers kernel.
+Bars suffixed with “CM” indicate that the cost model was used to transform the kernel.
+
+
+5.8. Comparison with FEniCS Form Compiler’s built-in Optimizations
+We have modified the FEniCS Form Compiler (FFC) to return an abstract syntax tree
+representation of a local assembly kernel, rather than plain C++ code, so as to en-
+able code transformations in COFFEE. Besides Firedrake, FFC is used in the FEn-
+iCS project [Logg et al. 2012]. In FEniCS, FFC can apply its own model-driven opti-
+mizations to local assembly kernels [Olgaard and Wells 2010], which mainly consist of
+loop-invariant code motion and elimination, at code generation time, of floating point
+operations involving zero-valued entries in basis function arrays.
+   The FEniCS Form Compiler’s loop-invariant code motion is different from COF-
+FEE’s. It is based on expansion of arithmetic operations, for example applying dis-
+tributivity and associativity to products and sums at code generation time, to identify
+terms that are invariant of the whole loop nest. Depending on the way expansion is
+performed, operation count may not decrease significantly.
+   Elimination of zero-valued terms, which are the result of using vector-valued quan-
+tities in the finite element problem, has the effect of introducing indirection arrays
+in the generated code. This kind of optimization is currently under development in
+COFFEE, although it will differ from FEniCS’ by avoiding non-contiguous memory
+accesses, which would otherwise affect vectorization, at the price of removing fewer
+zero-valued contributions.
+   Table V summarizes the performance achieved by COFFEE over the fastest FEniCS
+(FFC) implementation on the Sandy Bridge for the Burgers, Helmholtz and Diffusion
+kernels. Burgers’ slow downs occur in presence of a small iteration space (triangu-
+lar mesh, p ∈ [1, 2]; tetrahedral mesh, p ∈ [1, 2]; prismatic mesh, p = 1). The result
+shown represents the worst slow down, which was obtained with a triangular mesh
+and p = 1. This is a result of removing zero-valued entries in FEniCS’ basis function
+arrays: some operations are avoided, but indirection arrays prevent auto-vectorization,
+
+                                         ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                A:19
+
+which significantly impacts performance as soon as the element matrix becomes big-
+ger than 12×12. However, with the forthcoming zero-removal optimization in COF-
+FEE, we expect to outperform FEniCS in all problems. In the cases of Helmholtz and
+Diffusion, the minimum improvements are, respectively, 1.10× and 1.18× (2D mesh,
+p = 1), which tend to increase with polynomial order and element shape up to the
+values illustrated in the table.
+
+Table V: Performance comparison between FEniCS and COFFEE on the Sandy Bridge.
+                                  Problem       Max slow down        Max speed up
+                                 Helmholtz             -                4.14×
+                                 Diffusion             -                4.28×
+                                  Burgers          2.24×                1.61×
+
+
+
+5.9. Comparison with hand-made BLAS-based implementations
+For the Helmholtz problem on a tetrahedral mesh, manual implementations based
+on Intel MKL BLAS were tested on the Sandy Bridge. This particular kernel can be
+easily reduced to a sequence of four matrix-matrix multiplies that can be computed via
+calls to BLAS dgemm. In the case of p = 4, where the element matrix is of size 35×35,
+the computation was almost twice slower than the case in which licm-ap was used,
+with the slow down being even worse for smaller problem sizes. These experiments
+suggest that the question regarding to what extent linear algebra libraries can improve
+performance cannot be trivially answered. This is due to a combination of issues: the
+potential loss in data locality, as exposed in Section 3.4, the actual effectiveness of these
+libraries when the arrays are relatively small, and the problem inherent to assembly
+kernels concerning extraction of matrix-matrix multiplies from static analysis of the
+kernel’s code. A comprehensive study of these aspects will be addressed in further
+work.
+6. RELATED WORK
+The finite element method is extensively used to approximate solutions of PDEs. Well-
+known frameworks and applications include nek5000 [Paul F. Fischer and Kerkemeier
+2008], the FEniCS project [Logg et al. 2012], Fluidity [AMCG 2010], and of course
+Firedrake. Numerical integration is usually employed to implement the local assem-
+bly phase. The recent introduction of domain specific languages (DSLs) to decouple
+the finite element specification from its underlying implementation facilitated, how-
+ever, the development of novel approaches. Methods based on tensor contraction [Kirby
+and Logg 2006] and symbolic manipulation [Russell and Kelly 2013] have been imple-
+mented. We have designed COFFEE to specifically target numerical integration be-
+cause it has been demonstrated that it remains the optimal choice for a wide class of
+problems [Olgaard and Wells 2010].
+   Optimization of local assembly using numerical integration for CPU platforms has
+been addressed in FEniCS [Olgaard and Wells 2010]. The comparison between COF-
+FEE and this work is presented in Section 5.8. In [Markall et al. 2010], and more
+recently in [Knepley and Terrel 2013], the problem has been studied for GPU archi-
+tectures. In [Kruel and Bana 2013], variants of the standard numerical integration
+algorithm have been specialized and evaluated for the PowerXCell processor, but an
+exhaustive study from the compiler viewpoint - like ours - is missing, and none of the
+optimizations presented in Section 3 are mentioned. Among these efforts, to the best
+of our knowledge, COFFEE is the first work targeting low-level optimizations through
+a real compiler approach.
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:20                                                                                              F. Luporini et al.
+
+   Our compiler-based optimization approach is made possible by the top-level DSL,
+which enables automated code generation. DSLs have been proven successful in auto-
+generating optimized code for other domains: Spiral [Püschel et al. 2005] for digital
+signal processing numerical algorithms, [Spampinato and Püschel 2014] for dense
+linear algebra, or Pochoir [Tang et al. 2011] and SDSL [Henretty et al. 2013] for im-
+age processing and finite difference stencils. Similarly, PyOP2 is used by Firedrake
+to express iteration over unstructured meshes in scientific codes. COFFEE improves
+automated code generation in Firedrake.
+   Many code generators, like those based on the Polyhedral model [Bondhugula et al.
+2008] and those driven by domain-knowledge [Stock et al. 2011], make use of cost
+models. The alternative of using auto-tuning to select the best implementation for a
+given problem on a certain platform has been adopted by nek5000 [Shin et al. 2010]
+for small matrix-matrix multiplies, the ATLAS library [Whaley and Dongarra 1998],
+and FFTW [Frigo et al. 2005] for fast fourier transforms. In both cases, pruning the
+implementation space is fundamental to mitigate complexity and overhead. Likewise,
+COFFEE uses a cost model and heuristics (Section 4) to steer the optimization process.
+7. CONCLUSIONS
+In this paper, we have presented the design, optimizations and systematic performance
+evaluation of COFFEE, a compiler for finite element local assembly. In this context,
+to the best of our knowledge, COFFEE is the first compiler capable of introducing
+low-level optimizations to maximize instruction-level parallelism, register locality and
+SIMD vectorization. Assembly kernels have particular characteristics. Their iteration
+space is usually very small, with the size depending on aspects like the degree of accu-
+racy one wants to reach (polynomial order of the method) and the mesh discretization
+employed. The data space, in terms of number of arrays and scalars required to evalu-
+ate the element matrix, grows proportionally with the complexity of the finite element
+problem. COFFEE has been developed taking into account all of these degrees of free-
+dom, based on the idea that reducing the problem of local assembly optimization to
+a fixed sequence of transformations is far too superficial if close-to-peak performance
+needs to be reached. The various optimizations overcome limitations of current vendor
+and research compilers. The exploitation of domain knowledge allows some of them to
+be particularly effective, as demonstrated by our experiments on two state-of-the-art
+Intel platforms. Further work includes a comprehensive study about feasibility and
+constraints on transforming kernels into a sequence of calls to external linear alge-
+bra libraries. COFFEE supports all of the problems expressible in Firedrake, and is
+already integrated with this framework.
+REFERENCES
+M. S. Alnæs, A. Logg, K. B. Ølgaard, M. E. Rognes, and G. N. Wells. 2014. Unified Form Language: A domain-
+    specific language for weak formulations of partial differential equations. ACM Trans Math Software 40,
+    2, Article 9 (2014), 9:1–9:37 pages. DOI:http://dx.doi.org/10.1145/2566630
+AMCG. 2010. Fluidity Manual (version 4.0-release ed.). Applied Modelling and Computation Group, Depart-
+    ment of Earth Science and Engineering, South Kensington Campus, Imperial College London, London,
+    SW7 2AZ, UK. available at http://hdl.handle.net/10044/1/7086.
+Uday Bondhugula, Albert Hartono, J. Ramanujam, and P. Sadayappan. 2008. A Practical Automatic Poly-
+    hedral Parallelizer and Locality Optimizer. In Proceedings of the 2008 ACM SIGPLAN Conference on
+    Programming Language Design and Implementation (PLDI ’08). ACM, New York, NY, USA, 101–113.
+    DOI:http://dx.doi.org/10.1145/1375581.1375595
+Zachary DeVito, Niels Joubert, Francisco Palacios, Stephen Oakley, Montserrat Medina, Mike Barrientos,
+    Erich Elsen, Frank Ham, Alex Aiken, Karthik Duraisamy, Eric Darve, Juan Alonso, and Pat Hanrahan.
+    2011. Liszt: A Domain Specific Language for Building Portable Mesh-based PDE Solvers. In Proceedings
+    of 2011 International Conference for High Performance Computing, Networking, Storage and Analysis
+    (SC ’11). ACM, New York, NY, USA, Article 9, 12 pages. DOI:http://dx.doi.org/10.1145/2063384.2063396
+
+
+    ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+COFFEE: an Optimizing Compiler for Finite Element Local Assembly                                                A:21
+
+Firedrake contributors. 2014. The Firedrake Project. http://www.firedrakeproject.org. (2014).
+Matteo Frigo, Steven, and G. Johnson. 2005. The design and implementation of FFTW3. In Proceedings of
+     the IEEE. 216–231.
+Tom Henretty, Richard Veras, Franz Franchetti, Louis-Noël Pouchet, J. Ramanujam, and P. Sadayappan.
+     2013. A Stencil Compiler for Short-vector SIMD Architectures. In Proceedings of the 27th International
+     ACM Conference on International Conference on Supercomputing (ICS ’13). ACM, New York, NY, USA,
+     13–24. DOI:http://dx.doi.org/10.1145/2464996.2467268
+Intel Corporation. 2012. Intel architecture code analyzer (IACA). [Online]. Available:
+     http://software.intel.com/en-us/articles/intel-architecture-code-analyzer/.
+Robert C. Kirby, Matthew Knepley, Anders Logg, and L. Ridgway Scott. 2005. Optimizing the
+     Evaluation of Finite Element Matrices. SIAM J. Sci. Comput. 27, 3 (Oct. 2005), 741–758.
+     DOI:http://dx.doi.org/10.1137/040607824
+Robert C. Kirby and Anders Logg. 2006. A Compiler for Variational Forms. ACM Trans. Math. Softw. 32, 3
+     (Sept. 2006), 417–444. DOI:http://dx.doi.org/10.1145/1163641.1163644
+Matthew G. Knepley and Andy R. Terrel. 2013. Finite Element Integration on GPUs. ACM Trans. Math.
+     Softw. 39, 2, Article 10 (Feb. 2013), 13 pages. DOI:http://dx.doi.org/10.1145/2427023.2427027
+Filip Kruel and Krzysztof Bana. 2013. Vectorized OpenCL Implementation of Numerical Integra-
+     tion for Higher Order Finite Elements. Comput. Math. Appl. 66, 10 (Dec. 2013), 2030–2044.
+     DOI:http://dx.doi.org/10.1016/j.camwa.2013.08.026
+Anders Logg, Kent-Andre Mardal, Garth N. Wells, and others. 2012. Automated Solution of Differential
+     Equations by the Finite Element Method. Springer. DOI:http://dx.doi.org/10.1007/978-3-642-23099-8
+Fabio Luporini. 2014. Helmholtz, Advection-Diffusion, and Burgers UFL code. https://github.com/
+     firedrakeproject/firedrake/tree/pyop2-ir-perf-eval/tests/perf-eval. (2014).
+Graham R. Markall, David A. Ham, and Paul H.J. Kelly. 2010. Towards generating optimised finite element
+     solvers for {GPUs} from high-level specifications. Procedia Computer Science 1, 1 (2010), 1815 – 1823.
+     DOI:http://dx.doi.org/10.1016/j.procs.2010.04.203 {ICCS} 2010.
+G. R. Markall, F. Rathgeber, L. Mitchell, N. Loriant, C. Bertolli, D. A. Ham, and P. H. J. Kelly. 2013. Perfor-
+     mance portable finite element assembly using PyOP2 and FEniCS. In Proceedings of the International
+     Supercomputing Conference (ISC) ’13 (Lecture Notes in Computer Science), Vol. 7905. In press.
+Kristian B. Olgaard and Garth N. Wells. 2010. Optimizations for quadrature representations of finite ele-
+     ment tensors through automated code generation. ACM Trans. Math. Softw. 37, 1, Article 8 (Jan. 2010),
+     23 pages. DOI:http://dx.doi.org/10.1145/1644001.1644009
+James W. Lottes Paul F. Fischer and Stefan G. Kerkemeier. 2008. nek5000 Web page. (2008).
+     http://nek5000.mcs.anl.gov.
+Markus Püschel, José M. F. Moura, Jeremy Johnson, David Padua, Manuela Veloso, Bryan Singer, Jianxin
+     Xiong, Franz Franchetti, Aca Gacic, Yevgen Voronenko, Kang Chen, Robert W. Johnson, and Nicholas
+     Rizzolo. 2005. SPIRAL: Code Generation for DSP Transforms. Proceedings of the IEEE, special issue on
+     “Program Generation, Optimization, and Adaptation” 93, 2 (2005), 232– 275.
+Florian Rathgeber, Graham R. Markall, Lawrence Mitchell, Nicolas Loriant, David A. Ham, Carlo Bertolli,
+     and Paul H.J. Kelly. 2012. PyOP2: A High-Level Framework for Performance-Portable Simulations on
+     Unstructured Meshes. In High Performance Computing, Networking, Storage and Analysis (SCC), 2012
+     SC Companion:. 1116–1123. DOI:http://dx.doi.org/10.1109/SC.Companion.2012.134
+I. Z. Reguly, E. László, G. R. Mudalige, and M. B. Giles. 2007. Vectorizing Unstructured Mesh
+     Computations for Many-core Architectures. In Proceedings of Programming Models and Applica-
+     tions on Multicores and Manycores (PMAM’14). ACM, New York, NY, USA, Article 39, 12 pages.
+     DOI:http://dx.doi.org/10.1145/2560683.2560686
+Diego Rossinelli, Babak Hejazialhosseini, Panagiotis Hadjidoukas, Costas Bekas, Alessandro Curioni, Adam
+     Bertsch, Scott Futral, Steffen J. Schmidt, Nikolaus A. Adams, and Petros Koumoutsakos. 2013. 11
+     PFLOP/s Simulations of Cloud Cavitation Collapse. In Proceedings of the International Conference on
+     High Performance Computing, Networking, Storage and Analysis (SC ’13). ACM, New York, NY, USA,
+     Article 3, 13 pages. DOI:http://dx.doi.org/10.1145/2503210.2504565
+Francis P. Russell and Paul H. J. Kelly. 2013. Optimized Code Generation for Finite Element Local Assembly
+     Using Symbolic Manipulation. ACM Trans. Math. Software 39, 4 (2013).
+Jaewook Shin, Mary W. Hall, Jacqueline Chame, Chun Chen, Paul F. Fischer, and Paul D. Hov-
+     land. 2010. Speeding Up Nek5000 with Autotuning and Specialization. In Proceedings of the 24th
+     ACM International Conference on Supercomputing (ICS ’10). ACM, New York, NY, USA, 253–262.
+     DOI:http://dx.doi.org/10.1145/1810085.1810120
+Daniele G. Spampinato and Markus Püschel. 2014. A Basic Linear Algebra Compiler. In International Sym-
+     posium on Code Generation and Optimization (CGO).
+
+
+ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+A:22                                                                                              F. Luporini et al.
+
+Kevin Stock, Tom Henretty, Iyyappa Murugandi, P. Sadayappan, and Robert Harrison. 2011. Model-Driven
+    SIMD Code Generation for a Multi-resolution Tensor Kernel. In Proceedings of the 2011 IEEE Interna-
+    tional Parallel & Distributed Processing Symposium (IPDPS ’11). IEEE Computer Society, Washington,
+    DC, USA, 1058–1067. DOI:http://dx.doi.org/10.1109/IPDPS.2011.101
+Yuan Tang, Rezaul Alam Chowdhury, Bradley C. Kuszmaul, Chi-Keung Luk, and Charles E. Leiserson.
+    2011. The Pochoir Stencil Compiler. In Proceedings of the Twenty-third Annual ACM Symposium
+    on Parallelism in Algorithms and Architectures (SPAA ’11). ACM, New York, NY, USA, 117–128.
+    DOI:http://dx.doi.org/10.1145/1989493.1989508
+Peter E. J. Vos, Spencer J. Sherwin, and Robert M. Kirby. 2010. From H to P Efficiently: Implementing Finite
+    and Spectral/Hp Element Methods to Achieve Optimal Performance for Low- and High-order Discretisa-
+    tions. J. Comput. Phys. 229, 13 (July 2010), 5161–5181. DOI:http://dx.doi.org/10.1016/j.jcp.2010.03.031
+R. Clint Whaley and Jack J. Dongarra. 1998. Automatically Tuned Linear Algebra Software. In Proceedings
+    of the 1998 ACM/IEEE Conference on Supercomputing (Supercomputing ’98). IEEE Computer Society,
+    Washington, DC, USA, 1–27. http://dl.acm.org/citation.cfm?id=509058.509096
+
+
+
+
+    ACM Transactions on Architecture and Code Optimization, Vol. V, No. N, Article A, Publication date: January YYYY.
+

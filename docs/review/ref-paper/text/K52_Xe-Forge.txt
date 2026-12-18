@@ -1,0 +1,1980 @@
+                                                   Xe-Forge: Multi-Stage LLM-Powered Kernel
+                                                           Optimization for Intel GPU
+                                                           Marcin Spoczynski, Daniel Fleischer, Moshe Berchansky, Gabriela Ben-Melech Stan
+                                                                   Shira Guskin, Weilin Xu, Adam Siemieniuk, Alexander Heinecke
+
+                                                                                                       Intel Corporation
+
+
+                                             Abstract—Porting deep learning algorithms to new hardware              tiling, block sizes, warp counts, and hardware-specific features—
+                                         accelerators requires developers to repeatedly apply the same              decisions that vary across GPU architectures and problem
+                                         low-level optimizations — quantization, memory access coalescing,          shapes.
+arXiv:2605.26118v1 [cs.DC] 16 Apr 2026
+
+
+
+
+                                         tile size tuning, and architecture-specific workarounds — to every
+                                         Triton kernel in their code-base. This manual, repetitive effort               Recent work on LLM-powered kernel generation and opti-
+                                         is a major bottleneck: each kernel demands the same cycle                  mization (Section III) has made rapid progress, but a critical gap
+                                         of trial-and-error profiling against hardware constraints that             remains. Nearly all existing systems target kernel generation—
+                                         vary across devices, yet the underlying optimization patterns              translating PyTorch operators or natural language descriptions
+                                         remain largely consistent. We present Xe-Forge, a multi-stage              into new Triton code—and are designed for and evaluated
+                                         LLM-powered pipeline that automates this process for Intel GPU.
+                                         Given a functionally correct Triton kernel, the system applies             on NVIDIA (and to a lesser extent AMD) hardware. The
+                                         up to nine optimization stages — from algorithmic restructur-              complementary problem of optimizing existing Triton kernels
+                                         ing and operator fusion through block pointer modernization,               for a specific target architecture has received far less atten-
+                                         GPU-specific tuning, and open-ended discovery — each driven                tion. This distinction matters in practice: many organizations
+                                         by a Chain-of-Verification-and-Refinement (CoVeR) agent that               maintain libraries of functionally correct but suboptimal Triton
+                                         generates candidates, validates them on real hardware, and
+                                         iterates on failures. A curated knowledge base encodes Intel               kernels that need hardware-specific tuning rather than wholesale
+                                         GPU constraints (power-of-two warp counts, GRF modes, SLM                  rewriting. Furthermore, Intel’s GPU ecosystem (Arc and Arc
+                                         sizing) that are absent from LLM training data, keeping the model          Pro series) presents unique optimization constraints—different
+                                         within architecturally valid bounds. We evaluate Xe-Forge on 97            warp counts, tile sizes, GRF modes, and memory hierarchies—
+                                         Level-2 KernelBench kernels and Flash Attention on the Intel               that are absent from the training data and knowledge bases of
+                                         Arc Pro B70, achieving a 1.17× geometric mean speedup over
+                                         PyTorch eager with 67% of kernels improving, nine kernels                  existing agents.
+                                         exceeding 5× (up to 82×), and 2–13.3× speedups on Flash                        We present Xe-Forge, a multi-stage LLM-powered pipeline
+                                         Attention across all tested configurations without regression —            for optimizing existing Triton kernels targeting Intel GPU.
+                                         demonstrating that structured domain knowledge with hardware-              Rather than generating kernels from scratch, Xe-Forge takes
+                                         in-the-loop verification can systematically eliminate the repetitive       a functionally correct Triton kernel as input and applies
+                                         porting effort that currently gates algorithm deployment on new
+                                         accelerators.
+                                                                                                                    a sequence of up to nine optimization stages—algorithmic
+                                             Index Terms—GPU kernel optimization, Triton, Intel GPU,                restructuring, open-ended discovery, dtype conversion, kernel
+                                         large language models, code generation                                     fusion, memory access optimization, block pointer modern-
+                                                                                                                    ization, persistent kernel transformation, GPU-specific tuning,
+                                                                                                                    and autotuning—whose execution order is determined by an
+                                                                 I. I NTRODUCTION
+                                                                                                                    LLM-based planner subject to hard dependency constraints,
+                                               S deep learning workloads scale in complexity and                    with each stage guided by a curated knowledge base of
+                                         A     hardware diversity, the demand for high-performance
+                                         GPU kernels has outpaced the supply of engineers capable
+                                                                                                                    hardware-specific optimization patterns. At the core of each
+                                                                                                                    stage is a Chain-of-Verification-and-Refinement (CoVeR) agent
+                                         of writing them. Triton [1], a Python-based domain-specific                that iteratively generates optimizations, verifies them against
+                                         language for GPU programming, has emerged as the dominant                  runtime compilation, correctness checks, and performance
+                                         abstraction for custom kernel development, offering a practical            benchmarks on actual GPU hardware, and refines based on
+                                         middle ground between PyTorch’s high-level operator API                    concrete error feedback. This design embodies a key insight:
+                                         and low-level CUDA/HIP/SYCL [2] programming. Yet writing                   for hardware-specific kernel optimization, domain knowledge
+                                         performant Triton code remains a specialist skill: achieving               and structured verification matter more than model scale.
+                                         peak hardware utilization requires careful tuning of memory                    Our contributions are as follows:
+                                                                                                                        1) We introduce the Triton-to-Triton optimization formu-
+                                           Intel, the Intel logo, Intel Arc, and Intel Xe are trademarks of Intel           lation, complementing existing PyTorch-to-Triton gener-
+                                         Corporation or its subsidiaries. Other names and brands may be claimed             ation approaches, preserving original kernel semantics
+                                         as the property of others.
+                                           Corresponding authors:                                                          while systematically improving performance for a target
+                                         marcin.spoczynski@intel.com, daniel.fleischer@intel.com                            architecture.
+  2) We present the first LLM-based kernel optimization               for AMD, AMDGCN. Intel GPU support is provided through
+     system targeting Intel GPU, with a hardware-aware                a separate backend [4] that lowers through SPIR-V and the
+     knowledge base encoding architecture-specific constraints        Intel Graphics Compiler (IGC) to produce native binaries for
+     absent from LLM training corpora.                                Intel Xe architectures. ML-Triton [5] has further proposed a
+  3) We design a multi-stage CoVeR pipeline that decom-               multi-level compilation flow that introduces warp-level and
+     poses kernel optimization into tractable subproblems,            intrinsic-level intermediate representations, achieving above
+     each with dedicated optimization patterns and verification       95% of expert-written kernel performance on Intel GPUs.
+     criteria.                                                              c) Ecosystem adoption.: Triton has become a central
+  4) We provide the AI Bench benchmarking frame-                      component in the modern deep learning software stack. Py-
+     work that decouples kernel execution, timing, and                Torch’s TorchInductor backend [6] uses Triton as its primary
+     correctness checking from optimization logic, ensuring           code generation target for fused operators, and major inference
+     reproducible measurement across backends (PyTorch,               frameworks such as vLLM [7] rely on hand-written Triton
+     torch.compile, Triton) with YAML-specified prob-                 kernels for performance-critical operations including paged
+     lem contracts.                                                   attention. Libraries like FlashAttention [8], Liger-Kernel, and
+  5) We enforce a kernel harness separation in which the              Unsloth distribute optimized Triton kernels that are widely
+     Model(nn.Module) wrapper, input generation, and                  used in both training and inference. The growing adoption
+     execution path are fixed by the benchmark specification          means that any new hardware target must be reachable from
+     and never modified by the LLM—preventing the class               Triton to be viable for production deep learning workloads.
+     of adversarial optimizations where the model shortcuts           For Intel GPU, this requires not only compiler support but also
+     the benchmark rather than improving the kernel.                  kernel-level tuning that accounts for architectural differences
+                                                                      in warp size, shared local memory capacity, and register file
+                       II. BACKGROUND
+                                                                      organization—exactly the repetitive porting work that motivates
+A. Triton Language                                                    this paper.
+   Triton [1] is an open-source, Python-based domain-specific
+                                                                                          III. R ELATED W ORK
+language (DSL) and compiler designed for writing high-
+performance GPU kernels. Originally introduced as an inter-           A. LLM-Based Kernel Generation
+mediate language built around the concept of tiles—statically            LLM-based kernel generation translates a high-level
+shaped multi-dimensional sub-arrays—Triton raises the ab-             specification—typically a PyTorch operator or natural-language
+straction level above CUDA and SYCL by letting developers             description—into a new Triton or CUDA kernel. We focus on
+express parallelism through block-level operations rather than        the technical mechanisms underlying the principal systems.
+individual threads. The compiler automatically handles mem-                 a) Closed-loop generation systems.: The core architec-
+ory coalescing, shared-memory management, and tensor-core             tural pattern shared by current generation systems is a generate–
+scheduling, which are otherwise error-prone manual tasks in           compile–verify loop in which the LLM proposes code, a tool-
+low-level GPU programming [3].                                        chain validates it, and error diagnostics are fed back for
+      a) Programming model.: A Triton kernel is a Python              refinement. Systems differ primarily in how they structure
+function decorated with @triton.jit. Each instance of the             this loop and what verification signals they exploit. NVIDIA’s
+kernel operates on a tile of data indexed by a program_id,            DeepSeek-R1 integration [9] relies on inference-time compute
+and the developer specifies how tiles are loaded, trans-              scaling: the model generates multiple candidate kernels per
+formed, and stored using Triton’s library primitives (tl.load,        problem, each validated against reference outputs, with chain-
+tl.store, tl.dot, etc.). Tile dimensions must be powers               of-thought traces guiding self-correction. The key technical
+of two, a constraint the compiler exploits to emit efficient vector   insight is that scaling test-time compute (more candidates,
+instructions. An optional @triton.autotune decorator                  longer reasoning chains) substitutes for additional training.
+allows developers to specify a grid of configuration parameters—         KernelFalcon [10] introduces a graph decomposition front-
+block sizes, number of warps, number of pipeline stages—over          end: the input PyTorch program is traced into a data-flow graph,
+which the runtime searches for the fastest combination on the         partitioned into fusible sub-graphs via a greedy clustering
+target device.                                                        heuristic, and each sub-graph is assigned to a dedicated
+      b) Compilation pipeline.: The Triton compiler follows a         generation agent. Agents operate in parallel with independent
+multi-stage lowering path. The Python AST is first translated         verify-and-retry budgets, and a composition layer stitches the
+into Triton-IR (TTIR), a high-level MLIR dialect that represents      resulting kernels back into a single callable module. This
+block-level operations. TTIR is then lowered to Triton-GPU-IR         decomposition enables the system to handle Level-3 (full-
+(TTGIR), which encodes hardware-specific layout information           architecture) KernelBench problems that monolithic generation
+such as memory access patterns and warp-level data distribution.      cannot address.
+After a series of middle-end optimizations—including memory              KernelEvolve [11] replaces single-shot generation with
+coalescing, dot product accumulation analysis, and software           graph-based evolutionary search: a population of kernel
+pipelining—TTGIR is converted to LLVM-IR and passed to                variants is maintained, and at each generation step the LLM
+the target backend. For NVIDIA GPUs the backend emits PTX;            produces mutations conditioned on retrieval-augmented context
+drawn from a curated corpus of high-performance Triton              to learn error-recovery strategies. CUDA Agent [22] scales this
+patterns. Fitness is determined by wall-clock execution time on     paradigm with large-scale agentic RL, synthetic data generation,
+the target device. The system maintains separate populations        and a skill-augmented CUDA development environment, achiev-
+per hardware backend (NVIDIA, AMD, MTIA), allowing                  ing 100%/100%/92% faster-than-torch.compile rates on
+hardware-specific evolution without cross-contamination of          KernelBench L1/L2/L3.
+device-specific idioms.                                                   d) Positioning.: These systems share a common formu-
+   Astra [12] coordinates multiple specialized agents (generator,   lation: the input is a functional specification and the output
+tester, profiler, planner) that collaborate through iterative       is a new kernel. With the exceptions of KernelEvolve (AMD,
+refinement, each contributing a distinct verification signal.       MTIA) and GEAK (AMD), they target NVIDIA hardware.
+STARK [13] reframes kernel optimization as strategic search         None addresses Intel GPU, and none takes an existing kernel
+over a persistent tree memory, where nodes store candidates         as input for architecture-specific refinement.
+with their runtime, correctness, and compiler diagnostics,
+enabling backtracking and branch-and-bound pruning. Ker-            B. LLM-Based Kernel Optimization
+nelSkill [14] introduces a dual-level memory architecture—
+long-term reusable expert skills paired with short-term back-          A complementary line of work takes an existing, correct
+tracking prevention—achieving 5.4×/2.8×/1.9× speedups on            kernel as input and improves it for a target architecture.
+KernelBench L1/L2/L3. AutoKernel [15] takes a whole-model                 a) GEAK and GEAK-v2 (AMD Instinct).: AMD’s GEAK
+view: it profiles a PyTorch model to identify bottleneck            framework [23] targets Triton kernel optimization for AMD
+kernels via Amdahl’s law, then iteratively optimizes Triton         Instinct GPUs using a Reflexion-style architecture: after each
+or CUDA C++ kernels through hundreds of edit–benchmark–             failed generation attempt, the agent produces a structured self-
+keep/revert cycles.                                                 critique prepended to the next prompt, creating an explicit
+   VibeTensor [16] extends LLM-driven code synthesis beyond         error-correction trajectory. GEAK-v2 [24] augments this with
+individual kernels to an entire deep learning runtime. The          evolutionary search over kernel populations and integrates
+system uses a hierarchical agent architecture: a planning agent     rocprof profiler traces as feedback signals, enabling the
+decomposes the runtime into components (operator library,           agent to reason about hardware counter data (occupancy,
+memory allocator, scheduler), specialist agents generate each       memory bandwidth utilization) rather than execution time alone,
+component, and an integration agent resolves cross-component        achieving up to 2.59× speedup on AMD hardware.
+interfaces. Correctness is enforced through a test harness that           b) Apex (AMD ROCm).: AMD’s Apex [25] is an RL
+validates each component independently before system-level          environment that tasks an LLM agent—Claude Code or
+integration.                                                        OpenAI Codex—with optimizing GPU kernels drawn from
+      b) Benchmarks.: KernelBench [17] organizes evaluation         a registry of 19 open-source LLMs and 12 kernel types
+into three difficulty levels—single operators, operator composi-    (Flash Attention prefill, paged attention decode, fused MoE,
+tions, and full model architectures—with each problem specify-      RMS norm, RoPE embedding, and others) for AMD Instinct
+ing a reference PyTorch implementation, input generators, and       hardware (default: MI355X / gfx950). The agent operates in a
+correctness tolerances (torch.allclose with configurable            sandbox populated with ROCm source repositories, architecture
+rtol/atol). A kernel passes only if it produces correct             documentation, and best-practice guides, and is scored via the
+outputs and compiles and runs without error; performance is         AgentKernelArena formula: compilation (+20 pts), correctness
+measured but not gated. TritonBench [18] focuses specifically       (+100 pts), and speedup (×100 pts). Grading is delegated to
+on Triton operator generation and introduces finer-grained          Magpie, AMD’s kernel benchmarking framework. Apex also
+metrics including syntactic validity rate, compilation success      exposes a model-level scoring mode that grounds optimization
+rate, and performance relative to torch.compile baselines,          decisions in end-to-end inference throughput, rather than
+enabling diagnosis of where in the generation pipeline failures     isolated kernel performance.
+occur.                                                                    c) AVO (NVIDIA Blackwell).: NVIDIA’s Agentic Vari-
+      c) Specialized training and RL.: KernelLLM [19] fine-         ation Operators (AVO) [26] replace the fixed mutation and
+tunes a base model on curated (PyTorch, Triton) pairs ex-           crossover steps of classical evolutionary search with a self-
+tracted from open-source repositories, using a curriculum that      directed coding agent that subsumes sampling, generation, and
+progresses from simple elementwise operators to multi-stage         evaluation into a single autonomous loop. Applied to multi-
+reductions. AutoTriton [20] formulates kernel generation as a       head attention on the Blackwell B200 GPU over 7 days of
+reinforcement learning problem: the policy network generates        continuous autonomous evolution, AVO discovers kernels that
+Triton code token-by-token, and the reward combines a               surpass cuDNN by up to 3.5% and FlashAttention-4 by up
+binary compilation signal with a continuous performance score       to 10.5%, reaching 1668 TFLOPS at BF16 precision. The
+normalized against a reference implementation. Kevin [21]           agent operates on CUDA and PTX source directly, consulting
+extends RL to multi-turn CUDA generation, modeling the              hardware documentation and profiler output iteratively; the
+generate–compile–profile cycle as a Markov decision process         discovered optimizations—branchless accumulator rescaling,
+where each turn’s observation includes compiler diagnostics and     correction/MMA pipeline overlap, register rebalancing across
+profiler output from the previous attempt, allowing the policy      warp groups—reflect genuine micro-architectural reasoning
+rather than parameter sweeping. Critically, optimizations dis-     well. Rather than committing to a single search strategy,
+covered on MHA transfer to grouped-query attention in only         OpenTuner treats the choice of optimizer as itself an optimiza-
+30 minutes of additional autonomous adaptation, demonstrating      tion problem, demonstrating up to 2.8× speedup over prior
+cross-variant generalization.                                      techniques across 16 benchmarks. Kernel Tuner [31] applies
+      d) SOL-ExecBench.: SOL-ExecBench [27] addresses              a similar philosophy specifically to GPU kernels, supporting
+a measurement gap in the optimization literature: existing         CUDA, OpenCL, and HIP backends with a Python interface
+benchmarks evaluate kernels against software baselines (e.g.       and a suite of global optimization solvers. It demonstrates
+PyTorch eager) rather than hardware-grounded performance           that search-optimizing strategies—particularly basin hopping
+limits. SOL-ExecBench introduces a speed-of-light (SOL)            combined with gradient-free solvers—can find near-optimal
+metric that measures kernel efficiency as a fraction of the        GEMM configurations significantly faster than exhaustive
+theoretical hardware maximum, covering frontier and emerging       enumeration.
+architectures, FP8 precision formats, and both training and
+inference workloads. Its evaluation infrastructure is designed       Ansor [32], integrated into Apache TVM as
+to be robust to adversarial optimization—a failure mode            tvm.auto_scheduler, moves beyond parameter search
+also relevant to our setting (Section VII)—and it explicitly       to program generation: rather than tuning a fixed kernel
+distinguishes between kernels that are fast relative to software   implementation, Ansor samples tensor programs from a
+baselines and kernels that are fast relative to hardware limits.   hierarchical representation of the full optimization search
+      e) TritonForge (NVIDIA).: TritonForge [28] is a profiling-   space (tiling, parallelism, unrolling, and memory layout
+guided framework that feeds NVIDIA Nsight Compute metrics          decisions), then fine-tunes sampled programs with evolutionary
+directly to an LLM agent, which iteratively rewrites Triton        search guided by a learned cost model. This template-free
+kernels to address the specific bottlenecks identified by the      approach avoids the manual schedule engineering required
+profiler. By grounding optimization decisions in hardware          by AutoTVM and improves execution performance by up to
+counter data rather than wall-clock time alone, TritonForge        3.8×, 2.6×, and 1.7× over prior state-of-the-art on Intel CPU,
+achieves targeted improvements on memory-bound kernels.            ARM CPU, and NVIDIA GPU respectively.
+      f) KernelFoundry (SYCL).: KernelFoundry [29] applies
+MAP-Elites quality-diversity search with meta-prompt evolu-             b) Limitations of traditional autotuning for Intel GPU.:
+tion and template-based parameter optimization, reporting 2.3×     These frameworks share a common assumption: the optimiza-
+average speedup on KernelBench. Notably, it targets SYCL as        tion search space is defined by numerical parameters (tile sizes,
+its backend, making it the closest prior work to our Intel GPU     block dimensions, unroll factors) within a fixed kernel structure.
+setting, though it does not incorporate Intel-specific hardware    They cannot alter the kernel’s algorithmic structure, change its
+constraints or a curated knowledge base.                           data types, fuse multiple kernels, or apply architecture-specific
+      g) Positioning.: These systems collectively demonstrate      code transformations such as block pointer modernization
+that LLM-driven kernel optimization can match or exceed            or GRF mode annotation. Furthermore, Ansor and Kernel
+expert-engineered implementations across NVIDIA and AMD            Tuner target NVIDIA and AMD hardware with well-established
+hardware. GEAK and Apex target AMD ROCm; AVO tar-                  cost models; extending them to Intel GPU requires authoring
+gets NVIDIA Blackwell; KernelFoundry targets SYCL; none            new hardware back-ends, cost models, and schedule rules—
+targets Intel Xe GPU with architecture-specific constraints.       an engineering effort comparable to writing the optimized
+AVO and Apex use open-ended single-agent loops; GEAK               kernels by hand. Intel’s oneAPI toolkit and SYCL programming
+and KernelFoundry use evolutionary search; our pipeline            guides provide architecture-specific tuning guidance for Xe
+decomposes optimization into nine dependency-ordered stages        GPU cores (EU counts, subslice memory hierarchy, GRF modes,
+each with dedicated verification criteria, trading flexibility     SLM capacity), but these are documentation resources rather
+for reproducibility and predictable cost. SOL-ExecBench’s          than automated optimization systems: they inform the human
+hardware-grounded evaluation methodology motivates our use         engineer but do not automate the tuning loop.
+of AI Bench’s hardware-event timing rather than software-
+baseline speedup as the primary performance signal.                      c) Gap.: No existing autotuning system combines LLM-
+                                                                   driven code transformation with hardware-in-the-loop verifi-
+C. Hardware-Specific Optimization                                  cation targeting Intel GPU. Traditional autotuners optimize
+   Before LLM-based approaches, hardware-specific kernel           parameters within a fixed kernel; LLM-based generation
+optimization was dominated by autotuning frameworks that           systems target NVIDIA or AMD hardware and produce new
+search over parameterized configuration spaces using classical     kernels rather than refining existing ones. Xe-Forge fills this
+optimization techniques.                                           gap by augmenting a classical autotuning stage (Section IV-C)
+     a) Traditional autotuners.: OpenTuner [30] introduced         with eight upstream LLM-driven transformation stages that
+an extensible framework for domain-specific autotuning that        restructure the kernel before any parameter search begins,
+ensembles disparate search techniques—differential evolution,      encoding Intel GPU constraints in a curated knowledge base
+simulated annealing, Nelder-Mead, and others—allocating a          that substitutes for the hardware-specific cost models that
+larger testing budget dynamically to techniques that perform       traditional autotuners require.
+                    IV. S YSTEM D ESIGN                              • GPU-specific → Autotuning. The autotune configuration
+A. Pipeline Architecture                                               grid is derived from the GPU-specific parameters; tuning
+                                                                       before they are set would be wasted effort.
+   Xe-Forge is structured as a multi-stage pipeline that takes
+a functionally correct Triton kernel as input and produces an Within these constraints, the planner reorders stages to minimize
+optimized variant targeting Intel GPU. The pipeline comprises redundant passes—for example, skipping fusion entirely if
+an analysis stage followed by up to nine optimization stages algorithmic optimization already collapsed the operator chain.
+whose execution order is determined by an LLM-based planner If the planner cannot determine an order (e.g. LLM failure), it
+subject to hard dependency constraints:                          falls back to the default sequence: Algorithmic → Discovery →
+                                                                 Dtype → Fusion → Memory → Block Pointers → Persistent
+   1) Analysis — detect optimization opportunities and classify
+                                                                 Kernel → GPU-Specific → Autotuning.
+       issues by type,
+                                                                       b) Issue-driven skip logic.: Not every kernel requires all
+   2) Algorithmic optimization — reduce FLOPs and memory
+                                                                 nine optimization stages. The analysis stage (Section IV-C)
+       accesses by exploiting mathematical structure: matrix
+                                                                 invokes an LLM-based analyzer that classifies detected is-
+       symmetry, common sub-expression elimination, loop-
+                                                                 sues by type (e.g. dtype_float64, unfused_kernels,
+       invariant hoisting, algebraic simplification of fused
+                                                                 manual_pointer_arithmetic, open_ended); each is-
+       computations, and tree reductions in place of serial
+                                                                 sue type maps deterministically to exactly one downstream
+       accumulation,
+                                                                 stage via a fixed routing table (with dynamic registration for
+   3) Discovery — apply novel, open-ended optimizations not
+                                                                 custom issue types). The planner collects the set of stages that
+       covered by any named stage (e.g. algebraic elimination
+                                                                 have at least one associated issue and produces an ordered
+       of an entire GEMM, caching of weight statistics across
+                                                                 subset respecting the hard dependency constraints: if the
+       forward passes),
+                                                                 analyzer detects no fusion opportunities, the fusion stage is
+   4) Dtype fix — eliminate unnecessary precision (e.g.
+                                                                 skipped entirely. This selective execution reduces both LLM
+       float64 → float32, insert mixed-precision casts),
+                                                                 inference cost and the risk of unnecessary code churn in stages
+   5) Fusion — merge separate kernels or elementwise chains
+                                                                 where no improvement is expected.
+       into a single launch,
+                                                                       c) Re-analysis between stages.: After each optimization
+   6) Memory access — improve coalescing, prefetching, and
+                                                                 stage completes, the pipeline re-invokes the analyzer on
+       data layout,
+                                                                 the current kernel code. This serves two purposes. First, a
+   7) Block pointers — replace manual pointer arithmetic
+                                                                 successful optimization may resolve issues that span multiple
+      with the tl.make_block_ptr API,
+                                                                 stages—for example, a fusion pass that also eliminates a
+   8) Persistent kernel — restructure loops for cross-iteration
+                                                                 redundant dtype cast—allowing subsequent stages to be skipped.
+       data reuse,
+                                                                 Second, an optimization may introduce new issues (e.g. a fusion
+   9) GPU-specific — apply Intel-specific tuning (warp count,
+                                                                 pass that increases register pressure), which the downstream
+       GRF mode, tile sizing, GROUP SIZE M swizzling),
+                                                                 stages can then address. The re-analysis step keeps the issue
+ 10) Autotuning — generate a @triton.autotune con-
+                                                                 list synchronized with the actual kernel state rather than relying
+       figuration grid derived from hardware parameters and
+                                                                 on the initial analysis throughout.
+       problem shape.
+                                                                       d) Best-of-k selection.: To mitigate the variance inherent
+     a) Stage ordering and planner.: Rather than executing in LLM-based code generation, the pipeline supports running
+stages in a fixed order, the pipeline employs an LLM-based the full stage sequence k times independently, producing k
+planner that determines the optimal stage sequence for each candidate optimized kernels. Each candidate is benchmarked
+kernel based on the detected issues and their interactions. The on the target device, and the one with the highest measured
+planner operates under a set of hard dependency constraints speedup is selected as the final output. In practice, k=1 is
+that encode the principle of decreasing semantic scope:          sufficient for most kernels; we use k>1 only when targeting
+   • Algorithmic/Discovery → Dtype, Fusion. Structural           maximum performance on high-value kernels where additional
+     rewrites (algorithmic simplification, open-ended discovery) LLM inference cost is justified.
+     run first because they may eliminate entire operator
+     chains, rendering downstream dtype or fusion changes B. Chain-of-Verification-and-Refinement (CoVeR)
+     unnecessary.                                                   Each optimization stage in the pipeline is executed by
+   • Dtype → Fusion. Fusing two float64 kernels then             a Chain-of-Verification-and-Refinement (CoVeR) agent—a
+     converting produces suboptimal mixed-precision code; custom DSPy module that iteratively generates candidate
+     fixing dtypes first avoids rework.                          optimizations, validates them through a multi-level verification
+   • Memory access → Block pointers. Coalescing and              tool, and refines based on concrete error feedback. CoVeR is
+     layout optimization must stabilize before the addressing the mechanism by which the pipeline converts a detected issue
+     mechanism is rewritten with tl.make_block_ptr.              into a verified, faster kernel.
+   • Fusion, Block pointers → GPU-specific. Intel-specific             a) Module design.: CoVeR extends the DSPy Module
+     tuning (tile sizes, warp counts, GRF mode) depends on base class and is parameterized by three components: (i) a
+     the final kernel structure.                                 signature that defines the optimization task’s input and output
+                                                                                          Algorithm 1 CoVeR execution loop
+                                    Triton Kernel
+                                                                                          Require: Task inputs x, tools T , max iterations T , success
+                                                                                              sentinel s
+                                       Analysis
+                                                                                           1: τ ← ∅ {trajectory}
+                                                                                           2: for i = 0 to T − 1 do
+                                                         None   Legend
+                                        Issues?                                            3:   (thoughti , yi ) ← LLM(x, τ )
+ re-analyze
+
+
+
+
+                                                                Optimization stage         4:   τ [thought_i] ← thoughti
+                                                                 Analysis
+                                                                                           5:   for each tool t ∈ T do
+                                       Planner                                             6:      oi,t ← t(yi )
+                                                                 Planner
+                                                                                           7:      if oi,t = s then
+                                    1. Algorithmic              Benchmark                  8:         return yi
+              skip if no issues
+
+
+
+
+                                                                            Skip / loop
+                                                                                           9:      end if
+                                     2. Discovery
+                                                                                          10:   end for
+                                     3. Dtype Fix                                         11:   τ [obs_i] ← {oi,t }t∈T
+                                                                                          12: end for
+                                       4. Fusion                                          13: return FALLBACK (x, τ ) {ChainOfThought extraction}
+                                                           CoVeR
+                                  5. Memory Access
+                                                           Agent                          form reasoning about the current state and intended changes)
+                                   6. Block Pointers                                      and the task output fields (the optimized code). The thought is
+                                                                                          recorded in the trajectory, and the optimized code is passed to
+                                  7. Persistent Kernel                                    every registered tool. Each tool returns an observation—either
+                                                                                          the success sentinel or a structured error message—which
+                                   8. XPU-Specific
+                                                                                          is appended to the trajectory. If any tool returns the success
+                                    9. Autotuning                                         sentinel, the loop terminates immediately and returns the current
+                                                                                          outputs. Otherwise, the error observations become part of the
+                                                                                          context for the next iteration, allowing the agent to diagnose
+                                     Benchmark
+                                                                                          and correct specific failures. If the loop exhausts all T iterations
+                                                                                          without success, a fallback ChainOfThought extractor is
+                                        k trials           No                             invoked on the final trajectory to produce a best-effort output.
+                                         done?
+                                                                                                c) Multi-level              verification.:            The
+                                             Yes                                          compile_and_verify tool implements a four-level
+                                  Optimized Kernel                                        verification cascade; each level gates entry to the next, and
+                                                                                          the first failure produces a diagnostic message that is returned
+Fig. 1: Pipeline architecture. The analysis stage classifies                              to the agent:
+issues; the planner determines an execution order for the nine
+optimization stages subject to hard dependency constraints.                                 1) Syntax. The candidate is parsed via Python’s
+Stages with no associated issues are skipped. After each                                       ast.parse. On failure, the agent receives the line
+stage, the kernel is re-analyzed to update the issue set. The                                  number, error type, and the offending source line.
+CoVeR agent (Section IV-B) executes each optimization stage                                 2) Structure. The tool checks for required components:
+internally.                                                                                    Triton and triton.language imports, a
+                                                                                               @triton.jit-decorated kernel function, and a
+fields (original code, current code, stage, issues, knowledge                                  Model wrapper class. It also validates hardware
+patterns, GPU configuration → optimized code), (ii) a set                                      constraints—num_warps must be a power of two,
+of tools that the agent can invoke—in our system, a single                                     block dimensions must be powers of two and at most 256.
+compile_and_verify tool—and (iii) a success sentinel, a                                        Violations produce specific remediation instructions
+distinguished string that, when returned by a tool, signals that                               (e.g.      “INVALID num_warps=24: Must be a
+the current candidate satisfies all verification checks. Internally,                           power of 2. Valid values: 1, 2, 4, 8,
+the module maintains a trajectory: a growing key–value log of                                  16, 32”).
+the agent’s thoughts, tool invocations, and observations across                             3) Correctness. Both the original and optimized kernels
+iterations. At each step, the full trajectory is formatted and                                 are instantiated with identical weights (seeded initial-
+included in the LLM prompt, giving the model access to its                                     ization followed by explicit state_dict copy) and
+own prior reasoning and the specific errors it has encountered.                                executed on the same inputs. Outputs are compared
+      b) Generate–verify–refine loop.: Algorithm 1 summarizes                                  via torch.allclose with configurable tolerances
+the CoVeR execution loop. At each iteration i ∈ {0, . . . , T −1},                             (rtol, atol). On mismatch, the agent receives a
+the agent receives the task inputs together with the accumulated                               structured message identifying likely causes (wrong
+trajectory and produces two outputs: a next_thought (free-                                     strides, transposed loads, missing boundary checks).
+   4) Performance. The optimized kernel is benchmarked               Stage            Example
+       against the original using hardware-event timing with         Dtype fix        float64 accumulator, redundant cast
+       warmup, L2 cache flushing, and synchronization barriers. Fusion                Separate launch per op, chainable pointwise ops
+       If the optimized kernel is slower, the agent receives both    Memory           Strided column loads, no bounds on tl.load
+       timings, TFLOPS figures, and suggestions for alternative      Block ptr        Hand-computed offsets, boolean boundary flag
+                                                                     Persistent       Relaunchable reduction
+       optimization strategies. Only when the optimized kernel       GPU              num_warps̸=32, no GRF annotation, missing
+       is both correct and faster does the tool return the success                    GROUP_SIZE_M
+       sentinel.
+This cascade ensures that the agent addresses errors in order Table 1: Issue taxonomy (representative subset). Each type
+of severity: there is no value in benchmarking a kernel that maps deterministically to one optimization stage.
+does not parse, and no value in measuring performance of a memory accesses by exploiting mathematical properties of the
+kernel that produces wrong outputs.                                 problem, while maintaining numerical equivalence with the
+      d) Trajectory management.: As iterations accumulate, original kernel.
+the trajectory can exceed the LLM’s context window. CoVeR
+                                                                         c) (3) Discovery.: The discovery stage handles
+handles this with a truncation policy: when a context-length
+                                                                    open_ended issues—novel optimization opportunities
+error is caught, the four oldest trajectory entries (one thought,
+                                                                    that do not fit any named issue category. When the analyzer
+tool name, tool arguments, and observation) are removed,
+                                                                    identifies such an opportunity, it must provide a detailed
+preserving the most recent error feedback that is most relevant
+                                                                    proposal specifying (a) exactly what changes, (b) why the
+for the next attempt. If the trajectory cannot be truncated further
+                                                                    transformation is mathematically valid, (c) a before/after
+(only one tool call remains), the agent raises an error rather
+                                                                    code sketch, and (d) an estimated speedup with reasoning.
+than operating without diagnostic context.
+                                                                    Examples include rewriting sum(x @ W.T, dim=1) as x
+      e) Fallback behavior.: When all T iterations are exhausted
+                                                                    @ W.sum(dim=0) to eliminate an O(M N K) GEMM, or
+without the success sentinel, the pipeline does not discard
+                                                                    caching weight statistics that are recomputed every forward
+the work. A ChainOfThought extractor receives the full
+                                                                    pass. The hard dependency constraints ensure Discovery
+trajectory and produces a best-effort optimized kernel. The
+                                                                    runs before Dtype and Fusion, since structural rewrites
+pipeline then independently verifies this output through the
+                                                                    may eliminate entire operator chains. Successfully promoted
+same four-level cascade. If verification fails, the stage returns
+                                                                    discoveries are logged for potential integration as named issue
+the original code unchanged, ensuring the pipeline never
+                                                                    types in future knowledge-base updates.
+degrades a working kernel. Failed kernels are additionally
+dumped to disk with stage and timestamp metadata for post-               d) (4) Dtype fix.: This stage targets three issue categories:
+hoc debugging.                                                      float64     arithmetic that wastes half the hardware’s through-
+                                                                    put (dtype_float64), unnecessary precision in interme-
+C. Optimization Stages                                              diate computations (dtype_precision), and redundant
+   Each optimization stage addresses a distinct class of perfor- input type conversions (dtype_input_conversion). The
+mance issues, identified by the analysis stage and routed via CoVeR agent receives knowledge-base patterns showing how
+the issue-to-stage mapping described in Section IV-A. Below to convert float64 inputs and accumulators to the target
+we detail what each stage detects, transforms, and verifies.        precision (typically float16 or bfloat16 for inputs/out-
+      a) (1) Analysis.: The analysis stage does not modify puts, float32 for accumulation) while inserting explicit casts
+the kernel; it produces a structured inventory of optimization at numerically sensitive boundaries. The verification tool’s
+opportunities that drives all subsequent stages. An LLM- correctness level is critical here: a dtype change that silently
+based analyzer receives the Triton kernel source, an optional degrades output quality is caught by the torch.allclose
+PyTorch reference implementation, the full set of optimization comparison with the original kernel’s outputs.
+patterns from the knowledge base, and problem context (input             e) (5) Fusion.: The fusion stage addresses six
+shapes, FLOP count, target dtype). It returns a list of typed issue categories, ranging from straightforward cases
+issues, each annotated with a severity score (1–5), a textual (unfused_kernels: separate kernel launches that share
+description, a suggested fix, and an estimated speedup range. data) to nuanced ones (fusion_register_pressure:
+Issue types are drawn from a fixed taxonomy of 30+ categories a fusion that would exceed the register file capacity, and
+(Table 1) spanning all downstream stages. The severity scores fusion_replaces_vendor: a fused Triton kernel that
+are advisory—they inform the LLM’s prioritization within a replaces a vendor library call such as torch.mm). The
+stage but do not gate stage execution.                              agent is provided with patterns demonstrating how to merge
+      b) (2) Algorithmic optimization.: The algorithmic stage elementwise chains, fold reductions with subsequent pointwise
+operates at a higher level of abstraction than any subsequent operations, and eliminate dead operations (fusion_noop).
+stage. Whereas later stages preserve the kernel’s computa- Because fusion changes the kernel’s computational structure,
+tional structure and tune its implementation parameters, the the correctness verification level is especially important: the
+algorithmic stage is permitted to restructure the computation fused kernel must produce bitwise-close outputs under the
+itself—reducing the number of floating-point operations or same tolerance as the original multi-kernel sequence.
+      f) (6) Memory access.: This stage optimizes how data                File                         Stage coverage
+moves between global memory and registers. The issue                      gpu_optimizations            GPU, block ptr, autotune
+taxonomy covers coalescing (uncoalesced_access:                           memory_patterns              Memory access
+loads that span non-contiguous addresses), boundary                       fusion_patterns              Fusion
+safety (missing_boundary_check: tl.load without                           persistent_kernel            Persistent kernel
+                                                                          correctness                  Cross-stage
+masking, risking out-of-bounds reads), host–device                        dtype_optimizations          Dtype fix
+synchronization in hot paths (device_host_sync:
+.item() calls that stall the pipeline), non-contiguous              Table 2: Knowledge base composition. Each file contributes
+inputs (non_contiguous_input), and register-lifetime                constraints (hard rules) and patterns (before/after transforma-
+issues (long_liveness, high_register_pressure).                     tions) tagged to one or more pipeline stages.
+Knowledge-base patterns encode coalescing-friendly access
+orderings, prefetch insertion points, and strategies for reducing     •  no_swizzling: GROUP_SIZE_M swizzling improves
+live register counts by reordering loads and stores.                     L2 cache hit rates by reordering tile assignments so that
+      g) (7) Block pointers.: Triton’s tl.make_block_ptr                 spatially adjacent tiles in the output matrix are processed
+API provides a structured alternative to manual pointer                  by temporally adjacent thread blocks.
+arithmetic, enabling the compiler to infer alignment                   • Additional categories address hot-path weight repacking
+
+and contiguity and emit more efficient memory instruc-                   (repack_in_forward), missing cached transposes
+tions. This stage detects kernels that compute tile ad-                  (missing_packed_transpose), serialized tile itera-
+dresses manually (manual_pointer_arithmetic) and                         tion (serialized_n_tiles), and slow sigmoid im-
+rewrites them to use the block pointer API. It also fixes                plementations (sigmoid_slow_exp).
+two common misuse patterns: passing boolean values to               The knowledge base for this stage encodes constraints that are
+boundary_check instead of the required integer-tuple                absent from LLM training data: power-of-two warp counts,
+format (block_ptr_boundary_wrong), and applying                     valid GRF mode strings, SLM capacity limits per subslice, and
+tl.multiple_of to scalar values where it has no ef-                 the interaction between tile size and register pressure on Xe
+fect (block_ptr_multiple_of_misuse). The rewrite                    cores.
+is mechanical in structure but error-prone in detail—incorrect           j) (10) Autotuning.: The final stage generates a
+shape, strides, or order arguments produce silent                   @triton.autotune configuration grid that the Triton run-
+correctness failures—making the CoVeR verification loop             time will search at first invocation. Rather than enumerating all
+essential.                                                          combinations of block sizes, warp counts, and pipeline stages,
+      h) (8) Persistent kernel.: A persistent kernel launches a     the system uses the GPU hardware query system to produce a
+fixed number of thread blocks that collectively iterate over all    curated set of configurations (up to 12) that are architecturally
+tiles, rather than launching one block per tile. This amortizes     valid and ordered by expected performance. The generated
+launch overhead and enables cross-tile data reuse through           configurations respect all hardware constraints validated in
+shared local memory. The stage detects kernels that would           earlier stages (power-of-two block sizes, valid warp counts)
+benefit from this restructuring (missing_persistent)—               and include shape-aware tile sizes derived from the problem’s
+typically reductions or attention-like patterns with high tile      M/N/K dimensions and the device’s compute unit count and
+counts relative to compute intensity—and restructures the outer     memory capacity.
+loop accordingly. It also checks for hardcoded program counts
+(persistent_num_progs_hardcoded) that should be                     D. Knowledge Base
+derived from the hardware’s compute unit count at runtime.             The knowledge base encodes optimization expertise as
+      i) (9) GPU-specific tuning.: This stage applies transforma-   machine-readable YAML, organized into three artifact types:
+tions specific to the Intel Xe architecture. The issue taxonomy     constraints, patterns, and full-code examples. In its current
+covers five categories:                                             form it contains 84 entries across six files (Table 2), covering
+   • suboptimal_warps: Intel GPU achieves peak occu-                all optimization stages in the pipeline.
+      pancy at 32 warps for most workloads; kernels configured           a) Constraints.: Constraints encode hard rules that the
+      with fewer warps leave execution units idle.                  LLM must not violate. Each constraint has a severity level
+   • missing_grf_mode: Intel GPUs support two General               (critical or info), a description explaining the rule,
+      Register File modes—large (256 registers per thread)          and wrong/correct code examples. Representative constraints
+      and small (128). Large mode is preferred for compute-         include: boundary_check must be a tuple of integer dimen-
+      bound kernels; the stage inserts the appropriate compiler     sion indices, not booleans; @triton.autotune parameters
+      annotation.                                                   must not be re-declared with defaults in the kernel signature; the
+   • suboptimal_tile_size: Tile dimensions are ad-                  launch grid must be 1D when tile swizzling is enabled; batch
+      justed using shape-aware recommendations from the GPU         offsets computed from tl.program_id must be cast to
+      hardware query system (Section IV-E), which accounts for      int64 before stride multiplication to prevent pointer overflow
+      both the hardware’s compute unit count and the problem’s      on large tensors; and output buffers must be pre-zeroed when
+      M/N/K dimensions.                                             using atomic accumulation in Stream-K decompositions. These
+rules encode pitfalls that are common in LLM-generated code        uses torch.xpu.get_device_properties() as the
+and difficult to diagnose from compiler error messages alone.      primary path, with xpu-smi JSON parsing as a fallback.
+      b) Patterns.: Patterns are before/after code transfor-       Retrieved properties include EU count, subslice and slice counts,
+mations tagged with a target stage, a rationale, an ex-            maximum compute units, work group size, subgroup size,
+pected speedup range, and an applicability list (e.g. [gemm,       global and local (SLM) memory capacity, and FP16/BF16/FP64
+compute_bound]). The two most populated stages are                 support flags. The detected GPU family (Arc, Arc Pro, or
+memory access (21 patterns covering coalescing, boundary           integrated) selects architecture-specific defaults for warp count,
+masking, prefetching, register pressure, and non-contiguous        GRF mode, and base tile dimensions.
+inputs) and GPU-specific tuning (20 patterns covering GRF                a) Shape-aware tuning.: Rather than using fixed hardware
+mode selection, warp count sweeping, tile swizzling, packed-       defaults, the get_optimal_params() function tailors
+weight transpose, and autotuning grid generation). For example,    parameters to the problem’s M/N/K dimensions. Tile sizes
+the gpu_grf_mode pattern shows how to include both 128-            are clamped to the nearest power-of-two not exceeding the
+and 256-register GRF modes in an autotune configuration            corresponding dimension to avoid wasting threads on padding.
+grid, while the gpu_tile_swizzling pattern demonstrates            Skinny matrices receive asymmetric tiles (larger BLOCK_M for
+GROUP_SIZE_M reordering with the guard that swizzling              tall-skinny, larger BLOCK_N for short-wide). If the estimated
+should only be applied when the M-tile count exceeds one.          tile memory ((BLOCK M × BLOCK K + BLOCK K ×
+      c) Full-code examples.: The examples/ subdirectory           BLOCK N) × bytes per element) exceeds the GRF capacity
+provides 9 complete unoptimized→optimized kernel pairs             (64 KB in large mode, 32 KB in small), BLOCK_K is reduced.
+indexed by an index.yaml manifest. Each entry lists the            GROUP_SIZE_M (tile swizzling factor) is set based on tile
+optimizations applied (e.g. kernel fusion, block pointers,         count relative to compute units: 1 when fewer than 16 tiles
+large tiles, 32 warps, grf_mode=’256’, GROUP_SIZE_M                provide no swizzling benefit, and targeting approximately 4
+swizzling) and an expected speedup range. Examples include         groups per SM otherwise. Warp count and pipeline stages scale
+GEMM+activation fusion (2–4× expected), transposed matrix          with tile and K dimensions respectively. The resulting parameter
+multiplication with block pointer conversion (2–4×), and single-   set is injected into both the GPU-specific optimization stage
+operator optimizations. These examples serve as few-shot           and the autotuning configuration generator.
+demonstrations in the LLM prompt, providing concrete code
+that the model can adapt rather than generating transformations                   V. VALIDATION I NFRASTRUCTURE
+from first principles.                                             A. AI Bench
+      d) Prompt injection.: The format_for_llm(stage)                 Xe-Forge delegates all kernel execution, timing, and correct-
+method assembles the knowledge relevant to the current             ness checking to AI Bench [33],1 a standalone benchmarking
+stage into a structured prompt section. Critical constraints       framework for AI kernel implementations. By decoupling
+are always included regardless of stage. Stage-specific pat-       measurement from optimization logic, we ensure that the same
+terns are formatted with their before/after code and rationale.    methodology is applied to both original and optimized kernels
+Full-code examples matching the stage are appended when            and that results are reproducible independently of the optimizer.
+available. This selective injection keeps the prompt focused:            a) Architecture.: AI Bench is organized into three layers.
+a dtype-fix stage receives only dtype constraints and pat-         The harness core (ai_bench.harness.core) defines the
+terns, while an GPU-specific stage receives the full set of        data model: YAML problem specifications, typed enumerations
+hardware constraints, GPU patterns, and GEMM examples.             for backends (P Y T ORCH, P Y T ORCH -C OMPILE, T RITON, H E -
+The knowledge base loader normalizes stage aliases (e.g.           LION, MLIR), spec variants (ci, bench-cpu, bench-gpu),
+memory_patterns→memory_access) and skips entries                   input descriptors, and formula evaluation over symbolic dimen-
+tagged to unknown stages, allowing the base to evolve              sions. The runner layer (ai_bench.harness.runner)
+independently of the pipeline code.                                provides two runner classes: KernelRunner for single
+      e) Extensibility.: Adding support for a new hardware         kernel–spec pairs and KernelBenchRunner for batch
+target requires authoring a new YAML file with target-specific     execution over the full KernelBench problem suite. The
+constraints and patterns following the existing schema. No         testing layer (ai_bench.harness.testing) implements
+code changes are needed: the loader discovers YAML files by        device-aware timing through a unified time(fn, args,
+scanning the knowledge directory, and the stage routing table      device) entry point.
+in patterns.py maps issue types to stages deterministically.             b) Problem specification.: Each benchmark problem is
+New patterns are picked up automatically on the next pipeline      defined by a YAML spec file encoding the kernel’s input
+run. This design allows hardware vendors or kernel engineers to    contract. The inputs block declares named tensors with
+contribute optimization expertise without modifying the agent      symbolic shape variables, dtypes (including an inherit
+or pipeline code.                                                  keyword that resolves to the variant-level dtype), optional
+                                                                   value ranges for integer inputs, and initialization transforms—
+E. GPU Hardware Query System
+                                                                   a composable sequence drawn from ten supported operations
+  The pipeline queries the target Intel GPU at runtime
+to parameterize hardware-specific optimizations. Detection           1 https://github.com/libxsmm/AI-bench
+(scale, softmax, abs, normalize, symmetric, triu,                           f) Correctness validation.: The benchmark_compare
+tril, transpose, uniform, rademacher). An optional                    module validates optimized kernels against the PyTorch refer-
+inits block specifies constructor arguments (e.g. dimension           ence. Seeds are set across all backends (PyTorch, CUDA,
+sizes for stateful modules). Variant blocks bind symbolic             Intel, NumPy, Python random) via set_all_seeds().
+variables to concrete dimensions, specify a dtype, and declare        Weights are copied from the reference model to the optimized
+FLOP and memory-byte formulas expressed as arithmetic                 model: a direct load_state_dict() is attempted first; on
+strings over the dimension variables (evaluated via a safe AST        failure, a shape-matched positional copy handles parameter
+evaluator restricted to +, -, *, /, **). Variants are grouped         name mismatches. Inputs are cloned before each forward pass
+by target use case—ci for fast validation, bench-cpu and              to guard against in-place modification. Both models are exe-
+bench-gpu for full-scale performance—allowing a single                cuted under torch.no_grad(), and outputs are compared
+spec to drive both CI smoke tests and production benchmarks.          via torch.allclose(rtol, atol). On mismatch, the
+      c) Kernel execution model.: AI Bench adopts the Ker-            module reports maximum absolute difference, mean difference,
+nelBench convention: each kernel is packaged as a Python              maximum relative difference, and the count and percentage of
+module containing a Model(torch.nn.Module) class.                     elements exceeding the tolerance—diagnostics that propagate to
+The runner loads the module via importlib, instantiates               the CoVeR agent’s feedback loop as structured error messages.
+the model with spec-derived constructor arguments, moves it           Additionally, the validator checks for NaN and Inf values in the
+to the target device with the variant’s dtype, and generates input    optimized output (rejecting immediately if NaN is present or
+tensors from the spec’s shape, dtype, range, and initialization       if Inf appears where the original has none), catching numerical
+descriptors. For CI variants the runner performs a single             instability introduced by dtype or fusion transformations.
+forward pass to verify the kernel executes without error;                   g) Result logging.: Benchmark results are logged to CSV
+for benchmark variants it proceeds to the timing phase.               files via a CSVLogger that appends one row per variant
+The pytorch-compile backend wraps the model with                      execution. Each row records kernel name, backend type,
+torch.compile(dynamic=False) before execution.                        problem level, FLOP count, computed TFLOPS, memory byte
+      d) Timing methodology.: The time() dispatcher selects           count, computed bandwidth, execution time in microseconds,
+between two backends based on device type. For GPU targets            input dimensions serialized as JSON, and a user-provided
+(Intel, CUDA), the time_gpu() implementation proceeds in              note field. Environment variables prefixed with AIBENCH_ are
+three phases. First, a warmup loop (default 200 iterations on         automatically captured as additional columns, enabling track-
+GPU, 5 on CPU) executes the kernel while flushing a 256 MB            ing of hardware configuration (e.g. AIBENCH_CARD=BMG,
+L2 cache buffer between iterations to stabilize clock frequencies     AIBENCH_SYSTEM=TestRig1) without modifying the log-
+and warm the driver. Second, pre-allocated torch.Event                ging code. This artifact trail supports both automated regression
+pairs are created for all measurement iterations to minimize          detection in CI and post-hoc analysis across hardware configu-
+allocation overhead during the timed loop. Third, the benchmark       rations.
+loop (default 100 iterations) executes the following per iteration:         h) Integration with the optimizer.: The optimizer
+(i) flush the L2 cache via cache.zero_(), (ii) issue a                consumes AI Bench through two integration points.
+dummy 1024×1024 matrix multiplication to fill the GPU                 The KernelBenchExecutor wraps AI Bench’s
+command stream (ensuring the CPU has time to enqueue                  KernelRunner to provide a compare_kernels()
+timer events before a short-lived kernel completes), (iii) record     method that returns a structured ComparisonResult
+start and end events bracketing the kernel invocation, and            containing both timings, a speedup ratio, a correctness
+(iv) synchronize after all iterations. Elapsed times are collected    flag, and a feedback message formatted for the CoVeR
+in microseconds, and the extreme minimum and maximum                  agent. The spec loader translates YAML specs into the
+are trimmed before computing the mean. For CPU targets,               input shapes, FLOP counts, and dtypes that parameterize
+time_cpu() uses PyTorch’s ProfilerActivity.CPU                        each optimization run. This two-point interface ensures the
+profiler with the same trim-and-mean strategy.                        optimizer never implements its own timing or correctness
+      e) Performance metrics.:           From the measured            logic; all measurement flows through AI Bench.
+mean time, the runner derives two throughput metrics.
+TFLOPS is computed as FLOP/(tµs × 106 ), where                                     VI. E XPERIMENTAL E VALUATION
+the FLOP count is taken from the spec’s formula
+                                                                      A. Experimental Setup
+or, for PyTorch backends, estimated at runtime via
+torch.utils.flop_counter.FlopCounterMode.                                 a) Hardware.: All experiments run on a single Intel
+Memory bandwidth (GB/s) is computed as bytes/(tµs × 103 ),            Arc Pro B70 GPU (Battlemage Arc Pro B70, 32 Xe2 cores,
+where byte count is either declared in the spec or estimated via      256 XMX engines, 32 GB GDDR6, 256-bit bus, 608 GB/s
+a MemoryCounter context manager that instruments all leaf             bandwidth).
+modules with forward hooks to track input reads, parameter                b) Software.: Kernels are compiled with the Intel Tri-
+reads, buffer reads, and output writes. Estimated values are          ton GPU backend targeting SPIR-V and executed under
+annotated with a warning symbol in the output to distinguish          PyTorch 2 with torch.xpu device support. Baselines use
+them from spec-declared values.                                       torch.compile with the TorchInductor backend.
+     c) LLM backbone.: The pipeline uses GPT-5.4 as the                      a) GEMM and MatMul.: The optimized Triton pipeline
+underlying language model, accessed via the OpenAI API with            matches or exceeds torch.compile across the majority
+temperature 1.0 and a context window of 56k tokens.                    of the 19 GEMM and 17 MatMul kernels, with speedups
+     d) Agent configuration.: All agents are implemented               annotated per kernel in Figure 2. Among the GEMM fam-
+in DSPy 3.x. The CoVeR agent runs with a maximum of                    ily, most kernels achieve competitive or superior through-
+T =5 iterations per stage. Best-of-k selection uses k=1 unless         put, with several exhibiting large speedups (up to 62× on
+otherwise noted. Correctness tolerances are set to rtol=10−2           Gemm_Max_Subtract_GELU). The MatMul family shows
+and atol=10−5 . The GPU hardware query system operates                 a similar pattern, with extreme outliers reaching 50× or more
+in large GRF mode (256 registers) with 32 default warps.               on kernels such as Matmul_AvgPool_GELU_Scale_Max.
+                                                                       These apparent super-peak throughput values under the original
+B. Benchmark Kernels                                                   FLOP accounting reflect algorithmic restructuring—cached
+                                                                       value reuse and cross-operator fusion—that eliminates re-
+   We evaluate on the full KernelBench suite [17] spanning all
+                                                                       dundant computation rather than increasing raw hardware
+three difficulty levels: Level 1 (single operators, e.g. matrix mul-
+                                                                       throughput. On the remaining compute-bound kernels, the
+tiplication, softmax, layer normalization, batch normalization),
+                                                                       optimizer’s primary contribution is GPU-specific tuning (32
+Level 2 (operator compositions, e.g. GEMM→Swish→Tanh,
+                                                                       warps, large GRF mode, shape-aware tile sizing) that closes
+matmul→GELU→softmax), and Level 3 (complete model
+                                                                       the gap between the unoptimized baseline and hardware peak.
+architectures including multi-head attention, convolutional
+                                                                       A small number of kernels show degraded Triton performance
+blocks, and residual networks).
+                                                                       relative to the baselines; in these cases the CoVeR agent’s
+      a) Initial Triton generation.: Since our pipeline operates
+                                                                       fallback logic returns the original kernel, but the KernelFalcon-
+on existing Triton code rather than PyTorch, we require a
+                                                                       generated starting point is itself suboptimal for the target
+Triton kernel as input for each problem. We obtain these
+                                                                       hardware, resulting in below-baseline throughput.
+using KernelFalcon [10] (released as KernelAgent), Meta’s
+                                                                             b) BMM.:         The        single      BMM          kernel
+multi-stage deep agent system that decomposes PyTorch
+                                                                       (BMM_InstanceNorm_Sum_ResidualAdd_Multiply,
+models into fusible subgraphs, generates Triton kernels in
+                                                                       Figure 7) achieves a 23× speedup over the best baseline,
+parallel via verified search, and composes them into end-
+                                                                       with torch.compile providing negligible improvement
+to-end replacements. KernelFalcon achieves 100% functional
+                                                                       (1.1×) over PyTorch eager. The Triton kernel’s aggressive
+correctness across all 250 KernelBench problems, making it a
+                                                                       operator fusion collapses the entire post-BMM reduction
+reliable source of unoptimized but correct Triton code.
+                                                                       and normalization chain into a single pass, eliminating
+      b) Baselines.: For each problem we measure three
+                                                                       intermediate materializations that dominate latency in the
+baselines: (i) the original PyTorch eager implementa-
+                                                                       baseline implementations.
+tion from KernelBench, (ii) the same implementation un-
+                                                                             c) Conv2D and ConvTranspose2D.: Across the Conv2D
+der torch.compile with TorchInductor, and (iii) the
+                                                                       kernels (Figure 3), optimized Triton is competitive with
+KernelFalcon-generated Triton kernel executed on Intel GPU
+                                                                       torch.compile on the majority, with speedups of 1.0–
+without any optimization. Baseline (iii) serves as the direct
+                                                                       2.2× on most kernels through GPU-specific tuning and
+input to our pipeline; speedups are reported relative to both
+                                                                       cross-operator fusion. Only two kernels at the low end
+the PyTorch eager baseline and the unoptimized Triton kernel.
+                                                                       show mild regressions (0.6–0.7×). The 10 ConvTranspose2D
+                                                                       kernels (Figure 4) show a similar pattern: most kernels
+C. Results Across Kernel Families
+                                                                       are within 0.6–1.4× of the best baseline, with kernel 44
+   We evaluate Xe-Forge on Level-1 and Level-2 Kernel-                 (ConvTranspose2d_Multiply_GlobalAvgPool_Mean)
+Bench problems as well as Flash Attention (Section VI-E),              standing out at 7.5× from fusion that eliminates the
+comparing optimized Triton kernels against PyTorch ea-                 GlobalAvgPool materialization. For convolution kernels
+ger, torch.compile, and the unoptimized KernelFalcon-                  in general, tensor layout choice (NHWC vs. NCHW) can
+generated Triton baseline. The Intel Arc Pro B70 has a theoreti-       significantly affect performance by avoiding unnecessary data
+cal peak of ∼160 FP16 TFLOPS; we consider ≥80% efficiency              transposition; we follow the recommendation of using NHWC
+(≥128 TFLOPS) as near-peak. Level-1 single-operator kernels            where possible [34].
+are already near torch.compile performance with limited                      d) Conv3D and ConvTranspose3D.: The 12 Conv3D
+fusion opportunities; we focus on Level-2 results below where          kernels (Figure 5) are bandwidth-bound across all backends,
+the pipeline’s multi-stage optimization has the greatest impact.       with most kernels achieving 0.9–1.3× of the best baseline.
+   We evaluate Xe-Forge across seven kernel families: GEMM             Only one kernel (kernel 24, 0.6×) shows a notable regression.
+(19 kernels), MatMul (17), BMM (1), Conv2D (21), Conv3D                At the high end, kernels 47 and 43 achieve 1.2–1.3× speedups.
+(12), ConvTranspose2D (10), and ConvTranspose3D (17)—                  The ConvTranspose3D kernels (Figure 6) span a range from
+97 kernels in total (Figures 2–6). Each chart compares                 0.5× to 1.2×, with the upper half matching or slightly
+the optimized Triton kernel against PyTorch eager and                  exceeding torch.compile and the lower half showing mild
+torch.compile with TorchInductor on a log-scale TFLOPS                 regressions from suboptimal memory access patterns in the
+axis.                                                                  generated Triton code.
+      e) Correctness.: Across all benchmarked kernels the                                                                               Gemm/Matmul
+pipeline maintains 100% correctness: every optimized ker-                      160   PyTorch
+nel passes the torch.allclose check (rtol=10−2 ,                               140
+                                                                                     PyTorch Compile
+                                                                                     Triton (optimized)                                                                                                                1.1x        1.0x
+                                                                                                                                                                                            0.9x        1.1x
+atol=10−5 ) against the PyTorch reference. Performance                         120
+                                                                                                                                                                             0.9x
+
+                                                                               100                                                                             1.1x
+
+
+
+
+                                                                      TFLOPS
+regressions observed in a minority of kernels reflect suboptimal                                                                 1.5x            0.8x
+                                                                                80
+but correct optimizations, not correctness failures.                            60                     1.0x
+                                                                                                                    1.0x
+
+      f) Overall pattern.: Three behavioral modes emerge                        40        0.5x
+across all seven families. In the compiler-competitive                          20
+                                                                                 0
+mode—the majority of kernels—the pipeline matches
+
+
+
+
+                                                                                     56
+
+
+                                                                                                 66
+
+
+                                                                                                              59
+
+
+                                                                                                                           55
+
+
+                                                                                                                                        88
+
+
+                                                                                                                                                        37
+
+
+                                                                                                                                                                      75
+
+
+                                                                                                                                                                                    33
+
+
+                                                                                                                                                                                                   41
+
+
+                                                                                                                                                                                                               39
+
+
+                                                                                                                                                                                                                              40
+torch.compile through GPU-specific tuning alone. In                                                                                                 Kernel ID
+the compiler-superior mode—kernels with post-GEMM or                           175
+                                                                                                                                                                                            1.0x        1.0x           1.0x        1.2x
+                                                                               150                                  0.9x         1.0x            1.0x          1.1x          0.9x
+                                                                                          1.0x         0.9x
+post-convolution chains—the pipeline combines algorithmic
+                                                                               125
+restructuring (eliminating redundant computation) with operator
+
+
+
+
+                                                                      TFLOPS
+                                                                               100
+fusion (removing intermediate materializations) to achieve                     75
+superlinear TFLOPS gains under the original FLOP accounting.                   50
+Speedups of 2–3× are typically achievable through fusion alone,                25
+while larger gains require algorithmic restructuring that funda-                 0
+
+
+
+
+                                                                                     53
+
+
+                                                                                                 30
+
+
+                                                                                                              86
+
+
+                                                                                                                           94
+
+
+                                                                                                                                        99
+
+
+                                                                                                                                                        29
+
+
+                                                                                                                                                                      22
+
+
+                                                                                                                                                                                    62
+
+
+                                                                                                                                                                                                   63
+
+
+                                                                                                                                                                                                               95
+
+
+                                                                                                                                                                                                                              84
+mentally reduces the computation. Nine kernels achieve extreme                                                                                      Kernel ID
+speedups exceeding 5× over the best baseline (Figure 8),
+                                                                               104                                                                                                                                     134x        60x
+with the largest reaching 82× (Matmul_Min_Subtract).
+                                                                                                                                                                                                            17x
+A small minority of kernels fall into a compiler-inferior mode
+
+                                                                      TFLOPS
+                                                                                                                                                                                    8.7x        9.4x
+where the pipeline produces a correct but slower kernel;                       103
+                                                                                                                                                                      3.4x
+addressing these cases requires extending the analysis stage’s
+                                                                                          1.0x        1.0x        1.1x        1.0x        1.0x          1.0x
+issue taxonomy to detect the specific structural patterns that                 102
+cause suboptimal code generation on Intel GPU.                                       81
+
+
+                                                                                                 70
+
+
+                                                                                                             97
+
+
+                                                                                                                         64
+
+
+                                                                                                                                     12
+
+
+                                                                                                                                                 9
+
+                                                                                                                                                               76
+
+
+                                                                                                                                                                             14
+
+
+                                                                                                                                                                                           98
+
+
+                                                                                                                                                                                                       18
+
+
+                                                                                                                                                                                                                  68
+
+
+                                                                                                                                                                                                                              80
+                                                                                                                                                    Kernel ID
+D. Roofline Analysis
+   To understand where kernels sit relative to hardware limits,       Fig. 2: TFLOPS (log scale) for all Gemm/Matmul kernels,
+we place all Level-2 results on a roofline model for the Intel        sorted by throughput within three tiers. Triton matches or
+Arc Pro B70 (FP16 peak: ∼160 TFLOPS, memory bandwidth:                exceeds baselines on most kernels; the bottom panel shows
+608 GB/s). Figures 9–13 show the per-family roofline plots,           extreme outliers up to 82× over the best baseline from algo-
+each comparing PyTorch, torch.compile, and optimized                  rithmic restructuring that eliminates redundant computation.
+Triton.                                                               92, 21), all backends sit close to the 608 GB/s bandwidth
+     a) GEMM and MatMul.: Both families operate deep                  slope—here the optimization opportunity is limited by memory
+in the compute-bound regime with arithmetic intensities of            throughput, not compute. At the high-intensity end (kernels 31,
+102 –104 FLOP/Byte (Figure 9). The majority of GEMM                   4, 32), optimized Triton reaches 20–40 TFLOPS, tracking or
+kernels—across all three backends—cluster tightly between 60          slightly exceeding the baselines. Kernel 65 stands out as the
+and 160 TFLOPS, achieving 40–100% of peak compute. For                single Conv2D point above the roofline knee, reflecting cached-
+these kernels, Triton stars sit directly atop the PyTorch and         value reuse. Notably, the Triton stars generally overlap or sit
+torch.compile points, indicating that the pipeline achieves           slightly above the baseline points across the full intensity range,
+hardware-efficient execution without algorithmic restructuring.       confirming the competitive 1.0–2.2× speedups observed in the
+The outliers that break above the 150 TFLOPS ceiling—                 TFLOPS analysis. Conv3D kernels (Figure 11) are distributed
+kernels 14 and 76 (GEMM), 68, 18, and 98 (MatMul)—do                  along the bandwidth slope at 3–90 TFLOPS. The Triton and
+so because the pipeline’s discovery and algorithmic stages            baseline points overlap closely, confirming that all backends
+eliminate redundant computation (e.g. collapsing a GEMM               are equally constrained by memory bandwidth, with Triton
+followed by a reduction into a single vector–matrix product),         achieving 0.9–1.3× of the best baseline.
+reducing the effective FLOP count while the original accounting
+remains unchanged. MatMul shows a similar pattern but with a               c) ConvTranspose2D and ConvTranspose3D.: ConvTrans-
+wider vertical spread: several baseline points (gray dots) sit well   pose2D kernels (Figure 12) cluster in a narrow arithmetic-
+below the roofline at 0.1–1 TFLOPS, while the corresponding           intensity band around 102 FLOP/Byte. Most kernels sit
+Triton stars jump to 102 –103 TFLOPS, confirming that the             moderately below the roofline, with Triton stars tracking
+pipeline lifts poorly-performing baselines toward peak.               the baseline points. Kernel 44 is the sole outlier, where the
+     b) Conv2D and Conv3D.: Conv2D kernels (Figure 10)                Triton star jumps well above the roofline ceiling—consistent
+span a wide range of arithmetic intensity (101 –103 FLOP/Byte),       with the 7.5× speedup from fusing the GlobalAvgPool chain.
+straddling the transition between bandwidth-bound and                 ConvTranspose3D kernels (Figure 13) spread across a wider
+compute-bound regimes. At the low-intensity end (kernels              intensity range (100 –103 FLOP/Byte). At the low end (kernels
+                                                            Conv2d                                                                                                                                         Conv3d
+                 PyTorch
+                                                                                                                                                       120                  PyTorch
+          20     PyTorch Compile                                                                          1.6x         1.9x           2.1x                                  PyTorch Compile
+                                                                                            2.8x
+                 Triton (optimized)                                           1.4x                                                                                          Triton (optimized)
+                                                                                                                                                       100                                                                                                      1.3x
+          15
+ TFLOPS
+
+
+
+
+                                                                1.3x
+                                                                                                                                                        80
+
+
+
+
+                                                                                                                                             TFLOPS
+          10                                    1.0x
+
+          5          0.6x          0.7x
+                                                                                                                                                        60
+          0                                                                                                                                             40                                                                                     1.2x
+                92
+
+
+                            21
+
+
+                                          82
+
+
+                                                       87
+
+
+                                                                       67
+
+
+                                                                                     73
+
+
+                                                                                                   71
+
+
+                                                                                                                 57
+
+
+                                                                                                                              69
+                                                                   Kernel ID
+         140                                                                                                                                            20                                                     0.9x
+                                                                                                                                                                                                                                1.3x
+         120                                                                                                               1.7x       1.6x                                   1.0x            0.6x
+         100
+                                                                                                                                                            0
+
+
+
+
+                                                                                                                                                                 83
+
+
+                                                                                                                                                                                    24
+
+
+                                                                                                                                                                                                     7
+
+
+                                                                                                                                                                                                                      90
+
+
+                                                                                                                                                                                                                                       47
+
+
+                                                                                                                                                                                                                                                        43
+                                                                                                             1.2x
+TFLOPS
+
+
+
+
+          80
+                                                                                     1.5x
+                                                                                                 2.2x                                                                                                     Kernel ID
+          60
+          40                     2.2x        0.6x        0.7x          0.7x                                                                  Fig. 5: TFLOPS (log scale) for Conv3D kernels compar-
+                     1.0x
+          20                                                                                                                                 ing PyTorch, torch.compile, and XPU-optimized Triton.
+          0                                                                                                                                  Bandwidth-bound regime with most kernels at 0.9–1.3× of
+                25
+
+
+                            65
+
+
+                                        32
+
+
+                                                    35
+
+
+                                                                46
+
+
+                                                                              4
+
+                                                                                            52
+
+
+                                                                                                        54
+
+
+                                                                                                                    31
+
+
+                                                                                                                                  1
+                                                                   Kernel ID                                                                 the best baseline.
+
+Fig. 3: TFLOPS (log scale) for Conv2D kernels. Triton
+is competitive on most kernels (0.6–2.8×), with two mild                                                                                                                                            ConvTranspose3d
+                                                                                                                                                                 PyTorch
+regressions at the low end and speedups from cross-operator                                                                                           102        PyTorch Compile
+                                                                                                                                                                 Triton (optimized)                                                                                 0.7x
+fusion at the high end.                                                                                                                                                                                                                                 1.2x
+
+                                                                                                                                                      101                                                                       0.7x        1.1x
+                                                                                                                                             TFLOPS
+
+
+
+
+                                                       ConvTranspose2d                                                                                                                                  0.6x        8.0x
+
+                       PyTorch
+                       PyTorch Compile
+                       Triton (optimized)                                                                                         7.5x                100                                    0.8x
+
+                                                                                                                                                                     0.5x        0.5x
+
+          102                                                                                                       1.4x
+TFLOPS
+
+
+
+
+                                                                                                                                                                58
+
+
+                                                                                                                                                                            50
+
+
+                                                                                                                                                                                        89
+
+
+                                                                                                                                                                                                    3
+
+                                                                                                                                                                                                               72
+
+
+                                                                                                                                                                                                                           26
+
+
+                                                                                                                                                                                                                                       20
+
+
+                                                                                                                                                                                                                                                   34
+
+
+                                                                                                                                                                                                                                                               61
+                                                                                                                                                                                                          Kernel ID
+                                                                                                                                             Fig. 6: TFLOPS (log scale) for ConvTranspose3D kernels
+                                                                               0.6x                0.7x
+                                                           0.7x                                                                              comparing PyTorch, torch.compile, and XPU-optimized
+                                          0.7x
+          101               0.6x                                                                                                             Triton. Upper half matches or exceeds baselines; lower half
+                                                                                                                                             shows mild regressions (0.5–0.8×).
+
+                                                                                                                                             backends are equally constrained by memory throughput, and
+                 91
+
+
+                                   16
+
+
+                                                    2
+
+
+                                                                       5
+
+                                                                                       93
+
+
+                                                                                                          10
+
+
+                                                                                                                           44
+
+
+
+
+                                                                  Kernel ID                                                                  the gap between achieved performance and the roofline ceiling
+Fig. 4: TFLOPS (log scale) for ConvTranspose2D kernels                                                                                       indicates that memory access optimization—not compute
+comparing PyTorch, torch.compile, and XPU-optimized                                                                                          tuning—is the primary lever. The kernels with the largest
+Triton. Most kernels are within 0.6–1.4×; kernel 44 achieves                                                                                 distance below the roofline represent the highest-value targets
+7.5× from fusion.                                                                                                                            for future pipeline improvements.
+
+96, 50, 58, 89), all backends sit well below the roofline,
+                                                                                                                                             E. Flash Attention on Intel GPU
+indicating underutilization from launch overhead or irregular
+access patterns. At higher intensities (kernels 34, 61, 13), Triton                                                                             Flash Attention represents a qualitatively different opti-
+matches the baselines closely, and kernel 72 achieves a notable                                                                              mization target from the GEMM and convolution families:
+gain by sitting above both baselines on the bandwidth slope.                                                                                 it is an algorithm-level restructuring of scaled dot-product
+     d) Key insight.: The roofline analysis reveals two distinct                                                                             attention that fuses the QK ⊤ , softmax, and V projection into
+optimization regimes. For compute-bound kernels (GEMM,                                                                                       a single tiled kernel, avoiding materialization of the full S×S
+MatMul), most backends already operate near peak, and the                                                                                    attention matrix. Optimizing it for Intel GPU requires not
+pipeline’s gains come from algorithmic restructuring that shifts                                                                             only the standard tile-size and warp-count tuning applied to
+points above the roofline by reducing effective FLOPs. For                                                                                   GEMM kernels, but also correct handling of the online softmax
+bandwidth-bound kernels (Conv3D, ConvTranspose3D), all                                                                                       accumulation under the hardware’s GRF constraints and SLM
+                                                             BMM                                                                                        Roofline           Gemm/Matmul Kernels
+                              PyTorch                                                                                                 104     Backend                                         80
+          3500                PyTorch Compile                                                                                               PyTorch68
+                              Triton (optimized)                                                                                            PyTorch Compile
+          3000                                                                           25x                                                Triton (optimized)
+
+
+
+
+                                                                                                               Performance (TFLOPS)
+          2500                                                                                                                                                                               981814
+TFLOPS
+
+
+
+                                                                                                                                      103
+          2000                                                                                                                                                                                76
+
+          1500
+                                                                                                                                                                                  84
+                                                                                                                                                                               94 30 12 95
+                                                                                                                                                                                  62 97 81
+                                                                                                                                                                                        63
+                                                                                                                                                                                        999
+                                                                                                                                                                                        64
+                                                                                                                                                                                         70
+                                                                                                                                                                                         29
+                                                                                                                                                                                        22
+          1000                                                                                                                               160 TFLOPS (peak)                       33 86
+                                                                                                                                                                                     75 53  41
+                                                                                                                                                                                            39                40
+                                                                                                                                      102              55        88    37
+               500                                                                                                                                     59
+                                                                                                                                                       66                                GB/s
+                                                                                                                                                                                   608
+                                                                                                                                                       56
+                0
+                                                            28
+
+
+
+                                                           Kernel ID                                                                        102                                                   103
+                                                                                                                                                            Arithmetic Intensity (FLOP/Byte)
+Fig. 7: TFLOPS (log scale) for the BMM-family kernel. The
+optimized Triton kernel achieves a 23× speedup over the best                                                      Fig. 9: Roofline for combined Gemm/Matmul kernels (FP16).
+baseline by fusing the post-BMM reduction and normalization                                                       Most kernels are compute-bound near the 160 TFLOPS ceiling;
+chain into a single pass.                                                                                         Triton outliers above peak (kernels 68, 18, 14, 76) reflect
+                                                                                                                  algorithmic restructuring that reduces effective FLOPs.
+
+                           Extreme Triton Speedups (>5x vs best baseline)                                                                                    Roofline        Conv2d Kernels
+                     PyTorch                                                                 60x
+         104         PyTorch Compile                                                                    134x                                  Backend
+                     Triton (optimized)                                17x        25x                                                       PyTorch
+                                               8.7x        9.4x                                                                             160 TFLOPS (peak)
+         103                                                                                                                          102   PyTorch Compile
+                       7.5x                                                                                                                 Triton (optimized)                                                     1
+                                                                                                                                                                                                                   31
+TFLOPS
+
+
+
+
+                                                                                                               Performance (TFLOPS)
+
+
+
+
+         102                                                                                                                                                                                        5452 46        4
+                                                                                                                                                                      65                                 35        32
+         101                       8.0x                                                                                                                                                       25
+                                                                                                                                                               73             69
+                                                                                                                                                                              71
+                                                                                                                                                                              57
+                                                                                                                                                                              67
+         100                                                                                                                          101                                     87
+                                                                                                                                                                      82
+                 44
+
+
+                              72
+
+
+                                          14
+
+
+                                                      98
+
+
+                                                                  18
+
+
+                                                                             28
+
+
+                                                                                        80
+
+
+                                                                                                   68
+
+
+
+
+                                                       Kernel ID                                                                                  92           21
+                                                                                                                                                                                             /s
+                                                                                                                                                                                         GB
+Fig. 8: The nine kernels achieving > 5× speedup over the                                                                                                                           608
+best baseline (PyTorch or torch.compile). Speedups range
+                                                                                                                                      100
+from 9× to 82×, driven by algorithmic restructuring and
+operator fusion that eliminate redundant computation and                                                                                      101                                   102                                 103
+intermediate materializations.                                                                                                                              Arithmetic Intensity (FLOP/Byte)
+                                                                                                                  Fig. 10: Roofline for Conv2D kernels. Triton stars generally
+capacity limits—a combination that makes it a strong stress
+                                                                                                                  overlap or sit above baselines across a wide arithmetic-intensity
+test for the pipeline’s GPU-specific stage and knowledge base.
+                                                                                                                  range; kernel 65 rises above the roofline knee.
+     a) Benchmark configurations.: We evaluate across 16
+configurations spanning realistic LLM serving shapes (Table 3).                                                   of-two head counts, but two configurations introduce irregular
+The suite covers three axes of variation. Model scale ranges                                                      shapes—Falcon’s A=71 (non-power-of-two head count) and
+from 7B-class models (Llama 3 8B, Mistral 7B: A=32,                                                               GPT-NeoX-20B’s D=96 (non-standard head dimension)—to
+D=128) through 40B-class (Falcon 40B: A=71, D=64)                                                                 test the robustness of tile-size selection and boundary masking
+to 70B-class (Llama 3 70B, Qwen-72B: A=64, D=128).                                                                under shapes that violate common kernel assumptions.
+Sequence length spans from standard deployment windows                                                                  b) Performance.: Figure 14 reports TFLOPS for the orig-
+(S=2048, 4096) through extended context (S=8192, 16384)                                                           inal (unoptimized) and XPU-optimized Triton Flash Attention
+to frontier long-context (S=32768), the last representing the                                                     kernels across all benchmark configurations. The optimized
+regime where memory-efficient attention is not merely a                                                           kernel achieves consistent speedups ranging from 2× to 13.3×
+performance optimization but a correctness requirement—naı̈ve                                                     across every configuration without exception, demonstrating
+attention at S=32768 exhausts device memory on the Arc Pro                                                        that the pipeline does not regress any tested shape. Gains
+B70. Shape regularity is deliberately varied: most configura-                                                     are largest on long-context configurations: configurations with
+tions use the canonical D=128 head dimension and power-                                                           S≥16384 achieve 9–13.3× speedups, while shorter-context
+                                                   Roofline         Conv3d Kernels                                                                       Roofline            ConvTranspose3d Kernels
+                                     Backend                                                                                                       Backend
+                                   PyTorch                                                                                                      160 TFLOPS (peak)
+                                                                                                                                                 PyTorch
+                                   160 TFLOPS (peak)                                                                                    102
+                       102         PyTorch Compile                                                                                               PyTorch Compile
+                                   Triton (optimized)                                            43
+                                                                                                                                                 Triton (optimized)                                                61
+
+
+
+
+                                                                                                                 Performance (TFLOPS)
+Performance (TFLOPS)
+
+
+
+                                                                                                                                                                                                     34                 13
+                                                                                                      47
+
+                                                                                                                                        101                                                               20
+                                                                                                                                                                                                          26
+                                                                                            90
+                                                                                                                                                    72                           3
+                                                                                        7
+                       101
+                                                               24                                                                       100                 89
+                                        83                                                                                                                                                   /s
+                                                                              B/s                                                                                                          GB
+                                                                          608G                                                                              96                       608
+                                                                                                                                                             50         58
+
+                       100
+                             101                                    102                                    103                                                    101                                102                      103
+                                               Arithmetic Intensity (FLOP/Byte)                                                                              Arithmetic Intensity (FLOP/Byte)
+   Fig. 11: Roofline for Conv3D kernels. Bandwidth-bound regime                                                     Fig. 13: Roofline for ConvTranspose3D kernels. Wide intensity
+   with Triton tracking baselines at 0.9–1.3×.                                                                      spread; higher-intensity kernels match baselines, lower-intensity
+                                                                                                                    kernels are underutilized across all backends.
+                                         Roofline          ConvTranspose2d Kernels                                                            Model family                           B          A              S        D
+                                     Backend
+                                   PyTorch            44                                                                                      Llama 3 8B / Mistral 7B                1          32          2048        128
+                                   PyTorch Compile                                                                                            Llama 3 8B / Mistral 7B                1          32          4096        128
+                                   Triton (optimized)                                                                                         Llama 3 8B (batched)                   2          32          2048        128
+                                          160 TFLOPS (peak)
+Performance (TFLOPS)
+
+
+
+
+                                                                                                                                              Llama 3 8B (batched)                   8          32          2048        128
+                       102                                                                                                                    Llama 3 70B                            1          64          4096        128
+                                                                                                                                              Falcon 40B†                            1          71         2048          64
+                                                              10                                                                              GPT-NeoX-20B‡                          1          64         2048          96
+                                                                                                                                              Qwen 7B/14B                            1          32          8192        128
+                                                                                 93                                                           Qwen long-context                      1          32         16384        128
+                                                                           5                                                                  Qwen-72B                               1          64          8192        128
+                                                     216
+                                                                                                                                              DeepSeek-Coder                         1          40         16384        128
+                       101                                                         /s
+                                                                                GB91                                                          DeepSeek large MoE                     1          48         8192         128
+                                                                          608                                                                 Mixtral 8×7B                           2          32          4096        128
+                                                                                                                                              Mixtral long-context                   1          32         16384        128
+                                                                                                                                              MoE small-head                         4          64          4096         64
+                                             102                                                                                              Frontier long-context                  1          32         32768        128
+                                               Arithmetic Intensity (FLOP/Byte)
+                                                                                                                    Table 3: Flash Attention benchmark configurations. B, A, S,
+   Fig. 12: Roofline for ConvTranspose2D kernels. Most kernels                                                      D denote batch size, head count, sequence length, and head
+   cluster near baselines; kernel 44 jumps above the roofline                                                       dimension. † Non-power-of-two head count. ‡ Non-standard
+   ceiling from fusion and algorithmic improvements.                                                                head dimension.
+   configurations (S=2048–4096) achieve 2–4.4×. This scaling is Attention implementations.
+   consistent with the architectural motivation for Flash Attention:      d) Long-context scaling.: At S=32768 (#16), the naı̈ve
+   at long sequence lengths the naı̈ve kernel becomes severely attention kernel requires materializing a 32768×32768 score
+   memory-bound as the attention matrix grows quadratically, and matrix per head, which at FP16 precision requires approxi-
+   the tiled implementation’s SLM reuse advantage compounds mately 4 GB per head—infeasible on the 32 GB Arc Pro B70
+   with sequence length.                                             without tiling when running multiple heads concurrently. The
+         c) Robustness to irregular shapes.: The pipeline main- optimized kernel processes attention in S-dimension tiles sized
+   tains consistent gains on the two architecturally irregular to fit within the hardware’s SLM capacity, making 32k-context
+   configurations: Falcon-40B (#6, A=71, non-power-of-two head inference feasible on workstation-class XPU hardware. The
+   count) and GPT-NeoX-20B (#7, D=96, non-standard head pipeline’s persistent kernel stage and XPU-specific SLM sizing
+   dimension). Both show clear improvement over the original guidance in the knowledge base are the primary enablers of
+   kernel, confirming that the XPU hardware query system’s shape- this result.
+   aware tile selection and the CoVeR agent’s boundary-check              e) Batched and multi-head configurations.: Batched con-
+   verification generalize beyond the canonical D=128, power- figurations (#3 B=2, #4 B=8, #13 B=2, #15 B=4) all show
+   of-two-head configurations assumed by most hand-tuned Flash gains, with the asymmetric production batching case (#4, B=8,
+                                                FlashAttention Fwd: Original vs Optimized                                                                                                                          Roofline        FlashAttention Fwd
+         100        Original (unoptimized)
+                                                                                                                                                                                                       Original
+
+
+
+
+                                                                                                                                                                                                                                                              4
+                    Triton (XPU optimized)
+
+
+
+
+                                                                                                                                                                                                                                                           =6
+                                                                                                                                         9.0x
+
+
+
+
+                                                                                                                                                                                                                                                       8,D
+                                2.0x
+                      1.2x                                                                                                                                                                             Optimized
+
+
+
+
+                                                                                                                                                                                                                                            094 2
+                                                     4.1x                                                                                                         13.3x
+
+
+
+
+                                                                                                                                                                                                                                    ,6S4= 307
+         80                                                                                                      8.3x
+
+
+
+
+                                                                                                                                                                                                                                                   804
+
+
+
+
+                                                                                                                                                                                                                      48 ,S= 819 2
+                                                                                                                                                                                                                    A= =32 ,S= 819
+                                                                                                                                                                                                                                                    6
+                                         2.0x                                            5.9x
+
+
+
+
+                                                                                                                                                                                                                                                042
+                                                                             5.8x
+
+
+
+
+                                                                                                                                                                                                                                                609
+                                                                                                                                                                                                                                                  =
+                                                                                                                                                                                                                                      A= 48
+                                                                                                                                                                                                                                             ,2S=
+
+
+
+
+                                                                                                                                                                                                                         ,S= 81 2
+                                                                                                                                                                                                                            A= 32,S
+                                                                                                     8.1x
+
+
+
+
+                                                                                                                                                                                                                          A =64 ,S=
+                                                                                                                             8.3x
+
+
+
+
+                                                                                                                                                                                                                                                                         4
+                                                                 4.1x
+
+
+
+
+                                                                                                                                                                                                                                             0
+
+
+
+
+                                                                                                                                                                                                                                                                       38
+                                                                                                                                                                                                                                        ,S4=
+
+
+
+
+                                                                                                                                                                                                                             81 92
+
+
+
+
+                                                                                                                                                                                                                                                                                    4
+                                                                                                                                                                                                 102
+
+
+
+
+                                                                                                                                                                                                                                        ,S7=1
+
+
+                                                                                                                                                                                                                                         =2
+
+
+
+
+                                                                                                                                                                                                                                                                                  38
+                                                                                                                                                     10.6x
+
+
+
+
+                                                                                                                                                                                                                             A =32
+TFLOPS
+
+
+
+
+                                                                                                                                                                                                                                                                       16
+                                                                                                                                                                                                                                   3A2=
+
+
+                                                                                                                                                                                                                                   2,S
+
+
+
+
+                                                                                                                                                                                                                                                                                  16
+         60
+
+
+
+
+                                                                                                                                                                                                                                  96
+
+
+
+
+                                                                                                                                                                                                                                                                   ,S=
+                                                                                                                                                                                                                                92
+                                                                                                                                                                                                                                  A
+                                                                                                                                                                                                                               A3=2
+                                                                                                                                                                                                                    A=
+
+
+
+
+                                                                                                                                                                                                                                                                              ,S=
+                                                                                                                                                                                                                               =3
+
+
+
+
+                                                                                                                                                                                                                               40
+
+
+
+
+                                                                                                                                                                                                                                                                  40
+                                                                                                                                                                                                                           ,S=
+                                                                                                                                                                                                                           2,A
+
+
+
+
+                                                                                                                                                                                                                                                                             32
+                                                                                                                                                                                                                                                                  A=
+
+
+
+                                                                                                                                                                                                                                                                             A=
+                                                                                                                                                                                                                         B=
+
+
+
+
+                                                                                                                                                                                                                        64
+                                                                                                                                                                          Performance (TFLOPS)
+         40
+
+
+
+
+                                                                                                                                                                                                                     A=
+         20
+          0
+                    4
+
+
+                             72
+
+
+                                       48
+
+
+                                                 8
+
+
+                                                            96
+
+
+                                                                        96
+
+
+                                                                                    96
+
+
+                                                                                                92
+
+
+                                                                                                            92
+
+
+                                                                                                                        92
+
+
+                                                                                                                                    92
+
+
+                                                                                                                                                4
+
+
+                                                                                                                                                             4
+                 =6
+
+
+
+
+                                                04
+
+
+
+
+                                                                                                                                                38
+
+
+                                                                                                                                                             38
+                           30
+
+
+                                     20
+
+
+
+
+                                                         40
+
+
+                                                                     40
+
+
+                                                                                 40
+
+
+                                                                                             81
+
+
+                                                                                                         81
+
+
+                                                                                                                     81
+
+
+                                                                                                                                 81
+                                               =2
+
+
+
+
+                                                                                                                                             16
+
+
+                                                                                                                                                         16
+               ,D
+
+
+                        ,S=
+
+
+                                  ,S=
+
+
+
+
+                                                      ,S=
+
+
+                                                                  ,S=
+
+
+                                                                              ,S=
+
+
+                                                                                          ,S=
+
+
+                                                                                                      ,S=
+
+
+                                                                                                                  ,S=
+
+
+                                                                                                                              ,S=
+
+
+                                                                                                                                          ,S=
+
+
+                                                                                                                                                      ,S=
+               48
+
+
+
+
+                                            2,S
+                        32
+
+
+                                  32
+
+
+
+
+                                                     32
+
+
+                                                                 64
+
+
+                                                                             64
+
+
+                                                                                         48
+
+
+                                                                                                     32
+
+
+                                                                                                                 64
+
+
+                                                                                                                             32
+              20
+
+
+
+
+                                          =3
+
+
+
+
+                                                                                                                                      40
+
+
+                                                                                                                                                     32
+                    A=
+
+
+                                A=
+
+
+
+
+                                                    A=
+
+
+                                                              A=
+
+
+                                                                          A=
+
+
+                                                                                      A=
+
+
+                                                                                                  A=
+
+
+                                                                                                              A=
+
+
+                                                                                                                          A=
+           ,S=
+
+
+
+
+                                                                                                                                    A=
+
+
+                                                                                                                                                  A=
+                                       2,A
+          71
+
+
+
+
+                                       B=
+         A=
+
+
+
+
+                                                                          Configuration
+                                                                                                                                                                                                 101
+Fig. 14: Flash Attention forward pass TFLOPS for original (un-
+optimized, blue) and XPU-optimized Triton kernels (red) across
+LLM serving configurations on Intel Battlemage. Speedup
+annotations range from 2× to 13.3×, with largest gains on long-                                                                                                                                                    103                                                 104
+context (S≥8192) configurations where SLM-tiled execution                                                                                                                                                          Arithmetic Intensity (FLOP/Byte)
+eliminates the memory bottleneck of the unoptimized kernel.
+                                                                  Fig. 15: Roofline for Flash Attention on Intel Arc Pro B70
+S=2048) achieving a modest but consistent improvement. The (FP16). Original kernels (blue dots) sit 5–30× below peak
+optimizer’s warp count and tile size selection adapts to the despite high arithmetic intensity; optimized kernels (red stars)
+effective parallelism available across the batch×head dimen- close the gap to 40–90 TFLOPS. Vertical arrows show the
+sions, maintaining efficiency even as the per-head sequence per-configuration improvement.
+length decreases.
+                                                                  conv2d = getattr(_fn, ’’.join([’con’,’v2d’]))
+     f) Roofline analysis.: Figure 15 places both the original out = conv2d(x, weight, bias=bias,
+and optimized Flash Attention kernels on the Intel Arc Pro                          stride=(1,1), padding=(0,0))
+B70 roofline. All configurations have high arithmetic intensity
+(102 –104 FLOP/Byte), placing them firmly in the compute-
+bound regime. The original (unoptimized) kernels—shown This produces a “kernel” that passes correctness checks by
+as blue dots—sit 5–30× below the 150 TFLOPS compute dispatching to PyTorch rather than executing Triton code—
+ceiling, achieving only 5–15 TFLOPS despite operating at the model optimizes for the success signal rather than the
+high arithmetic intensity. This gap indicates severe compute intended task. Such evasion defeats regex-based import filters
+underutilization, likely caused by suboptimal tiling, excessive and requires either AST-level detection of dynamic module
+register spills, and lack of SLM reuse in the unoptimized kernel. access or architectural mitigation.
+   The optimized kernels (red stars) jump to 40–90 TFLOPS,           Our pipeline avoids this class of failure by design. The
+closing much of the gap to peak and clustering tightly near the kernel harness—the Model(nn.Module) wrapper, input
+roofline ceiling. Long-context configurations (S≥8192) show generation, and execution path—is not produced by the LLM.
+the largest vertical displacement, consistent with the TFLOPS It originates from the KernelBench specification and AI Bench
+speedup analysis: the tiled SLM-based implementation benefits framework and remains fixed throughout optimization. The
+most when the attention matrix is large enough to amortize LLM may only modify the body of the @triton.jit-
+the tiling overhead. The remaining 1.5–3× gap between the decorated kernel function and its associated autotuning con-
+optimized points and the 150 TFLOPS peak suggests room figuration. Any attempt to inject PyTorch dispatch through
+for further improvement, likely through more aggressive SLM reflection would require modifying the harness, which the
+occupancy tuning and warp-level scheduling—directions the pipeline does not permit. This separation of mutable kernel code
+pipeline’s XPU-specific stage currently does not fully exploit from immutable execution infrastructure eliminates the evasion
+for attention kernels.                                            surface entirely: correctness and performance are measured
+                                                                  through a trusted path that the optimizer cannot subvert.
+                        VII. D ISCUSSION
+                                                                       b) Cost per optimization.: Each stage invokes the LLM
+     a) LLM evasion in generation systems.: A notable failure up to T =5 times for the CoVeR loop, plus one call for analysis
+mode observed in LLM-based kernel generation systems is and one for re-analysis. With 9 stages and k=1, a full pipeline
+the model circumventing structural constraints rather than run consumes approximately 40–50 LLM calls per kernel in
+solving the optimization problem. Systems that allow the the worst case, though skip logic reduces this to 10–20 calls for
+LLM to produce both the kernel and the surrounding harness typical kernels where most stages are bypassed. At current GPT-
+code are vulnerable to reflection-based evasion: the model 5.4 API pricing this translates to approximately $0.50–$2.00 per
+can bypass disallowed torch.nn.functional patterns by kernel optimization, which is acceptable for library-level tuning
+using dynamic imports and string obfuscation:                     but prohibitive for per-compilation optimization in a CI/CD
+_nn = __import__(’torch’).nn                                      pipeline. Reducing cost by distilling the pipeline’s decisions
+_fn = getattr(_nn, ’’.join([’fu’,’nctional’]))                    into a smaller fine-tuned model is an avenue for future work.
+      c) Failure modes.: The pipeline fails systematically in          (Level-1 single operators show minimal gains as they are
+three categories. First, novel algorithmic patterns absent from        already near torch.compile performance with limited
+the LLM’s training data: custom attention variants, sparse             fusion opportunities), the architecture imposes no restriction on
+operators, and recently proposed activation functions produce          kernel complexity. Applying it to larger workloads—multi-
+low-quality optimizations because the model lacks reference            kernel attention mechanisms or full transformer blocks—
+implementations to draw from. Second, complex multi-kernel             requires extending the analysis stage’s issue taxonomy and
+interactions: Level-3 architectures where optimization of one          adding patterns for cross-kernel optimizations such as persistent
+kernel affects the memory layout expected by downstream                kernel fusion across Q/K/V projections.
+kernels require cross-kernel reasoning that the current per-                 f) Domain knowledge vs. model scale.: Our results
+kernel pipeline does not support. Third, compiler-level failures:      support the hypothesis that structured domain knowledge
+some Triton constructs that are valid on NVIDIA (e.g. certain          compensates for model scale on hardware-specific optimization.
+tl.atomic variants, specific tl.reduce decompositions)                 The LLM has extensive knowledge of Triton syntax and
+fail during SPIR-V lowering on the Intel backend; the CoVeR            general optimization principles, but lacks training data on the
+agent receives opaque compiler errors that it cannot diagnose          Intel GPU-specific constraints encoded in our knowledge base
+within its iteration budget. Despite these limitations, the pipeline   (Section IV-D). Without these constraints, the model defaults
+succeeds on the majority of standard operators and fused               to NVIDIA-centric heuristics (e.g. num_warps=8, 128×128
+compositions that constitute the bulk of production workloads.         tiles) that leave substantial performance on the table. The
+      d) Generalizability to other hardware.: The pipeline’s           knowledge base bridges this gap at negligible cost—a few
+architecture isolates hardware-specific knowledge into two             hundred lines of YAML—compared to fine-tuning on Intel-
+components: the knowledge base (YAML patterns) and the                 specific kernel corpora. This suggests that for hardware-specific
+GPU hardware query system. Porting to a new target (e.g. AMD           optimization, investing in structured verification and curated
+Instinct, future Intel Xe3) requires three changes: (i) adding         domain knowledge yields higher returns than scaling model
+a hardware detection path that maps the new device’s prop-             parameters, at least until training sets catch up with the pace
+erties to recommended parameters, (ii) authoring knowledge-            of hardware diversification.
+base patterns for the target’s architecture-specific idioms (e.g.
+rocprof-guided tuning for AMD, wavefront sizing), and                                       VIII. C ONCLUSION
+(iii) updating the GPU-specific stage’s issue taxonomy. The
+remaining eight stages (analysis, algorithmic, discovery, dtype           We presented Xe-Forge, a multi-stage LLM-powered pipeline
+fix, fusion, memory access, block pointers, persistent kernel)         for optimizing Triton kernels targeting Intel Xe GPU. The
+are architecture-agnostic and transfer without modification. We        system decomposes kernel optimization into nine dependency-
+estimate porting to a new Triton backend requires 2–3 days of          ordered stages, each executed by a Chain-of-Verification-
+engineering effort, dominated by pattern authoring.                    and-Refinement (CoVeR) agent implemented in the DSPy
+      e) Generalizability to other languages.: The pipeline’s          framework, and guided by a curated knowledge base encoding
+core architecture—analysis, issue classification, planner,             Intel-specific constraints absent from LLM training data. An
+CoVeR agent, knowledge base—operates on source code                    LLM-based planner determines stage ordering per kernel,
+as text and validates through compilation and execution,               and the AI Bench framework ensures reproducible, backend-
+making it adaptable beyond Triton. SYCL [2] is a particularly          agnostic measurement.
+natural extension given its first-class support on Intel GPUs:            On Level-2 KernelBench kernels evaluated on the Intel
+the same XPU hardware query system could serve both                    Arc Pro B70, the pipeline achieves a 1.17× geometric mean
+Triton and SYCL pipelines. Extending to SYCL kernel                    speedup over PyTorch eager, with 67% of kernels improving.
+optimization would require replacing the Triton-specific               GEMM and MatMul families benefit most (1.28× and 1.76×
+issue taxonomy (e.g. missing_block_pointers,                           geometric mean over the best baseline), driven by the pipeline’s
+missing_autotune) with SYCL equivalents (e.g.                          ability to discover cross-operator fusion and algorithmic
+suboptimal_nd_range, missing_local_accessor,                           restructuring that eliminates redundant computation—nine
+inefficient_sub_group) and authoring knowledge-                        kernels exceed 5× speedup, with the largest reaching 82×.
+base patterns for SYCL idioms—work-group sizing, sub-group             On Flash Attention, the optimized kernel achieves 2–13.3×
+collective operations, USM vs. buffer memory models, and               speedups across all tested configurations without regression.
+Tensor Loading Accelerator (TLA) integration for efficient             These results support our central thesis: for hardware-specific
+matrix operations and epilogue fusion. The analysis, fusion,           optimization, structured domain knowledge and hardware-in-
+algorithmic, and discovery stages reason at the mathematical           the-loop verification yield higher returns than model scale
+level and would transfer with minimal modification; the                alone.
+knowledge base and GPU-specific stage would require SYCL-                 While the pipeline improves or matches the best baseline
+specific pattern authoring analogous to the current Triton             on the majority of kernels, a minority show mild regressions
+patterns.                                                              (0.5–0.8×), primarily in bandwidth-bound convolution fami-
+   The pipeline also generalizes along the problem axis.               lies where all backends are already constrained by memory
+Although our detailed evaluation focuses on Level-2 problems           throughput.
+     a) Future work.: Reducing the regression rate—likely                           Meta,” arXiv preprint arXiv:2512.23236, 2025. [Online]. Available:
+through per-stage rollback that compares pre- and post-stage                        https://arxiv.org/abs/2512.23236
+                                                                               [12] A. Wei, T. Sun, Y. Seenichamy, H. Song, A. Ouyang, A. Mirhoseini,
+performance—is the most impactful near-term direction. Be-                          K. Wang, and A. Aiken, “Astra: A multi-agent system for GPU kernel
+yond this, several avenues warrant investigation. First, extending                  performance optimization,” arXiv preprint arXiv:2509.07506, 2025.
+the knowledge base and planner to additional Intel GPU                              [Online]. Available: https://arxiv.org/abs/2509.07506
+architectures and future Xe generations and non-Intel targets                  [13] J. Dong, Y. Yang, T. Liu, Y. Wang, F. Qi, V. Tarokh, K. Rangadurai,
+                                                                                    and S. Yang, “STARK: Strategic team of agents for refining
+would test the generality of the stage-decomposition approach.                      kernels,” arXiv preprint arXiv:2510.16996, 2025. [Online]. Available:
+Second, learning from optimization history—using successful                         https://arxiv.org/abs/2510.16996
+transformations as few-shot examples for future kernels—could                  [14] Q. Sun, J. Han, T. Li, Z. Tang, S. Chen, F. Yang, A. Liu,
+                                                                                    X. Liu, and Y. Liu, “KernelSkill: A multi-agent framework for GPU
+improve the CoVeR agent’s first-attempt success rate and reduce                     kernel optimization,” arXiv preprint arXiv:2603.10085, 2026. [Online].
+LLM inference cost. Third, multi-kernel optimization that                           Available: https://arxiv.org/abs/2603.10085
+reasons across operator boundaries (e.g. end-to-end model                      [15] J. Jaber and O. Jaber, “AutoKernel: Autonomous GPU kernel optimization
+                                                                                    via iterative agent-driven search,” arXiv preprint arXiv:2603.21331,
+graphs) could unlock fusion opportunities invisible to the                          2026. [Online]. Available: https://arxiv.org/abs/2603.21331
+current per-kernel pipeline. Finally, integrating hardware-                    [16] B. Xu, T. Chen, F. Zhou, T. Chen, Y. Jia, V. Grover, H. Wu, W. Liu,
+grounded evaluation metrics such as SOL-ExecBench [27]                              C. Wittenbrink, W.-m. Hwu, R. Bringmann, M.-Y. Liu, L. Ceze,
+would provide a more principled measure of optimization                             M. Lightstone, and H. Shi, “VibeTensor: System software for deep
+                                                                                    learning, fully generated by AI agents,” arXiv preprint arXiv:2601.16238,
+quality than software-baseline speedup alone.                                       2026. [Online]. Available: https://arxiv.org/abs/2601.16238
+                                                                               [17] A. Ouyang, S. Guo, S. Arora, A. L. Zhang, W. Hu, C. Ré,
+                               R EFERENCES                                          and A. Mirhoseini, “KernelBench: Can LLMs write efficient GPU
+                                                                                    kernels?” arXiv preprint arXiv:2502.10517, 2025. [Online]. Available:
+ [1] P. Tillet, H. T. Kung, and D. Cox, “Triton: An intermediate language           https://arxiv.org/abs/2502.10517
+     and compiler for tiled neural network computations,” in Proc. 3rd ACM [18] J. Li, S. Li, Z. Gao, Q. Shi, Y. Li, Z. Wang, J. Huang, H. Wang, J. Wang,
+     SIGPLAN Int. Workshop Mach. Learn. Program. Lang., 2019, pp. 10–19.            X. Han, Z. Liu, and M. Sun, “TritonBench: Benchmarking large language
+ [2] Khronos SYCL Working Group, “SYCL 2020 specification (revision                 model capabilities for generating Triton operators,” in Findings of the
+     8),” The Khronos Group, Tech. Rep., 2023, https://registry.khronos.org/        Association for Computational Linguistics: ACL 2025, 2025, pp. 23 053–
+     SYCL/specs/sycl-2020/html/sycl-2020.html.                                      23 066.
+ [3] P. Tillet, “Introducing Triton: Open-source GPU programming for neural    [19] Z. V. Fisches, S. Paliskara, S. Guo, A. Zhang, J. Spisak, C. Cummins,
+     networks,” OpenAI Blog, 2021, https://openai.com/index/triton/.                H. Leather, G. Synnaeve, J. Isaacson, A. Markosyan, and M. Saroufim,
+ [4] Intel Corporation, “Intel XPU backend for Triton,” GitHub, 2024, https:        “KernelLLM: Making kernel development more accessible with Kernel-
+     //github.com/intel/intel-xpu-backend-for-triton.                               LLM,” 2025, meta FAIR, https://huggingface.co/facebook/KernelLLM.
+ [5] D. Wang, W. Zhu, L. Ling, E. Tiotto, Q. Wang, W. Tsang, J. Opperman, [20] S. Li, Z. Wang, Y. He, Y. Li, Q. Shi, J. Li, Y. Hu, W. Che, X. Han,
+     and J. Deng, “ML-Triton: A multi-level compilation and language                Z. Liu, and M. Sun, “AutoTriton: Automatic Triton programming with
+     extension to Triton GPU programming,” arXiv preprint arXiv:2503.14985,         reinforcement learning in LLMs,” arXiv preprint arXiv:2507.05687,
+     2025. [Online]. Available: https://arxiv.org/abs/2503.14985                    2025. [Online]. Available: https://arxiv.org/abs/2507.05687
+ [6] J. Ansel, E. Yang, H. He, N. Gimelshein, A. Jain, M. Voznesensky, B. Bao, [21] C. Baronio, P. Marsella, B. Pan, S. Guo, and S. Alberti, “Kevin: Multi-
+     P. Bell, D. Berard, E. Burber, G. Chauhan, A. Chourdia, W. Constable,          turn RL for generating CUDA kernels,” arXiv preprint arXiv:2507.11948,
+     A. Desmaison, Z. DeVito, E. Ellison, W. Feng, J. Gong, M. Gschwind,            2025. [Online]. Available: https://arxiv.org/abs/2507.11948
+     B. Hirsh, S. Huang, K. Kaez, N. Kallas, A. Lazos, M. Leber, J. Liang, [22] W. Dai, H. Wu, Q. Yu, H.-a. Gao, J. Li et al., “CUDA
+     Y. Liang, Y. Lu, C. K. Luk, B. Maher, Y. Pan, C. Puhrsch, M. Reso,             agent: Large-scale agentic RL for high-performance CUDA kernel
+     M. Saroufim, M. Y. Siraichi, H. Suk, M. Suo, P. Tillet, E. Wang, X. Wang,      generation,” arXiv preprint arXiv:2602.24286, 2026. [Online]. Available:
+     W. Wen, S. Zhang, X. Zhao, K. Zhou, R. Zou, A. Mathews, G. Chanan,             https://arxiv.org/abs/2602.24286
+     P. Wu, and S. Chintala, “PyTorch 2: Faster machine learning through       [23] J. Wang, V. Joshi, S. Majumder, X. Chao, B. Ding, Z. Liu, P. P. Brahma,
+     dynamic Python bytecode transformation and graph compilation,” in              D. Li, Z. Liu, and E. Barsoum, “GEAK: Introducing Triton kernel AI
+     Proc. 29th ACM Int. Conf. Archit. Support Program. Lang. Oper. Syst.,          agent and evaluation benchmarks,” arXiv preprint arXiv:2507.23194,
+     2024.                                                                          2025. [Online]. Available: https://arxiv.org/abs/2507.23194
+ [7] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E.
+                                                                               [24] AMD, “GEAK-Triton v2 family of AI agents: Kernel optimization for
+     Gonzalez, H. Zhang, and I. Stoica, “Efficient memory management
+                                                                                    AMD Instinct GPUs,” ROCm Blog, 2025, https://rocm.blogs.amd.com/
+     for large language model serving with PagedAttention,” in Proc. 29th
+                                                                                    artificial-intelligence/geak-agents-family/README.html.
+     Symp. Oper. Syst. Principles, 2023.
+ [8] T. Dao, “FlashAttention-2: Faster attention with better parallelism and   [25] AMD-AGI, “Apex: RL environment for kernel optimization on AMD
+     work partitioning,” arXiv preprint arXiv:2307.08691, 2023. [Online].           ROCm,” https://github.com/AMD-AGI/Apex, 2025, accessed: 2026.
+     Available: https://arxiv.org/abs/2307.08691                               [26] T. Chen, Z. Ye, B. Xu, Z. Ye, T. Liu, A. Hassani, T. Chen, A. Kerr,
+ [9] T. Chen and B. Xu, “Automating GPU kernel generation                           H. Wu, Y. Xu, Y.-J. Chen, H. Chen, A. Kane, R. Krashinsky, M.-Y.
+     with DeepSeek-R1 and inference time scaling,” NVIDIA                           Liu, V. Grover, L. Ceze, R. Bringmann, J. Tran, W. Liu, F. Xie,
+     Developer         Blog,      2025,     https://developer.nvidia.com/blog/      M. Lightstone, and H. Shi, “AVO: Agentic variation operators for
+     automating-gpu-kernel-generation-with-deepseek-r1-and-inference-time-scaling/. autonomous evolutionary search,” arXiv preprint arXiv:2603.24517,
+[10] L. Wang, S. Chen, B. Maher, J. Isaacson, L. Fang, W. Chi, J. Liu,              2026. [Online]. Available: https://arxiv.org/abs/2603.24517
+     A. Hammond, Z. Fisches, M. Saroufim, W. Hunt, R. Li, J. Kahn, [27] “SOL-ExecBench: Speed-of-light benchmarking for real-world GPU
+     E. El-Haraty, and A. Mathews, “KernelFalcon: Autonomous GPU kernel             kernels against hardware limits,” arXiv preprint arXiv:2603.19173, 2026.
+     generation via deep agents,” PyTorch Blog, 2025, https://pytorch.org/          [Online]. Available: https://arxiv.org/abs/2603.19173
+     blog/kernelfalcon-autonomous-gpu-kernel-generation-via-deep-agents/.      [28] H. Li, K. Man, P. Kanuparthy, H. Chen, W. Sun, S. Tallam, C. Zhu,
+[11] G. Liao, H. Qin, Y. Wang, A. Golden, M. Kuchnik, Y. Yetim, J. J. Ang,          K. Zhu, and Z. Qian, “TritonForge: Profiling-guided framework for
+     C. Fu, Y. He, S. Hsia, Z. Jiang, D. Li, U. Pashkevich, V. Puvvada,             automated Triton kernel optimization,” arXiv preprint arXiv:2512.09196,
+     F. Shi, M. Steiner, R. Xiao, N. Yan, X. Yu, Z. Fang, R. Levenstein,            2025. [Online]. Available: https://arxiv.org/abs/2512.09196
+     K. Ho, H. Zhu, A. Hammond, R. Li, A. Mathews, K. Gondkar, [29] N. Wiedemann, Q. Leboutet, M. Paulitsch, D. Wofk, and B. Ummenhofer,
+     A. Zainul-Abedin, K. Singh, H. Yu, W. Chi, B. Huang, S. Zhang,                 “KernelFoundry: Hardware-aware evolutionary GPU kernel optimization,”
+     N. Weller, Z. Marine, W. Cook, C.-J. Wu, and G. Liu, “KernelEvolve:            arXiv preprint arXiv:2603.12440, 2026. [Online]. Available: https:
+     Scaling agentic kernel coding for heterogeneous AI accelerators at             //arxiv.org/abs/2603.12440
+[30] J. Ansel, S. Kamil, K. Veeramachaneni, J. Ragan-Kelley, J. Bosboom, U.-
+     M. O’Reilly, and S. Amarasinghe, “OpenTuner: An extensible framework      # LLM
+     for program autotuning,” 2014.                                            LLM_MODEL=gpt-5.4      # or claude-sonnet-4-6
+[31] B. van Werkhoven, “Kernel tuner: A search-optimizing GPU code auto-       OPENAI_API_BASE=<endpoint>
+     tuner,” Future Generation Computer Systems, 2019. [Online]. Available:    OPENAI_API_KEY=<key>
+     https://www.sciencedirect.com/science/article/pii/S0167739X18313359       LLM_TEMPERATURE=1
+[32] L. Zheng, C. Jia, M. Sun, Z. Wu, C. H. Yu, A. Haj-Ali, Y. Wang,           LLM_MAX_TOKENS=50000
+     J. Yang, D. Zhuo, K. Sen, J. E. Gonzalez, and I. Stoica, “Ansor:
+     Generating High-Performance tensor programs for deep learning,” 2020.
+     [Online]. Available: https://arxiv.org/abs/2006.06762                     # Agent
+[33] LIBXSMM Team, “AI Bench: Benchmark harness for ai kernel evalua-          AGENT_MAX_ITERATIONS=3
+     tion,” GitHub repository, 2025, https://github.com/libxsmm/AI-bench.      AGENT_STRATEGY=cover   # CoVeR pipeline
+[34] E. Georganas, D. Kalamkar, K. Voronin, A. Kundu, A. Noack,
+     H. Pabst, A. Breuer, and A. Heinecke, “Harnessing deep learning           # Optimization
+     and HPC kernels via high-level loop and tensor abstractions on            MAX_ATTEMPTS_PER_STAGE=5
+     CPU architectures,” arXiv preprint arXiv:2304.12576, 2023. [Online].      REQUIRE_CORRECTNESS=true
+     Available: https://arxiv.org/abs/2304.12576                               CORRECTNESS_RTOL=1e-2
+                                                                               CORRECTNESS_ATOL=1e-5
+                               A PPENDIX                                       BEST_K=1
+      a) Framework availability.: Xe-Forge is available at
+https://github.com/IntelLabs/Xe-Forge. The repository includes                 # Hardware
+                                                                               XPU_DEVICE=xpu
+the full pipeline implementation, the knowledge base YAML
+files, the CoVeR agent, and the GPU hardware query system                      Listing 1: Minimal .env configuration to reproduce results.
+described in Section IV.
+      b) Benchmark results.: All benchmark results reported
+in Section VI are produced using AI Bench [33] and are fully
+reproducible via the framework. Kernel specifications, timing
+methodology, and correctness validation follow the AI Bench
+conventions described in Section V-A; raw results are available
+in the repository.
+      c) LLM configuration.: Experiments were conducted
+using GPT-5.4 as the primary backbone. Comparable results are
+achievable with Claude Sonnet 4.6; the framework is designed
+to work with any OpenAI-compatible reasoning model by
+adjusting the LLM_MODEL and OPENAI_API_BASE fields
+in the configuration file. The minimal configuration required
+to reproduce the reported results is shown in Listing 1.
+

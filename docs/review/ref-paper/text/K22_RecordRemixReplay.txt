@@ -1,0 +1,940 @@
+                                             Record-Remix-Replay: Hierarchical GPU Kernel
+                                                Optimization using Evolutionary Search
+                                          Daniel Nichols∗ , Konstantinos Parasyris, Caetano Melone, Tal Ben-Nun, Giorgis Georgakoudis, Harshitha Menon
+                                                                                     Lawrence Livermore National Laboratory
+                                                                                                  Livermore, USA
+                                                                  {danielnichols, parasyris1, cmelone, talbn, georgakoudis1, harshitha}@llnl.gov
+                                                                                               ∗ Corresponding author
+
+
+
+                                            Abstract—As high-performance computing and AI workloads            performance gains often require improvements that span these
+arXiv:2604.11109v1 [cs.DC] 13 Apr 2026
+
+
+
+
+                                         become increasingly dependent on GPUs, maintaining high               layers simultaneously. As GPU systems become more im-
+                                         performance across rapidly evolving hardware generations has          portant to scientific computing and AI, this fragmentation
+                                         become a major challenge. Developers often spend months
+                                         tuning scientific applications to fully exploit new architectures,    becomes increasingly costly: it slows optimization cycles,
+                                         navigating a complex optimization space that spans algorithm          limits portability across architectures, and leaves substantial
+                                         design, source implementation, compiler flags and pass sequences,     performance untapped in expensive production workloads. A
+                                         and kernel launch parameters. Existing approaches can effec-          method that can systematically optimize across the full vertical
+                                         tively search parts of this space in isolation, such as launch        stack of GPU kernel decisions would therefore be highly
+                                         configurations or compiler settings, but optimizing across the
+                                         full space still requires substantial human expertise and iterative   valuable, both for improving application performance and for
+                                         manual effort. In this paper, we present Record-Remix-Replay          reducing the manual expertise required to obtain it.
+                                         (R3 ), a hierarchical optimization framework that combines LLM-          Optimizing across the entire range of GPU kernel design
+                                         driven evolutionary search, Bayesian optimization, and record-        decisions is difficult, however. Algorithmic structure, kernel
+                                         replay compilation techniques to efficiently explore GPU kernel       implementation, compiler decisions, and launch parameters
+                                         optimizations from source-level implementation choices down to
+                                         compiler pass ordering and runtime configuration. By making           all shape the final execution behavior, and their effects are
+                                         candidate evaluation fast and scalable, our approach enables          strongly interdependent. Small source-level changes can alter
+                                         practical end-to-end search over optimization dimensions that are     register pressure, memory access patterns, or synchronization
+                                         typically treated separately. We show that Record-Remix-Replay        structure, which in turn change which compiler transfor-
+                                         can optimize full scientific applications better than traditional     mations are profitable and which launch configurations are
+                                         approaches over kernel parameters and compiler flags, while
+                                         also being nearly an order of magnitude faster than modern            effective. This creates a search space that is large, hierarchical,
+                                         evolutionary search approaches.                                       and non-separable: good choices at one layer depend on
+                                                                                                               choices made at the others. Consequently, approaches that
+                                                                I. I NTRODUCTION                               optimize only launch parameters, only compiler passes, or only
+                                             GPUs power much of today’s high-performance computing             source rewrites leave substantial performance opportunities
+                                         and large-scale AI workloads, and their efficiency increasingly       unexplored.
+                                         determines the cost, energy consumption, and time-to-solution            At the same time, exploring this space is expensive be-
+                                         of scientific and industrial computing. Small improvements in         cause performance feedback is slow to obtain and difficult to
+                                         GPU utilization can translate into substantial savings at cluster     stabilize. For large GPU applications, evaluating a candidate
+                                         scale and enable higher-fidelity simulations or faster model          optimization often requires rerunning a substantial portion of
+                                         training. Yet finding these small improvements is notoriously         the application, often several times to account for measure-
+                                         difficult: modern GPU software stacks expose a deep hierarchy         ment noise. These long feedback cycles make broad search
+                                         of optimization opportunities ranging from algorithm choices          impractical. They are especially problematic for methods that
+                                         and implementation to compiler optimizations and launch               require many evaluations, such as evolutionary optimization,
+                                         parameters. Finding ideal kernels within this space is usually        and for methods that generate diverse source variants, such as
+                                         an arduous and slow trial-and-error task left to computational        LLM-based coding agents. Classical auto-tuners mitigate this
+                                         scientists and performance engineers.                                 cost by restricting search to structured parameter spaces, but
+                                             Despite decades of progress in performance engineering and        that restriction also limits the kinds of transformations they
+                                         auto-tuning, GPU optimization remains a critical bottleneck           can discover. What is missing is a way to make evaluation
+                                         in practice because existing methods address only parts of            cheap enough to support rapid search while still covering the
+                                         the problem. Domain experts can reason about algorithmic              full space of kernel optimizations.
+                                         and implementation-level changes, while auto-tuners are ef-              Our paper introduces Record-Remix-Replay (R3 ) that com-
+                                         fective over structured spaces such as launch parameters,             bines evolutionary optimization using large language models
+                                         tiling choices, and selected compiler options. However, large         (LLMs) with Bayesian optimization, enabling us to search
+optimal source code, launch configurations, and compiler            on iterative evaluation of candidate configurations. Because
+passes. To overcome the massive runtime requirement for             each candidate typically requires executing the application/k-
+evaluating applications thousands of times, we utilize record-      ernel, the evaluation cost often becomes a dominant limitation.
+replay techniques alongside several novel optimizations to
+accelerate and scale GPU kernel optimization. We find that R3       B. Record-Replay
+is able to accelerate LLM-based evolutionary search by nearly
+                                                                       Record-and-replay decouples optimization evaluation from
+10× and tune GPU kernels to better speedups than existing
+                                                                    full-application execution by recording a replay unit together
+approaches. Using R3 we are able to reduce the time spent in
+                                                                    with the recorded execution context needed to reproduce it,
+compute in a large, production HPC application by over 28%.
+                                                                    then replaying transformed variants in isolation. A replay-
+   Our paper makes the following important contributions:
+                                                                    based evaluation loop therefore consists of: (1) selecting a
+   • We introduce a novel approach combining LLM evolu-             replay unit, (2) capturing sufficient state to reconstruct its
+     tionary search and record-replay to rapidly explore an         execution, and (3) re-executing that unit repeatedly under
+     optimization space including launch parameters, compiler       modified code, compiler settings, or runtime parameters. Its
+     passes, and implementations/algorithms.                        key benefit is lower evaluation cost: replay avoids rerun-
+   • We introduce novel improvements to existing record-            ning unrelated application code, enables selective tuning of
+     replay techniques to enable rapid replay of general CUDA       hotspots, and exposes parallelism across replay instances.
+     and HIP kernels.                                                  Prior work instantiated this model at different granularities.
+   • We introduce several novel optimizations to enable scal-
+                                                                    CERE [5]–[7] uses CPU codelets as replay units, extracting
+     ing evolutionary optimization to hundreds of GPUs.             hotspot regions at LLVM IR level so they can be modified,
+   • We release our record-replay contributions in the open-
+                                                                    recompiled, and replayed independently from the original
+     source framework Mneme (https://github.com/Olympus-            program. To keep replay representative while reducing cost,
+     HPC/Mneme). R3 is planned to be open-sourced in the            CERE captures the working set and cache state and selects
+     coming weeks.                                                  representative invocations. In contrast, Parasyris et al. [8] use
+   • We conduct evaluations of our approach on several multi-
+                                                                    the GPU kernel invocation itself as the replay unit. Their
+     kernel scientific applications. R3 is able to find a 28.4%     recorded execution context includes kernel launch arguments,
+     reduction in compute time in the QUDA scientific code.         launch configuration, device memory state, relevant globals,
+                      II. BACKGROUND                                and the kernel image; replay reconstructs this state and
+                                                                    executes the kernel as a standalone artifact. Compared to
+  This section presents background on auto-tuning, record-          codelet replay, kernel replay is a more natural granularity for
+replay compiler instrumentation techniques, and evolutionary        GPU tuning because it aligns directly with the unit whose
+optimization powered by LLMs.                                       compiler transformations and launch parameters determine
+A. Auto-tuning                                                      performance. Because replay instances are self-contained, they
+                                                                    can be tuned selectively, migrated to compatible systems, and
+   Auto-tuning refers to techniques that automatically search
+                                                                    evaluated in parallel, substantially reducing optimization cost.
+for program configurations to optimize a given performance
+                                                                       Our work builds on this replay-based evaluation model,
+objective, such as execution time, energy consumption, or
+                                                                    using GPU-kernel replay as the inner evaluation engine for
+resource utilization. Rather than relying solely on manual per-
+                                                                    hierarchical search across source implementations, compiler
+formance engineering, auto-tuners explore a space of possible
+                                                                    transformations, and launch configurations.
+implementations or parameter settings that influence program
+behavior. These parameters may include algorithmic variants,
+                                                                    C. Evolutionary Optimization with LLMs
+compiler optimization flags, tiling factors, memory layouts, or
+runtime launch parameters. Most auto-tuning systems operate            Evolutionary optimization has been a popular optimization
+iteratively: in each iteration, the tuner generates a candidate     technique for many decades. Consider the task of finding some
+configuration, evaluates it by executing the program (or a          x⋆ that minimizes f (x). Evolutionary optimization creates
+representative kernel), and uses the measured performance           populations of candidate x values, evaluates each candidate
+as feedback to guide subsequent choices. The decision pro-          using f or a proxy fitness function, and then evolves the pop-
+cess may be driven by strategies such as random search,             ulation to find the next candidate x values. How populations
+evolutionary algorithms, or model-based optimization meth-          are evolved can take many forms, but is most often based
+ods. Through repeated evaluation and feedback, auto-tuning          on genetic evolutionary algorithms, where selection, mutation,
+progressively identifies configurations that improve the target     and/or crossover are used to remove bad candidates, explore
+performance metric.                                                 changing good candidates, and migrate candidates between
+   Many auto-tuning frameworks have been proposed for GPU           populations, respectively. This style of optimization has been
+and HPC applications, including general-purpose systems such        very successful at exploring diverse solutions to optimization
+as OpenTuner [1], ActiveHarmony [2], Kernel Launcher [3],           problems, particularly non-differentiable ones. We refer the
+and CLTune [4]. These frameworks differ in the parameters           reader to [9] for a more complete discussion and background
+they optimize and the search strategies they employ, but all rely   on evolutionary algorithms.
+                                                                               the grid until we reach a desirable convergence criterion.
+                                                                               MAP-Elites was first introduced to increase the diversity of
+                                                                               samples explored during evolutionary optimization.
+                                                                                  Each island maintains its own MAP-Elites database in
+                                                                               which multiple parallel controllers concurrently execute the
+                                                                               sample, evaluate, and update cycle. When multiple islands
+                                                                               are used we employ migration to move data between them;
+                                                                               migration occurs regularly, e.g. every N iterations, and moves
+                                                                               samples between MAP-Elites databases. One popular migra-
+                                                                               tion implementation is to, whenever migration occurs, replace
+                                                                               the bottom half of samples in every island, with one of the
+                                                                               top samples from the other islands.
+                                                                                  For GPU kernel optimization, the main limitation of this
+                                                                               approach is evaluation cost. Each iteration still requires com-
+                                                                               piling and running the candidate to measure correctness and
+                                                                               performance. For large GPU applications, where a single eval-
+                                                                               uation may require substantial hardware and long execution
+Fig. 1. Overview of MAP-Elites evolution as in AlphaEvolve/OpenEvolve.         times, this makes LLM-guided MAP-Elites prohibitively ex-
+ 1 Prompts are constructed from the MAP-Elites population database, 2 sent
+to an LLM randomly selected from an ensemble of LLMs, and 3 evaluated          pensive. This evaluation bottleneck is precisely what motivates
+by compiling and running the code. The population database is then updated     our use of record-replay as the inner evaluation engine in R3 .
+according to the MAP-Elites algorithm. Multiple parallel controllers execute
+this loop concurrently to increase throughput.                                                      III. R ELATED W ORK
+                                                                                  In this section we present related work on auto-tuning,
+                                                                               record-replay, and evolutionary based GPU kernel optimiza-
+   Up until recently, evolutionary algorithms were only useful                 tion methods. We focus solely on works used for GPU kernel
+for search spaces where mutation was clearly defined, that is,                 optimization as that is the target of our work.
+where it is clear how to mutate the current population into the                   Prior work in GPU kernel optimization typically targets
+next generation. For example, discrete and continuous spaces                   only one layer of the tuning stack (Table I). Kernel parameter
+are generally trivial to mutate; we can increment numbers,                     auto-tuners (e.g. CLTune) focus on structured template choices
+negate them, flip bits, choose random subsets of discrete sets,                and launch configurations, and therefore achieve low-cost
+etc. But other search spaces that are expressed as structured                  kernel-scope evaluation [3], [4], [15]. DSL auto-schedulers
+text, like algorithms and source code, are much harder to                      (e.g. TVM) broaden the structured search space, but require
+mutate. We could alter, remove, and/or add new characters, but                 adoption of a DSL or specialized IR and still primarily
+most mutations would lead to invalid code and the evolutionary                 optimize at kernel or graph scope [16]–[20]. In contrast,
+search would never converge. However, the recent increase                      compiler auto-tuners (e.g. CompilerGym) search compiler
+in language modeling capabilities via LLMs has made it                         flags or phase orderings, while runtime and system tuners
+possible to use evolutionary search over a text space. Recent                  (e.g. ActiveHarmony) tune execution or platform parameters;
+works like FunSearch [10], AlphaEvolve [11], and ADRS [12]                     these methods generally operate at application scope and incur
+have shown the impressive capabilities of these systems in                     higher evaluation cost [1], [2], [21]–[27].
+discovering new algorithms and systems optimizations.                             Replay and JIT substrates (e.g. CERE) reduce evaluation
+                                                                               cost substantially by isolating codelets or kernels as replay
+   Many of these works, like AlphaEvolve [11] and its popular
+                                                                               units, but they do not search unstructured source-level trans-
+open-source reproduction OpenEvolve [13], are based on the
+                                                                               formations [6], [8], [28]. Conversely, LLM-based evolutionary
+MAP-Elites evolutionary algorithm [14]. Figure 1 presents
+                                                                               systems (e.g. AlphaEvolve) or kernel optimization agents (e.g.
+an overview of the MAP-Elites evolutionary algorithm pow-
+                                                                               opt-r1) can explore unstructured rewrites, but typically rely
+ered by LLMs for code optimization. In the MAP-Elites
+                                                                               on full-application compilation and execution and therefore
+algorithm, members of the population are mapped to coor-
+                                                                               remain expensive for large GPU applications [10], [11], [13],
+dinate cells in a cartesian grid based on “feature dimensions”,
+                                                                               [29], [30]. R3 combines the strengths of these lines of work:
+i.e. each dimension of the grid corresponds to a feature of
+                                                                               it uses an outer LLM/MAP-Elites loop to search unstructured
+solutions in the search space. Common feature dimensions
+                                                                               kernel rewrites, while an inner record-replay loop provides
+are complexity (e.g. lines of code) and diversity (e.g. hamming
+                                                                               low-cost evaluation and Bayesian optimization over compiler
+distance from other samples). When a new solution is sampled,
+                                                                               and launch parameters. Quantitatively, our closest baselines
+it is evaluated and mapped to a coordinate cell based on its
+                                                                               are OpenEvolve and Kernel RR-style BO.
+features. If there is already a solution in that cell and it is
+worse than the new one, we replace it. The solutions in each                           IV. R3 : R ECORD -R EMIX -R EPLAY OVERVIEW
+coordinate cell are called “elites”. We keep mutating existing                   In this section we detail our proposed Record-Remix-Replay
+samples, evaluating the mutations, and adding them back into                   (R3 ) framework. The framework combines LLM-powered
+                                                                TABLE I
+ R EPRESENTATIVE RELATED WORK IN GPU KERNEL AUTO - TUNING AND OPTIMIZATION . ✓ = FIRST- CLASS SUPPORT; ◦ = TECHNICALLY POSSIBLE BUT
+  INDIRECT / NOT THE PRIMARY DESIGN POINT. E VALUATION COST IS QUALITATIVE AND REFLECTS THE TYPICAL INNER - LOOP TUNING COST: Low =
+             ISOLATED KERNEL / REPLAY / JIT EVALUATION , Med. = OPERATOR OR GRAPH - LEVEL TUNING , High = FULL - APPLICATION .
+
+
+                                                   Source-level      Compiler-level Runtime    System                   Eval.
+                                                 Unstruct. DSL / Flags / Pass        Launch     Env. /      Required
+Work                                                                                                                            Cost
+                                                  rewrite template params order       cfg.    resources     Execution
+
+K ERNEL PARAMETER AUTO - TUNERS
+CLTune; Kernel Tuner [4], [15]                               ✓                         ✓          ◦          Kernel             Low
+Kernel Launcher [3]                                          ✓                         ✓                     Kernel             Low
+DSL AUTO - SCHEDULERS
+TVM / Ansor / MetaSchedule [16]–[18]                         ✓         ◦               ✓                  Kernel / Graph        Med.
+Halide autoschedulers [19]                                   ✓                         ✓                      Kernel            Low
+Triton [20]                                                  ✓         ◦       ◦       ✓                      Kernel            Low
+C OMPILER AUTO - TUNERS
+OpenTuner (e.g., GCC flags) [1]                                        ✓                          ◦           App.              High
+MiCOMP; CompilerGym [21], [22]                                                ✓                               App.              High
+RUNTIME / SYSTEM TUNERS
+ActiveHarmony; Apollo; Artemis [2], [23], [24]                                          ◦         ✓           App.              High
+HiPerBOt; GPTune; Periscope [25]–[27]                                  ✓                          ✓           App.              High
+R EPLAY / JIT SUBSTRATES
+CERE (codelets) [6]                                          ◦         ✓       ◦                  ✓        Replay Unit          Low
+Kernel RR [8]                                       ◦                                  ✓                   Replay Unit          Low
+Proteus (LLVM-IR JIT) [28]                                                     ◦       ✓                     Kernel             Low
+LLM EVOLUTIONARY AGENTS
+FunSearch; AlphaEvolve [10], [11]                  ✓                   ◦       ◦        ◦                     App.              High
+Record-Remix-Replay (this work)                    ✓                   ✓      ✓        ✓                   Replay Unit          Low
+
+
+
+MAP-Elites evolution to optimize the source code imple-                kernel together with a set of recorded executions obtained
+mentation of GPU kernels with record-replay and Bayesian               from representative application runs (see Section II-B for
+optimization (BO) to tune the launch configuration and com-            record-replay context). This implementation is what we will
+piler passes for kernel implementations. Figure 2 provides an          be optimizing and becomes the initial MAP-Elites population
+overview of the R3 framework.                                          (step 0 ). At each iteration of the algorithm, the current MAP-
+   R3 decomposes kernel tuning into two levels to most                 Elites population is used to construct prompts that will be used
+naturally fit the hierarchy of kernel tuning decisions: text-based     to prompt an LLM to generate optimizations (step 1 ). These
+source level transformations and structured numeric search             prompts will contain a candidate kernel implementation that
+over compiler passes and launch configurations. At the outer           needs to be optimized, historical good and bad examples from
+level, we use MAP-Elites evolution to search over source-              the database, and necessary context about the current task, so
+level kernel implementations. At the inner level, for each             that the LLM knows to output an optimized kernel. Rather than
+source candidate, we use BO + replay-based auto-tuning to              forming prompts arbitrarily, R3 uses a prefix-aware prompt
+search over lower-level decisions such as compiler optimiza-           sampler that increases reuse of static prompt prefixes across
+tion pipelines and launch parameters. This structure allows the        generations. This reduces generation overhead and improves
+framework to explore algorithmic and implementation changes            throughput when many candidate mutations are produced over
+without giving up the efficiency of structured auto-tuning             the course of evolution.
+where it is most effective. Bayesian optimization has previ-              Given a formatted prompt, the framework selects an LLM
+ously demonstrated strong success in searching over structured         from an ensemble of available models and uses the selected
+kernel hyperparameters [8], but is not well suited towards             model to propose a new kernel implementation (step 2 ). The
+searching new source code implementations. Similarly, MAP-             model choice is runtime-aware: rather than assigning requests
+Elites evolution could be used to guide LLMs to generate               uniformly, R3 schedules generations based on estimated la-
+launch configurations, but we experimentally find that standard        tency and current device availability so that inference resources
+BO approaches are much more efficient and effective for this           remain well utilized. Once a model is selected it is used to
+task than LLMs.                                                        generate an optimized version of the kernel in its prompt.
+   The input to R3 is an initial implementation of the target             The generated candidate kernel is then evaluated to deter-
+                                                                                more details on how R3 checks correctness).
+                                                                                   Finally, the measured performance and correctness results
+                                                                                are returned to the MAP-Elites controller and used to update
+                                                                                the population database. The resulting elites therefore repre-
+                                                                                sent source implementations paired with their correctness and
+                                                                                near best possible performance after tuning. This optimization
+                                                                                is run in a loop, repeating 1 , 2 , and 3 until some finishing
+                                                                                criteria is reached. R3 supports three different stopping criteria:
+                                                                                maximum number of iterations, maximum wall clock time,
+                                                                                or after a set number of iterations with no improvement.
+                                                                                The above optimization loop runs for a single GPU kernel
+                                                                                and many instances of it are run in parallel for a code with
+                                                                                multiple GPU kernels. In this sense, R3 is embarrassingly
+                                                                                parallel as we can optimize each GPU kernel in parallel with
+                                                                                no synchronization or communication.
+                                                                                                V. R ECORD -R EPLAY E NGINE
+                                                                                    3
+                                                                                   R utilizes record-replay to rapidly increase the rate at
+Fig. 2. Overview of our Record-Remix-Replay framework. 1 First, the             which candidate GPU kernels can be evaluated. While there
+prefix-aware prompt sampler is used to construct prompts that optimize prefix   are previous record-replay systems, they lack important ca-
+cache hits. 2 An LLM is selected intelligently based on estimated generation    pabilities needed for use in tight evolutionary optimization.
+time to maximize GPU utilization and is used to optimize the GPU kernel. 3
+LLVM IR is generated for the optimized kernel and sent to the replay server,    Relative to prior replay systems, our engine contributes four
+which replays kernels and runs parallel Bayesian optimization to find the       capabilities that are critical for our setting: 1) a persistent
+best runtime across compiler passes and launch parameters. The population       replay server that amortizes replay initialization across many
+database is then updated according to the MAP-Elites algorithm.
+                                                                                evaluations, 2) direct, in-memory operation on recorded LLVM
+                                                                                IR through Proteus and LLVM APIs, enabling low-cost com-
+                                                                                piler and runtime transformations, and 3) correctness checking
+mine its correctness and efficiency (step 3 ). Evaluation begins                that is conservative by default but configurable when numerical
+by compiling the generated candidate to LLVM IR, which                          equivalence rather than bitwise equality is desired. 4) the
+serves as the interface between source-level evolution and                      ability to record and replay arbitrary CUDA and HIP kernels.
+replay-based evaluation. We note that this itself is a significant              Together, these make replay practical for powering evaluation
+optimization over standard evolution where re-compilation can                   for large-scale evolutionary optimization.
+be a huge bottleneck, particularly if any changed code is in a                     The engine follows the standard replay workflow of instru-
+header that many translation units depend on or if there are                    mentation, recording, and replay, but specializes each stage
+many files that need to be linked. By getting the LLVM IR for                   for repeated kernel evaluation. Instrumentation prepares the
+only the kernel of interest, we can drastically reduce compile                  application so GPU kernels can be intercepted and preserved
+and linking time during evaluation.                                             as replay units. Recording selects as Replay Units the ex-
+   The compiled LLVM IR for the candidate is then sent to                       ecution context of representative kernel invocations. Replay
+the replay server. The replay server reconstructs a previously                  reconstructs that context, applies transformations, and evalu-
+recorded kernel execution, lowers the candidate IR to an                        ates candidate implementations under alternative compiler and
+executable kernel, and evaluates it in isolation from the full                  launch settings.
+application (Section V details the record-replay engine). That
+is, we “replay” the GPU kernel as a standalone binary using                     A. Instrumentation and Recording
+the same GPU state as in the full application execution. In R3                     Instrumentation is implemented by extending the Proteus
+we replay kernels K times (e.g. 10×) to obtain statistically                    JIT infrastructure [28] to identify GPU kernels, extract each
+significant performance results. When replaying/evaluating a                    kernel together with its transitive dependency closure as
+kernel implementation candidate, the server runs a parallel                     LLVM IR, and embed the resulting IR in the application
+Bayesian optimization (BO) search over compiler pass config-                    binary. Kernel launches are redirected through the Proteus
+urations and launch parameters to identify the best-performing                  runtime so they can later be intercepted and replayed. We
+realization of that implementation. We discard any compilation                  preserve kernels as LLVM IR because it is the representation
+pipelines or launch configurations that lead to the kernel being                that both minimizes re-evaluation cost (by reducing compile
+incorrect. By utilizing BO, source mutations are not judged by                  time) and enables transformation during replay (via LLVM
+a single arbitrary compiler setting or launch configuration, but                passes).
+by the best configuration that can be found for that candidate.                    Recording is performed during representative application
+The replay server returns the best found configuration, its                     runs through a preload library that intercepts kernel launches
+runtime, and the correctness of the kernel (Section V-C has                     and device memory operations. For each recorded kernel
+invocation, the engine stores: 1) the kernel LLVM IR module,       relaxed constraints and what the strictness of those constraints
+2) launch configuration, 3) kernel arguments, 4) the pre-          are. Candidates that fail to compile, crash, or violate the
+execution device state, and 5) the post-execution device state.    correctness criterion are classified as incorrect and rejected.
+Using the terminology of section II-B, the pre-execution state        To balance speed and robustness, correctness is checked
+forms the prologue snapshot used to reconstruct the replay         at two granularities. During search, candidates are typically
+context, while the post-execution state forms the epilogue         validated against a single recorded prologue/epilogue pair to
+snapshot used for correctness checking. Because the replay         keep the inner loop fast. Promising final candidates are then
+unit is captured independently from the full application, later    validated against additional recorded instances of the same
+experiments can be run without rebuilding or re-executing the      kernel when available. This preserves low evaluation cost
+original code.                                                     during search while ensuring the candidate kernel is correct
+                                                                   for all available recorded code paths.
+B. Replay, Transformation, and Auto-Tuning
+   During replay, the engine restores the recorded execution       D. Persistent Replay Server
+context, recompiles the recorded LLVM IR, and executes the            A major systems contribution and optimization within our
+replay unit either with the recorded launch configuration or       replay engine is a persistent replay server designed for re-
+with alternative settings sampled by the optimizer. Replay         peated evaluation. Prior replay systems are effective for of-
+operates directly in memory on LLVM IR through Proteus             fline tuning, but repeated kernel evaluation still suffers from
+rather than through a file-based recompilation workflow like       overheads such as re-initializing device memory, reloading
+in other works [8]. This enables low-cost exploration of           replay state, materializing intermediate files, and transferring
+transformations such as argument specialization by constant        correctness checks back to the host. These costs are a major
+propagation, specialization of thread and block dimensions, in-    bottleneck when in the inner loop of evolutionary search.
+sertion of launch bounds, standard LLVM optimization levels,          To address this, R3 uses a replay server that keeps replay
+and custom compiler pipelines. The transformed kernel is then      state resident across many evaluations and serves replay re-
+lowered to a device binary and executed on the reconstructed       quests over a lightweight interface. On startup, the server
+state.                                                             loads a database of recorded kernels, maps replay units
+   Built on top of replay, the engine exposes a programmatic       across available GPU resources, and pre-allocates prologue
+auto-tuning interface over compiler and runtime parameters.        and epilogue buffers to amortize allocation and data movement
+A sampled point in the search space corresponds to a replay        costs. The server then exposes replay and tuning endpoints
+experiment: compile the candidate with a selected transforma-      that accept candidate LLVM IR, reconstruct the appropriate
+tion pipeline, execute it under a selected launch configuration,   replay context, execute the requested experiment, and return
+and return its measured runtime if correct. In R3 this interface   runtime and correctness results. Because replay workers persist
+is used with Bayesian optimization inside the replay server,       across requests, initialization overheads are paid once rather
+but the mechanism itself is agnostic to the search strategy.       than once per candidate.
+C. Correctness Checking                                               This design is necessary for replay to be suitable for
+                                                                   R3 . It increases throughput enough that candidate generation,
+   Correctness is defined relative to the recorded execution       rather than replay, becomes the dominant bottleneck in many
+context. Given a replay instance, the engine restores the pro-     settings, which in turn motivates the candidate generation
+logue snapshot, executes the candidate kernel, and compares        optimizations introduced in Section VI.
+the resulting state against the recorded epilogue snapshot. By
+default, this comparison is bitwise exact: the GPU memory          E. Deployment
+state after replaying the kernel must match the memory state
+from the full program run exactly. This conservative policy           After tuning, the engine exports the best-performing config-
+ensures that accepted transformations preserve the observed        uration for each kernel as a JSON specification describing the
+kernel behavior on the recorded state.                             selected transformations, compiler settings, and launch param-
+   Some optimizations, however, are numerically valid while        eters. This specification is consumable by the Proteus runtime,
+not bitwise identical, especially for floating-point code. A       which applies the prescribed optimizations when the original
+common example we encounter in this work is replacing an           application is executed. As a result, tuning can be performed
+expression such as a / sqrtf(b) with a * rsqrtf(b).                offline on representative replay instances, while deployment
+To support such cases, the engine also provides an optional        remains transparent to the application source code.
+relaxed mode in which selected output variables may be
+                                                                          VI. S CALING E VOLUTIONARY O PTIMIZATION
+checked with user-provided numerical predicates, such as
+absolute or relative tolerances. Such memory addresses are           The use of record-replay and our many optimizations in
+marked in source code with an annotate function. We                R3 rapidly increases the rate of evaluation (see Section V)
+emphasize that bitwise correctness checking is the default in      and makes evolution inference-bound. Thus, in this section
+our engine; checking correctness with relaxed error tolerances     we present optimizations in R3 that accelerate inference via
+requires users to explicitly annotate what variables can have      prompting strategies and runtime-aware inference scheduling.
+A. Prefix-cache Aware Prompting                                        To do this, R3 uses a runtime-aware scheduling policy for
+                                                                    heterogeneous LLMs. We alter the LLM sampling method
+   Most modern LLM inference engines employ prefix
+                                                                    (step 2 in Figure 1) to sample LLMs based on expected
+caching, which reuses intermediate computations when suc-
+                                                                    generation latency, the current set of in-flight requests, and ex-
+cessive generations share a common prompt prefix. Prefix
+                                                                    pected evaluation availability. Intuitively, the scheduler prefers
+caching is most beneficial when the prefill phase is non-
+                                                                    to issue a slower request only when doing so will not leave
+negligible compared to decode time, i.e. for large input
+                                                                    evaluation resources idle, and otherwise fills short gaps with
+prompts and small/moderate outputs. This matches our setting
+                                                                    faster models that can complete generation and replay before
+well: evolutionary prompts contain several large code samples
+                                                                    the slower request returns. For example, if a slow model (e.g.
+from the database, while the model only needs to generate a
+                                                                    gpt-5) is generating a new optimization and the GPU it is
+diff for a single GPU kernel. However, we find that prompting
+                                                                    scheduled to evaluate on is currently sitting idle, then we can
+strategies used in open-source AlphaEvolve-style frameworks
+                                                                    try to backfill this bubble by running a quick model (e.g. gpt-
+are not prefix-cache friendly and place dynamic information
+                                                                    5-mini) and evaluate its output before the slow model is done
+early in the prompt, leading to frequent cache misses.
+                                                                    generating. This is similar to backfilling in HPC schedulers:
+   To address this, we propose a prefix-cache aware prompt
+                                                                    short jobs are used opportunistically to improve utilization
+sampling algorithm for MAP-Elites-style evolution. First, we
+                                                                    without delaying longer jobs.
+place all static prompt content at the beginning and move
+                                                                       Concretely, let τm denote the estimated generation time for
+dynamic content, such as sampled code examples, to the end.
+                                                                    model m, and let t̂eval denote the current estimate of replay
+This ensures that the static portion of the prompt can be reused
+                                                                    plus autotuning time for a candidate. When a controller is
+across generations.
+                                                                    ready to issue a new generation request, the LLM sampler
+   Second, we reorder sampled inspiration codes to maximize
+                                                                    examines the outstanding generations and the expected times
+reuse of previously cached prompt prefixes. Given a sampled
+                                                                    at which replay workers will become available. If a fast model
+set of inspiration codes E = [e1 , . . . , ek ], let H denote the
+                                                                    can complete generation and have its candidate evaluated
+set of recent prompt orderings. For each H ∈ H, we find
+                                                                    within slack time that would otherwise be lost while waiting
+the longest prefix H[1 : ℓ] that is an ordered subset of E
+                                                                    for a slower model, the fast model is selected. Otherwise, the
+and select the ordering with the largest such ℓ. If a match
+                                                                    scheduler may issue a slower, higher-quality model request.
+is found, we place that shared prefix first and append the
+                                                                    This policy increases overlap between inference and replay,
+remaining sampled codes in their original sampled order;
+                                                                    keeps GPUs busier, and improves end-to-end throughput.
+otherwise, we keep E unchanged. The final prompt is then
+                                                                       An important design point of this policy is that it increases
+formed as a fixed static prefix followed by this reordered list
+                                                                    utilization given a fixed number of parallel controllers and
+of inspirations. Because this procedure changes only the order
+                                                                    GPUs available. We do not need to increase the number
+in which sampled codes are presented, and not which codes are
+                                                                    of parallel controllers and, thus, can improve both inference
+sampled, it preserves the underlying MAP-Elites convergence
+                                                                    and replay devices utilization while limiting the number of
+behavior while increasing the likelihood of prefix-cache hits.
+                                                                    in-flight samples drawn from stale database state. As we
+                                                                    show in Section VIII, once replay has made evaluation cheap,
+B. Runtime Aware Scheduling
+                                                                    this scheduling layer becomes necessary to continue scaling
+   After record-replay reduces candidate evaluation time, the       evolution. We also highlight the simplicity of this approach:
+main bottleneck in R3 shifts from execution to generation. A        it can be implemented directly on top of OpenEvolve or
+naive way to increase throughput is to issue more parallel LLM      AlphaEvolve without major evaluation infrastructure changes.
+requests, but this also increases staleness: prompts are con-       Only the LLM selection mechanism needs to be replaced,
+structed from a population snapshot while many generations          which can be trivially done in Python without altering the
+and evaluations are still in flight. Some staleness is tolerable,   existing frameworks via monkey patching.
+but too much reduces sample quality and wastes inference
+                                                                                     VII. E XPERIMENTAL S ETUP
+and evaluation resources on candidates proposed from already
+superseded elites.                                                    In this section we detail the applications used for evaluation,
+   A straightforward way to control staleness is to increase        baselines for comparison, and the settings used to run R3 .
+the number of islands together with the number of parallel          A. Computing Environment
+controllers. This mitigates contention on any single database,        All AMD experiments are executed on a cluster with
+but it is not ideal. With too many islands, each island receives    MI300A GPUs using the ROCm 7.0.2 software stack. NVIDIA
+fewer updates and will require more iterations to converge.         experiments are executed on a cluster with H100 GPUs and
+Previous works [10], [11] find ≈ 5 islands to be ideal and          CUDA 12. When gpt-oss is locally hosted for an experiment,
+frameworks like OpenEvolve [13] set recommended defaults            we utilize vLLM [31] to serve the model.
+between 3 and 5 islands. In practice, we would like to keep
+the number of islands relatively small for good convergence         B. Applications
+behavior while still scaling candidate throughput across many          We run experiments across four different scientific applica-
+inference and evaluation devices.                                   tions to evaluate different approaches on how well they can
+optimize GPU kernels. Applications are selected to cover a        have further manually verified the correctness of all final op-
+variety of common HPC and scientific computing domains.           timized kernels by checking they yield the expected scientific
+We compare optimization results on Lulesh [32], miniFE [33],      result in the full application).
+S3D [34], and miniWeather [35] as they all have CUDA and             For both OpenEvolve and R3 we utilize an LLM ensemble
+HIP implementations available as well as many GPU kernels in      of gpt-oss-120b [38], gpt-5-mini, and gpt-5 [39]. OpenEvolve
+them. Implementations are taken from HeCBench [36], which         randomly samples these with probabilities 0.6, 0.3, and 0.1,
+has full CUDA and HIP implementations of each application.        respectively. We choose these values based on the 90-10 split
+LULESH is a shock hydrodynamics proxy application for ex-         in [11] where a large, frontier LLM is used 10% of the time
+plicit Lagrangian methods on unstructured hexahedral meshes.      (Gemini-Pro) and a small, fast LLM is used 90% of the time
+It has 15 GPU kernels.                                            (Gemini-flash); this mixture blends fast iteration with high
+MiniFE is an implicit finite-element proxy application that       quality optimizations while keeping costs low. We further split
+models matrix generation, assembly, and iterative solution for    the cheap, fast LLM category into a commercial model and
+sparse linear systems. It has 7 GPU kernels.                      local model to increase output diversity and minimize API
+S3D is a turbulent combustion DNS code with detailed chem-        costs. R3 begins with the same sampling probabilities for LLM
+istry and molecular transport. It has 54 GPU kernels.             selection, but then implements runtime-aware selection on top.
+miniWeather is a weather mini-app for dry compressible non-       To make fair time-to-solution comparisons we run all methods
+hydrostatic flow. It has 9 GPU kernels, but only 7 on the data    (record-replay + BO, OpenEvolve, and R3 ) with 4 · K GPUs,
+path we evaluate.                                                 where K is the number of kernels in the application. That is,
+                                                                  four GPUs are assigned to optimizing each GPU kernel and
+C. Baselines and R3 Configuration                                 each optimization loop runs in parallel. Thus, the smallest run
+                                                                  is 28 GPUs for MiniFE and the largest is 216 GPUs for S3D.
+   We compare R3 against two baselines: kernel parameter          We note that each of these frameworks can be run with less
+tuning with Bayesian optimization (BO) based on [8] and           or more GPUs (e.g. R3 can be run on a single GPU); we
+OpenEvolve [13]. We select these as they represent state-of-      choose these settings to facilitate fair comparison between the
+the-art in kernel parameter tuning (passes, launch parameters)    frameworks as each approach can trivially parallelize search
+and implementation.                                               across different GPU kernels.
+Record-Replay + BO. Many works have previously used
+variations of BO to optimize GPU kernel launch parameters.
+                                                                  VIII. S CALING E VOLUTIONARY O PTIMIZATION R ESULTS
+We compare with [8], a recent state-of-the-art work that
+combines BO with record-replay to tune launch parameters             In this section we present our scaling results across our
+and compiler configurations rapidly. Since [8] can only handle    optimizations. We first show how record-replay turns sin-
+OpenMP-offload kernels and not arbitrary GPU code, we re-         gle thread, sequential evolution from evaluation-bound to
+implement the same BO search in our record-replay engine.         inference-bound. We then show the inference via prefix-cache
+We search over the same configuration (launch and compiler        aware prompting and runtime-aware LLM selection results.
+parameters) for 200 iterations and keep the best runtime at          Figure 3 shows the breakdown of times for a single
+the end. Runtimes are obtained by running each kernel seven       evolution iteration when optimizing the LQCD application
+times: the first two as a warmup and the latter five for          QUDA [40] (see Section X). We run the evolution five times
+recording. We note that, while we recreate the search and         and average iteration timings from the 10th to 20th iteration
+replay functionality of [8], our implementation will actually     across those five evolution runs; this is to control for the fact
+be faster due to its many optimizations (see Section V).          that evaluation will vary throughout the course of evolution
+OpenEvolve. To compare with recent LLM-powered evolu-             as the kernels are optimized. Limiting to the 10th to 20th
+tionary optimization works we run OpenEvolve [13] (an open-       iterations gives us a glimpse across consistent kernel timings,
+source reproduction of the closed-source AlphaEvolve [11]).       but the trends hold throughout evolution.
+OpenEvolve implements a MAP-Elites based evolutionary                We see that replacing standard OpenEvolve evaluation with
+search process as shown in Figure 1. We run OpenEvolve            record-replay drastically reduces compile and evaluation time.
+for 200 iterations with four islands, a population size of 20,    QUDA compile time is reduced by ≈ 86% and eval time
+and migrations every 20 iterations; these settings are based on   by ≈ 88%. Note that the OpenEvolve baseline uses partial
+findings in [10], [11].                                           compilation; we re-use existing compiled binaries and only
+Record-Remix-Replay (R3 ). We run R3 with the same MAP-           recompile source files with changes. If you wanted to build
+Elites settings as OpenEvolve: 200 iterations, four islands,      from scratch, each OpenEvolve evaluation would be signifi-
+population of 20, and migrations every 20 iterations. Within      cantly slower, as compiling from scratch took ≈ 30 minutes
+the replay server we tune kernels across compiler pass order      on our test system. In R3 we only need to generate IR for
+and launch parameters using parallel Tree Parzen Estima-          the changed code and can avoid compiler lowering costs and
+tion [37] for 30 iterations as the BO search implementation.      linking costs. Most notably we have transitioned the evolution
+We utilize the annotate feature in R3 (see Section V-C)           iteration from evaluation-bound in OpenEvolve to inference-
+to implement correctness constraints for each application (we     bound in R3 .
+                          350        1x launch
+                                              Evolution Iteration Timing Breakdown                                                                 100%
+                                                                                                                                                                                   GPU Utilization                94%
+                                                                                                                                                                 88%                      91%
+                                     config run                                                             LLM                                                                                             83%
+                          300                                                                                                                                                       81%
+
+
+
+
+                                                                                                                       GPU Utilization (%)
+                                                                                                            Compile                                        80%
+                                                                                                                                                   80%
+Time (seconds)
+
+                          250                                                                               Eval
+                          200                                                                                                                      60%                       50%                      49%                     50%
+                                                                                             30x launch configs run
+                          150                             1x launch                         using parallel BO tuning                                                   42%                      42%                     41%
+                                                          config run         1x launch                                                             40%
+                                                                             config run
+                          100
+                              50
+                                                                                                                                                   20%
+                               0
+                                    OpenEvolve                 R3                R3              R3 + server                                        0%
+                                                        without server      with server          + BO tuning
+                                                                                                                                                           (4, 8)      (4, 16)      (8, 16)     (8, 32) (16, 32) (16, 64)
+                                                                    Optimizations                                                                         R3 w/ OpenEvolve LLM Selection                R3 Runtime-aware LLM Selection
+
+Fig. 3. The breakdown in times spent in generation, compiling, and evaluation
+                                                                                                                                                   1250
+                                                                                                                                                                                      Throughput
+
+
+
+
+                                                                                                                       Throughput (evals / hour)
+during evolution with each progressive optimization used. Results are shown                                                                                                                                                         1080
+for 1 sequential evolve process using gpt-oss-120b with high reasoning effort                                                                                                                                         1002 951.1
+on the QUDA application. We see our proposed optimizations have moved
+                                                                                                                                                   1000                                                       945.8
+evolutionary optimization from evaluation-bound to LLM inference-bound.
+                                                                                                                                                    750
+                                                                                                                                                                                                     536.1
+                                  Distribution of Generation Times During Evolution                                                                 500                              454.6482.1 476.4
+
+                              200
+                                             With Prefix-Aware Prompts                                                                                    219.3236.8 241.3269.3
+                                          OpenEvolve prompts
+                                                                                                                                                    250
+  Generation Time (seconds)
+
+
+
+
+                                          R3 Prefix-Aware prompts                                                                                     0
+                              150                                                                                                                           (4, 8)      (4, 16)       (8, 16)     (8, 32) (16, 32) (16, 64)
+
+                              100                                                                                                                         (No. Parallel Evolution Processes, No. GPUs)
+
+                               50                                                                                      Fig. 5. Comparison of OpenEvolve’s LLM selection algorithm to R3 ’s
+                                                                                                                       runtime-aware LLM selection. Whereas increasing the number of parallel
+                                                                                                                       evolution processes w.r.t. the number of GPUs can increase utilization and
+                               0                                                                                       throughput, it comes at the cost of increasing stale MAP-Elites database
+                                                  gpt-5-mini                              gpt-oss-120b                 reads and slowing convergence. R3 ’s runtime-aware LLM selection increases
+                                                                         Model                                         utilization and throughput over OpenEvolve for the same number of processes.
+
+
+Fig. 4. Comparison of time spent generating outputs with and without prefix-
+aware prompts across a 250 iteration evolution run. We see a reduction in
+median generation time for both a commercial (gpt-5-mini) and local (gpt-
+                                                                                                                       LLM selection algorithm by up to 13.5%. From Figure 5 it
+oss-120b) model. Notably, most commercial model providers offer discounts                                              is clear to see that increasing the ratio of parallel evolution
+for prefix-cache hits, leading to lower overall costs during evolution.                                                processes P to number of evaluation GPUs G will increase
+                                                                                                                       GPU utilization and throughput. For example, consider the
+                                                                                                                       points (4,16) and (8,16) in Figure 5. With the same number
+   Now that we have successfully reduced the evaluation time                                                           of GPUs for evaluation (16) the throughput and utilization
+and are inference-bound, we focus on optimizing time spent                                                             are nearly doubled by increasing P from 4 to 8. However,
+in LLM generation. Figure 4 shows the distribution of time                                                             as P increases past the number of islands and/or closer to
+spent generating outputs across LLMs between OpenEvolve                                                                G we get more stale reads from the MAP-Elites database and
+and R3 in a long 250 iteration run (we exclude gpt-5 from                                                              potentially worse/slower convergence. If the number of islands
+this experiment due to cost). We see a reduction in generation                                                         is fixed at 4, as in our experiments, changing P from 4 to 8
+time for both models when using R3 prefix-aware prompts.                                                               will nearly double the number of stale database reads and hurt
+Notably, many LLM providers provide discounts for tokens                                                               convergence. Thus, it is important to improve utilization and
+that hit the prefill cache leading to reduced inference costs                                                          throughput without increasing P . We see that R3 ’s runtime-
+when using R3 . It is possible for inference times to go down                                                          aware selection algorithm increases utilization and throughput
+due to the reformatting of the prompts in R3 leading to LLMs                                                           over OpenEvolve with the same P . In some instances R3
+generating shorter reasoning traces or final outputs. To confirm                                                       achieves up to an 11% increase in GPU utilization or 13.5%
+that cache hits are actually what is aiding here, we re-run                                                            more evaluations per hour.
+the experiment, but manually turn off prefix caching in gpt-
+oss-120b’s vLLM server. The resulting distribution for gpt-                                                                                                                    IX. R ESULTS
+oss-120b is the same as OpenEvolve’s, confirming that R3 is                                                              In this section we present results comparing R3 with record-
+actually benefiting from prefix cache optimizations.                                                                   replay + BO and OpenEvolve on the four applications.
+   Figure 5 further shows how R3 ’s runtime-aware LLM                                                                    Figure 6 shows the distribution of kernel speedups on
+selection algorithm improves throughput over OpenEvolve’s                                                              MI300A from each method over the baseline implementation;
+                                                Kernel Speedup Distribution on MI300A                                                                   from OpenEvolve to R3 , but so do the individual kernel times.
+                      4
+                                                        Record-Replay + BO                                    OpenEvolve               R3 (ours)        Figure 8 shows the absolute time of the miniWeather kernels
+                                                                                                                                                        as reported by ROCr for all three approaches. We see that for
+                      3                                                                                                                                 every kernel R3 yields a faster optimized kernel than record-
+    Speedup
+
+
+
+
+                                                                                                                                                        replay + BO or OpenEvolve.
+                      2
+                                                                                                                                                                                          End-to-End Speedup vs. Time-to-Solution
+                      1                                                                                                                                                         1.8
+                                                                                                                                                                                          Minutes                    Hours             Days           Application
+                                      Lulesh                 MiniFE                                          s3d                miniWeather                                     1.7                                                                     Lulesh
+                                                                        Application                                                                                                                                                                     MiniFE
+
+
+
+
+                                                                                                                                                        Speedup over Baseline
+                                                                                                                                                                                1.6                                                                     s3d
+                                                                                                                                                                                                                   8.5 hours faster                     miniWeather
+                                                                                                                                                                                1.5
+  Fig. 6. Comparison of kernel speedups across the approaches and applications
+                                                                                                                                                                                1.4                                                                       Algorithm
+  on an MI300A. Times are shown for all kernels in an application (Lulesh 15,                                                                                                                                                                           Record-Replay + BO
+  MiniFE 7, s3d 54, and miniWeather 7) and dots represent outliers. R3 yields                                                                                                   1.3                                                                     OpenEvolve
+  higher median and max speedups over BO and OpenEvolve.
+                                                                                                                                                                                1.2                                                                     R3 (ours)
+                                                                                                                                                                                1.1
+
+  results are shown as a distribution over the kernels within an                                                                                                                1.0
+                                                                                                                                                                                      1       10             100                1000          10000
+  application, e.g. Lulesh has 15 kernels. For all applications                                                                                                                                     Time-to-Solution (min)
+  R3 has a higher median and max speedup than OpenEvolve
+  and record-replay + BO. Both R3 and OpenEvolve tend to                                                                                                Fig. 9. Comparison of final achieved speedup versus the time-to-solution. The
+                                                                                                                                                        vertical axis shows speedup over the original application and the horizontal
+  perform stronger than record-replay + BO demonstrating the                                                                                            axis shows time-to-solution in minutes (note log scale). While R3 is slower
+  impact of including source code rewrites in kernel tuning. The                                                                                        than BO with record-replay, it produces consistently better tuning results.
+  same results are shown on an H100 GPU in Figure 7 where we                                                                                            Furthermore, R3 is both faster and yields better speedups than OpenEvolve.
+  see the same trends as with AMD: R3 yields better optimized
+                                                                                                                                                           Finally, Figure 9 shows the speedup of the final application
+  kernels than the two baseline approaches.
+                                                                                                                                                        with the optimized kernels from each approach compared
+                                                                                                                                                        with the time-to-solution. We immediately see two things: (1)
+                                                 Kernel Speedup Distribution on H100
+                      4                                                                                                                                 R3 achieves the best overall speedups by combining source
+                                                        Record-Replay + BO                                    OpenEvolve               R3 (ours)        level and pass/launch parameter tuning, and (2) R3 ’s record-
+                      3                                                                                                                                 replay engine drastically speeds up evolutionary LLM code
+    Speedup
+
+
+
+
+                                                                                                                                                        optimization. R3 is both faster and yields better results than
+                      2                                                                                                                                 OpenEvolve, while it is slower than record-replay + BO but
+                                                                                                                                                        still yields better speedups. This is expected as introducing
+                                                                                                                                                        LLMs and another axis of search to tuning will increase time-
+                      1
+                                      Lulesh                 MiniFE                                          s3d                miniWeather             to-solution. However, without its optimizations R3 would take
+                                                                        Application                                                                     nearly a day to run for a single application. For MiniFE, R3
+                                                                                                                                                        was 8.5 hours faster than OpenEvolve, enabling us to find
+  Fig. 7. Comparison of kernel speedups across the approaches and applications                                                                          solutions faster or try more samples in the same allotted time.
+  on an H100. Times are shown for all kernels in an application and dots
+  represent outliers. R3 yields higher median and max speedups over baselines.                                                                                                                        X. C ASE S TUDY: LQCD
+                                                                                                                                                          We present a case study using R3 to optimize an expensive
+                                                                                                                                                        kernel in QUDA [40], a lattice QCD library, achieving a 28.4%
+                      0.006
+                              Kernel Times for miniWeather                                         0.006
+                                                                                                           Kernel Times for miniWeather                 reduction in compute time on AMD MI300A GPUs.
+                                                               Kernel                                                                     Kernel
+                            Record-Replay + BO                 y=x                                          OpenEvolve faster             y=x           A. Kernel Description
+                                   faster
+R3 Kernel Time (ms)
+
+
+
+
+                                                                             R3 Kernel Time (ms)
+
+
+
+
+                      0.005                                                                        0.005
+                                                                                                                                                           QUDA [40] is a library for lattice quantum chromody-
+                      0.004                                                                        0.004                                                namics (QCD) calculations. It employs iterative solvers with
+                                                                                                                                                        adaptive multigrid preconditioning to solve the large sparse
+                      0.003                                                                        0.003
+                                                                                                                                                        linear systems that dominate these simulations. It is an ideal
+                                                  R3 (ours) faster                                                              R3 (ours) faster        candidate for stress testing R3 as it is a full, production HPC
+                      0.002 7 kernels                                                              0.002 7 kernels
+                              0.002     0.003   0.004      0.005     0.006                                 0.002     0.003   0.004    0.005     0.006
+                                                                                                                                                        application with hundreds of files, tens of thousands of lines
+                          Record-Replay + BO Kernel Time (ms)                                                OpenEvolve Kernel Time (ms)                of code, long build times, and big workloads. AlphaEvolve
+                                                                                                                                                        style optimization on this repository would take days making
+  Fig. 8. Comparison of absolute times from kernels in the miniWeather                                                                                  it infeasible for practical use.
+  application. The y-axis encodes kernel time after R3 optimization and the
+  x-axis encodes kernel time after optimization from record-replay + BO (left                                                                              Our optimization target is the CoarseDslash kernel,
+  plot) and OpenEvolve (right plot). Points under the line are faster with R3 .                                                                         which applies the coarse-level Dirac operator within QUDA’s
+                 Not only do the distributions of kernel speedups improve                                                                               multigrid preconditioner. Each thread operates on a single
+lattice site, computing output spinor values via gauge-covariant    through solicitation DE-FOA-0003264, “Advancements in Ar-
+nearest-neighbor hopping and local clover contributions. Dur-       tificial Intelligence for Science,” under Award Number DE-
+ing profiling, we find it to be the most expensive kernel in the    SC0025598 and contract DE-AC52-07NA27344. Computing
+codebase. The kernel itself, plus all inline device functions it    support for this work came from the Lawrence Livermore
+calls, is large spanning several hundred lines of code.             National Laboratory (LLNL) Institutional Computing Grand
+                                                                    Challenge program.
+B. R3 Optimization Results
+    We run R3 with the same setup as the previous experiments                                    R EFERENCES
+to find optimizations for the CoarseDslash kernel. In the
+                                                                     [1] J. Ansel, S. Kamil, K. Veeramachaneni, J. Ragan-Kelley, J. Bosboom,
+final optimized kernel, R3 reorganizes the kernel inner loops            U.-M. O’Reilly, and S. Amarasinghe, “Opentuner: An extensible
+so that each input spinor or halo value is loaded once for a             framework for program autotuning,” in 2014 23rd International
+given spin/color-column pair and then reused across the output           Conference on Parallel Architecture and Compilation Techniques
+                                                                         (PACT), 2014, pp. 303–315. [Online]. Available: https://doi.org/10.
+color rows handled by the thread. The optimized code also                1145/2628071.2628092
+hoists repeatedly used invariants, including references to the       [2] C. Tapus, I.-H. Chung, and J. Hollingsworth, “Active harmony: Towards
+gauge and clover fields, halo buffers, source spinors, and row-          automated performance tuning,” in SC ’02: Proceedings of the 2002
+                                                                         ACM/IEEE Conference on Supercomputing, 2002, pp. 44–44. [Online].
+base indices, out of the hottest loops. This reduces redundant           Available: https://doi.org/10.1109/SC.2002.10062
+field accesses, repeated address arithmetic, and other indexing      [3] S. Heldens and B. van Werkhoven, “Kernel launcher: C++ library
+overhead. These changes are from LLM source rewrites.                    for optimal-performance portable cuda applications,” arXiv preprint
+                                                                         arXiv:2303.12374, 2023. [Online]. Available: https://doi.org/10.48550/
+    We also observe several optimizations enabled due to the             arXiv.2303.12374
+hierarchical nature of R3 . Several parts of the kernel are          [4] C. Nugteren and V. Codreanu, “Cltune: A generic auto-tuner for opencl
+refactored to extract compile-time constants and conditionals,           kernels,” in 2015 IEEE 9th International Symposium on Embedded
+                                                                         Multicore/Many-core Systems-on-Chip (MCSoC). Los Alamitos, CA,
+e.g. the dslash/clover selection, warp-fission index calculation,        USA: IEEE Computer Society, sep 2015, pp. 195–202. [Online].
+etc.; this enables the record-replay engine’s compiler constant          Available: https://doi.org/10.1109/MCSoC.2015.10
+specialization optimizations. Finding such optimizations would       [5] M. Popov, C. Akel, W. Jalby, and P. de Oliveira Castro, “Piecewise
+not be possible without a hierarchical search as in R3 .                 holistic autotuning of compiler and runtime parameters,” in Euro-
+                                                                         Par 2016: Parallel Processing, P.-F. Dutot and D. Trystram, Eds.
+    The final kernel speedup on an MI300A is 1.33×. When                 Cham: Springer International Publishing, 2016, pp. 238–250. [Online].
+placed into the whole QUDA application we see a 28.4% re-                Available: https://doi.org/10.1007/978-3-319-43659-3 18
+duction in time spent in compute when run on a representative        [6] P. de Oliveira Castro, C. Akel, E. Petit, M. Popov, and W. Jalby, “CERE:
+                                                                         llvm-based codelet extractor and replayer for piecewise benchmarking
+workload on 64 GPUs (we omit data loading and tear-down                  and optimization,” ACM Trans. Archit. Code Optim., vol. 12, no. 1, pp.
+time in our profiling). Due to the time and cost associated with         6:1–6:24, 2015. [Online]. Available: https://doi.org/10.1145/2724717
+it, we do not run OpenEvolve on the same problem, but based          [7] Z. Xie, J. Liu, J. Li, and D. Li, “Merchandiser: Data placement on
+                                                                         heterogeneous memory for task-parallel hpc applications with load-
+on standalone evaluation times we project it would take just             balance awareness,” in Proceedings of the 28th ACM SIGPLAN Annual
+under 2 days (42 hours), while R3 finished in 108 minutes.               Symposium on Principles and Practice of Parallel Programming,
+                                                                         ser. PPoPP ’23. New York, NY, USA: Association for Computing
+                                                                         Machinery, 2023, p. 204–217. [Online]. Available: https://doi.org/10.
+                      XI. C ONCLUSION                                    1145/3572848.3577497
+  We presented Record-Remix-Replay (R3 ), a hierarchical             [8] K. Parasyris, G. Georgakoudis, E. Rangel, I. Laguna, and J. Doerfert,
+                                                                         “Scalable Tuning of (OpenMP) GPU Applications via Kernel Record
+GPU kernel optimization framework that combines LLM-                     and Replay,” in Proceedings of the International Conference for High
+guided evolution for source-level rewrites with replay-based             Performance Computing, Networking, Storage and Analysis, ser. SC ’23.
+Bayesian optimization for compiler passes and launch config-             New York, NY, USA: Association for Computing Machinery, Nov. 2023,
+                                                                         pp. 1–14. [Online]. Available: https://doi.org/10.1145/3581784.3607098
+urations. By making candidate evaluation fast through record-        [9] L. Liu, T. Fei, Z. Zhu, K. Wu, and Y. Zhang, “A Survey of
+replay and related systems optimizations, R3 makes broad                 Evolutionary Algorithms,” in 2023 4th International Conference on
+search over implementation, compiler, and launch decisions               Big Data, Artificial Intelligence and Internet of Things Engineering
+                                                                         (ICBAIE), Aug. 2023, pp. 22–27. [Online]. Available: https://doi.org/
+practical. Across four scientific applications, R3 achieves              10.1109/ICBAIE59714.2023.10281260
+better kernel and application-level performance than record-        [10] B. Romera-Paredes, M. Barekatain, A. Novikov, M. Balog, M. P. Kumar,
+replay + BO alone, better final results than OpenEvolve, and             E. Dupont, F. J. R. Ruiz, J. S. Ellenberg, P. Wang, O. Fawzi, P. Kohli,
+                                                                         and A. Fawzi, “Mathematical discoveries from program search with
+substantially lower time-to-solution than evolutionary search.           large language models,” Nature, vol. 625, no. 7995, pp. 468–475, Jan.
+                                                                         2024. [Online]. Available: https://doi.org/10.1038/s41586-023-06924-6
+                     ACKNOWLEDGMENT                                 [11] A. Novikov, N. Vũ, M. Eisenberger, E. Dupont, P.-S. Huang, A. Z.
+                                                                         Wagner, S. Shirobokov, B. Kozlovskii, F. J. R. Ruiz, A. Mehrabian,
+   This work was performed under the auspices of the U.S. De-            M. P. Kumar, A. See, S. Chaudhuri, G. Holland, A. Davies,
+partment of Energy by Lawrence Livermore National Labora-                S. Nowozin, P. Kohli, and M. Balog, “AlphaEvolve: A coding agent for
+                                                                         scientific and algorithmic discovery,” Jun. 2025. [Online]. Available:
+tory (LLNL) under Contract DE-AC52-07NA27344 (LLNL-                      https://doi.org/10.48550/arXiv.2506.13131
+CONF-2017736). This work was supported in part by LLNL              [12] A. Cheng, S. Liu, M. Pan, Z. Li, B. Wang, A. Krentsel, T. Xia,
+LDRD projects 25-ERD-058. This material is based upon                    M. Cemri, J. Park, S. Yang, J. Chen, L. Agrawal, A. Desai, J. Xing,
+                                                                         K. Sen, M. Zaharia, and I. Stoica, “Barbarians at the Gate: How
+work supported by the U.S. Department of Energy, Office of               AI is Upending Systems Research,” Oct. 2025. [Online]. Available:
+Science, Office of Advanced Scientific Computing Research,               https://doi.org/10.48550/arXiv.2510.06189
+[13] A. Sharma, “Openevolve: an open-source evolutionary cod-                          Compilation,” in Proceedings of the 23rd ACM/IEEE International
+     ing     agent,”    2025.    [Online].    Available:    https://github.com/        Symposium on Code Generation and Optimization, ser. CGO ’25. New
+     algorithmicsuperintelligence/openevolve                                           York, NY, USA: Association for Computing Machinery, Mar. 2025, pp.
+[14] J.-B. Mouret and J. Clune, “Illuminating search spaces by mapping                 507–522. [Online]. Available: https://doi.org/10.1145/3696443.3708939
+     elites,” Apr. 2015. [Online]. Available: https://doi.org/10.48550/arXiv.     [29] D. Nichols, K. Parasyris, C. Jekel, A. Bhatele, and H. Menon,
+     1504.04909                                                                        “Integrating performance tools in model reasoning for gpu
+[15] B. van Werkhoven, “Kernel tuner: A search-optimizing gpu code auto-               kernel optimization,” 2025, https://doi.org/10.48550/arXiv.2510.17158.
+     tuner,” Future Generation Computer Systems, vol. 90, pp. 347–358,                 [Online]. Available: https://arxiv.org/abs/2510.17158
+     2019. [Online]. Available: https://doi.org/10.1016/j.future.2018.08.004      [30] D. Nichols, P. Polasam, H. Menon, A. Marathe, T. Gamblin, and
+[16] T. Chen, T. Moreau, Z. Jiang, L. Zheng, E. Yan, M. Cowan, H. Shen,                A. Bhatele, “ Performance-Aligned LLMs for Generating Fast HPC
+     L. Wang, Y. Hu, L. Ceze, C. Guestrin, and A. Krishnamurthy, “TVM: An              Code ,” IEEE Transactions on Parallel & Distributed Systems, no. 01,
+     Automated End-to-End Optimizing Compiler for Deep Learning,” Feb.                 pp. 1–12, Mar. 5555, https://doi.org/10.1109/TPDS.2026.3675550.
+     2018. [Online]. Available: https://doi.org/10.48550/arXiv.1802.04799              [Online]. Available: https://doi.ieeecomputersociety.org/10.1109/TPDS.
+[17] L. Zheng, C. Jia, M. Sun, Z. Wu, C. H. Yu, A. Haj-Ali,                            2026.3675550
+     Y. Wang, J. Yang, D. Zhuo, K. Sen, J. E. Gonzalez, and I. Stoica,            [31] W. Kwon, Z. Li, S. Zhuang, Y. Sheng, L. Zheng, C. H. Yu, J. E.
+     “Ansor: Generating high-performance tensor programs for deep                      Gonzalez, H. Zhang, and I. Stoica, “Efficient Memory Management
+     learning,” arXiv, 2020, oSDI 2020 (arXiv version). [Online]. Available:           for Large Language Model Serving with PagedAttention,” Sep. 2023,
+     https://doi.org/10.48550/arXiv.2006.06762                                         arXiv:2309.06180 [cs]. [Online]. Available: https://doi.org/10.48550/
+[18] J. Shao, X. Zhou, S. Feng, B. Hou, R. Lai, H. Jin, W. Lin, M. Masuda,             arXiv.2309.06180
+     C. H. Yu, and T. Chen, “Tensor program optimization with probabilistic       [32] I. Karlin, J. Keasler, and J. R. Neely, “Lulesh 2.0 updates and changes,”
+     programs,” arXiv, 2022, accepted to NeurIPS 2022 (arXiv version).                 Lawrence Livermore National Laboratory (LLNL), Tech. Rep., 07
+     [Online]. Available: https://doi.org/10.48550/arXiv.2205.13603                    2013. [Online]. Available: https://doi.org/10.2172/1090032
+[19] A. Adams, K. Ma, L. Anderson, R. Baghdadi, T.-M. Li, M. Gharbi,              [33] P. T. Lin, M. A. Heroux, R. F. Barrett, and A. B. Williams, “Assessing
+     B. Steiner, S. Johnson, K. Fatahalian, F. Durand, and J. Ragan-Kelley,            a mini-application as a performance proxy for a finite element method
+     “Learning to optimize halide with tree search and random programs,”               engineering application,” Concurrency and Computation: Practice and
+     ACM Transactions on Graphics, vol. 38, no. 4, pp. 121:1–121:12,                   Experience, vol. 27, no. 17, pp. 5374–5389, 2015. [Online]. Available:
+     2019. [Online]. Available: https://doi.org/10.1145/3306346.3322967                https://doi.org/10.1002/cpe.3587
+[20] P. Tillet, H. T. Kung, and D. Cox, “Triton: An intermediate language         [34] A. Danalis, G. Marin, C. McCurdy, J. S. Meredith, P. C.
+     and compiler for tiled neural network computations,” in Proceedings of            Roth, K. Spafford, V. Tipparaju, and J. S. Vetter, “The scalable
+     the 3rd ACM SIGPLAN International Workshop on Machine Learning                    heterogeneous computing (shoc) benchmark suite,” in Proceedings
+     and Programming Languages (MAPL 2019), 2019, pp. 10–19. [Online].                 of the 3rd Workshop on General-Purpose Computation on Graphics
+     Available: https://doi.org/10.1145/3315508.3329973                                Processing Units, ser. GPGPU-3. New York, NY, USA: Association
+[21] A. H. Ashouri, A. Bignoli, G. Palermo, C. Silvano, S. Kulkarni, and               for Computing Machinery, 2010, p. 63–74. [Online]. Available:
+     J. Cavazos, “Micomp: Mitigating the compiler phase-ordering problem               https://doi.org/10.1145/1735688.1735702
+     using optimization sub-sequences and machine learning,” ACM Trans.           [35] M. R. Norman, “miniweather,” [Computer Software], March 2020.
+     Archit. Code Optim., vol. 14, no. 3, Sep. 2017. [Online]. Available:              [Online]. Available: https://doi.org/10.11578/dc.20201001.88
+     https://doi.org/10.1145/3124452                                              [36] Z. Jin and J. S. Vetter, “A Benchmark Suite for Improving
+[22] C. Cummins, B. Wasti, J. Guo, B. Cui, J. Ansel, S. Gomez,                         Performance Portability of the SYCL Programming Model,” in 2023
+     S. Jain, J. Liu, O. Teytaud, B. Steiner, Y. Tian, and H. Leather,                 IEEE International Symposium on Performance Analysis of Systems
+     “Compilergym: Robust, performant compiler optimization environments               and Software (ISPASS), Apr. 2023, pp. 325–327. [Online]. Available:
+     for ai research,” in 2022 IEEE/ACM International Symposium on Code                https://doi.org/10.1109/ISPASS57527.2023.00041
+     Generation and Optimization (CGO), 2022, pp. 92–105. [Online].               [37] J. Bergstra, R. Bardenet, Y. Bengio, and B. Kégl, “Algorithms for
+     Available: https://doi.org/10.1109/CGO53902.2022.9741258                          hyper-parameter optimization,” in Proceedings of the 25th International
+[23] D. Beckingsale, O. Pearce, I. Laguna, and T. Gamblin, “Apollo:                    Conference on Neural Information Processing Systems, ser. NIPS’11.
+     Reusable models for fast, dynamic tuning of input-dependent code,”                Red Hook, NY, USA: Curran Associates Inc., Dec. 2011,
+     in 2017 IEEE International Parallel and Distributed Processing                    pp.     2546–2554,       https://dl.acm.org/doi/10.5555/2986459.2986743.
+     Symposium (IPDPS). IEEE, 2017, pp. 307–316. [Online]. Available:                  [Online].               Available:             https://papers.nips.cc/paper/
+     https://doi.org/10.1109/IPDPS.2017.38                                             4443-algorithms-for-hyper-parameter-optimization
+[24] C. Wood, G. Georgakoudis, D. Beckingsale, D. Poliakoff, A. Gimenez,          [38] OpenAI, S. Agarwal, L. Ahmad, J. Ai, S. Altman, A. Applebaum,
+     K. Huck, A. Malony, and T. Gamblin, “Artemis: Automatic                           E. Arbus, R. K. Arora, Y. Bai, B. Baker, H. Bao, B. Barak, A. Bennett,
+     runtime tuning of parallel execution parameters using machine                     T. Bertao, N. Brett, E. Brevdo, G. Brockman, S. Bubeck, C. Chang,
+     learning,” in High Performance Computing, B. L. Chamberlain, A.-L.                K. Chen, M. Chen, E. Cheung, A. Clark, D. Cook, M. Dukhan,
+     Varbanescu, H. Ltaief, and P. Luszczek, Eds. Cham: Springer                       C. Dvorak, K. Fives, V. Fomenko, T. Garipov, K. Georgiev, M. Glaese,
+     International Publishing, 2021, pp. 453–472. [Online]. Available:                 T. Gogineni, A. Goucher, L. Gross, K. G. Guzman, J. Hallman,
+     https://doi.org/10.1007/978-3-030-78713-4 24                                      J. Hehir, J. Heidecke, A. Helyar, H. Hu, R. Huet, J. Huh, S. Jain,
+[25] H. Menon, A. Bhatele, and T. Gamblin, “Auto-tuning parameter                      Z. Johnson, C. Koch, I. Kofman, D. Kundel, J. Kwon, V. Kyrylov, E. Y.
+     choices in hpc applications using bayesian optimization,” in 2020                 Le, G. Leclerc, J. P. Lennon, S. Lessans, M. Lezcano-Casado, Y. Li,
+     IEEE International Parallel and Distributed Processing Symposium                  Z. Li, J. Lin, J. Liss, Lily, Liu, J. Liu, K. Lu, C. Lu, Z. Martinovic,
+     (IPDPS), 2020, pp. 831–840. [Online]. Available: https://doi.org/10.              L. McCallum, J. McGrath, S. McKinney, A. McLaughlin, S. Mei,
+     1109/IPDPS47924.2020.00090                                                        S. Mostovoy, T. Mu, G. Myles, A. Neitz, A. Nichol, J. Pachocki,
+[26] Y. Liu, W. M. Sid-Lakhdar, O. Marques, X. Zhu, C. Meng,                           A. Paino, D. Palmie, A. Pantuliano, G. Parascandolo, J. Park, L. Pathak,
+     J. W. Demmel, and X. S. Li, “Gptune: Multitask learning for                       C. Paz, L. Peran, D. Pimenov, M. Pokrass, E. Proehl, H. Qiu,
+     autotuning exascale applications,” in Proceedings of the 26th                     G. Raila, F. Raso, H. Ren, K. Richardson, D. Robinson, B. Rotsted,
+     ACM SIGPLAN Symposium on Principles and Practice of Parallel                      H. Salman, S. Sanjeev, M. Schwarzer, D. Sculley, H. Sikchi, K. Simon,
+     Programming, ser. PPoPP ’21. New York, NY, USA: Association                       K. Singhal, Y. Song, D. Stuckey, Z. Sun, P. Tillet, S. Toizer,
+     for Computing Machinery, 2021, p. 234–246. [Online]. Available:                   F. Tsimpourlas, N. Vyas, E. Wallace, X. Wang, M. Wang, O. Watkins,
+     https://doi.org/10.1145/3437801.3441621                                           K. Weil, A. Wendling, K. Whinnery, C. Whitney, H. Wong, L. Yang,
+[27] R. Mijaković, M. Firbach, and M. Gerndt, “An architecture for                    Y. Yang, M. Yasunaga, K. Ying, W. Zaremba, W. Zhan, C. Zhang,
+     flexible auto-tuning: The periscope tuning framework 2.0,” in                     B. Zhang, E. Zhang, and S. Zhao, “gpt-oss-120b & gpt-oss-20b
+     2016 2nd International Conference on Green High Performance                       Model Card,” Aug. 2025, arXiv:2508.10925 [cs]. [Online]. Available:
+     Computing (ICGHPC), 2016, pp. 1–9. [Online]. Available: https:                    https://doi.org/10.48550/arXiv.2508.10925
+     //doi.org/10.1109/ICGHPC.2016.7508066                                        [39] A. Singh, A. Fry, A. Perelman, A. Tart, A. Ganesh, A. El-Kishky,
+[28] G. Georgakoudis, K. Parasyris, and D. Beckingsale, “Proteus: Portable             A. McLaughlin, A. Low, A. J. Ostrow, A. Ananthram, A. Nathan,
+     Runtime Optimization of GPU Kernel Execution with Just-in-Time                    A. Luo, A. Helyar, A. Madry, A. Efremov, A. Spyra, A. Baker-
+Whitcomb, A. Beutel, A. Karpenko, A. Makelov, A. Neitz, A. Wei,                     Y. Liu, Z. Stubenvoll, Z. Dou, Z. Wu, and Z. Wang, “OpenAI GPT-5
+A. Barr, A. Kirchmeyer, A. Ivanov, A. Christakis, A. Gillespie, A. Tam,             System Card,” Dec. 2025, arXiv:2601.03267 [cs]. [Online]. Available:
+A. Bennett, A. Wan, A. Huang, A. M. Sandjideh, A. Yang, A. Kumar,                   https://doi.org/10.48550/arXiv.2601.03267
+A. Saraiva, A. Vallone, A. Gheorghe, A. G. Garcia, A. Braunstein,              [40] M. Clark, R. Babich, K. Barros, R. Brower, and C. Rebbi, “Solving
+A. Liu, A. Schmidt, A. Mereskin, A. Mishchenko, A. Applebaum,                       lattice qcd systems of equations using mixed precision solvers on gpus,”
+A. Rogerson, A. Rajan, A. Wei, A. Kotha, A. Srivastava, A. Agrawal,                 Computer Physics Communications, vol. 181, no. 9, pp. 1517–1528,
+A. Vijayvergiya, A. Tyra, A. Nair, A. Nayak, B. Eggers, B. Ji,                      2010. [Online]. Available: https://doi.org/10.1016/j.cpc.2010.05.002
+B. Hoover, B. Chen, B. Chen, B. Barak, B. Minaiev, B. Hao, B. Baker,
+B. Lightcap, B. McKinzie, B. Wang, B. Quinn, B. Fioca, B. Hsu,
+B. Yang, B. Yu, B. Zhang, B. Brenner, C. R. Zetino, C. Raymond,
+C. Lugaresi, C. Paz, C. Hudson, C. Whitney, C. Li, C. Chen, C. Cole,
+C. Voss, C. Ding, C. Shen, C. Huang, C. Colby, C. Hallacy, C. Koch,
+C. Lu, C. Kaplan, C. Kim, C. J. Minott-Henriques, C. Frey, C. Yu,
+C. Czarnecki, C. Reid, C. Wei, C. Decareaux, C. Scheau, C. Zhang,
+C. Forbes, D. Tang, D. Goldberg, D. Roberts, D. Palmie, D. Kappler,
+D. Levine, D. Wright, D. Leo, D. Lin, D. Robinson, D. Grabb,
+D. Chen, D. Lim, D. Salama, D. Bhattacharjee, D. Tsipras, D. Li,
+D. Yu, D. J. Strouse, D. Williams, D. Hunn, E. Bayes, E. Arbus,
+E. Akyurek, E. Y. Le, E. Widmann, E. Yani, E. Proehl, E. Sert,
+E. Cheung, E. Schwartz, E. Han, E. Jiang, E. Mitchell, E. Sigler,
+E. Wallace, E. Ritter, E. Kavanaugh, E. Mays, E. Nikishin, F. Li,
+F. P. Such, F. d. A. B. Peres, F. Raso, F. Bekerman, F. Tsimpourlas,
+F. Chantzis, F. Song, F. Zhang, G. Raila, G. McGrath, G. Briggs,
+G. Yang, G. Parascandolo, G. Chabot, G. Kim, G. Zhao, G. Valiant,
+G. Leclerc, H. Salman, H. Wang, H. Sheng, H. Jiang, H. Wang, H. Jin,
+H. Sikchi, H. Schmidt, H. Aspegren, H. Chen, H. Qiu, H. Lightman,
+I. Covert, I. Kivlichan, I. Silber, I. Sohl, I. Hammoud, I. Clavera, I. Lan,
+I. Akkaya, I. Kostrikov, I. Kofman, I. Etinger, I. Singal, J. Hehir, J. Huh,
+J. Pan, J. Wilczynski, J. Pachocki, J. Lee, J. Quinn, J. Kiros, J. Kalra,
+J. Samaroo, J. Wang, J. Wolfe, J. Chen, J. Wang, J. Harb, J. Han,
+J. Wang, J. Zhao, J. Chen, J. Yang, J. Tworek, J. Chand, J. Landon,
+J. Liang, J. Lin, J. Liu, J. Wang, J. Tang, J. Yin, J. Jang, J. Morris,
+J. Flynn, J. Ferstad, J. Heidecke, J. Fishbein, J. Hallman, J. Grant,
+J. Chien, J. Gordon, J. Park, J. Liss, J. Kraaijeveld, J. Guay, J. Mo,
+J. Lawson, J. McGrath, J. Vendrow, J. Jiao, J. Lee, J. Steele, J. Wang,
+J. Mao, K. Chen, K. Hayashi, K. Xiao, K. Salahi, K. Wu, K. Sekhri,
+K. Sharma, K. Singhal, K. Li, K. Nguyen, K. Gu-Lemberg, K. King,
+K. Liu, K. Stone, K. Yu, K. Ying, K. Georgiev, K. Lim, K. Tirumala,
+K. Miller, L. Ahmad, L. Lv, L. Clare, L. Fauconnet, L. Itow, L. Yang,
+L. Romaniuk, L. Anise, L. Byron, L. Pathak, L. Maksin, L. Lo, L. Ho,
+L. Jing, L. Wu, L. Xiong, L. Mamitsuka, L. Yang, L. McCallum,
+L. Held, L. Bourgeois, L. Engstrom, L. Kuhn, L. Feuvrier, L. Zhang,
+L. Switzer, L. Kondraciuk, L. Kaiser, M. Joglekar, M. Singh, M. Shah,
+M. Stratta, M. Williams, M. Chen, M. Sun, M. Cayton, M. Li,
+M. Zhang, M. Aljubeh, M. Nichols, M. Haines, M. Schwarzer,
+M. Gupta, M. Shah, M. Huang, M. Dong, M. Wang, M. Glaese,
+M. Carroll, M. Lampe, M. Malek, M. Sharman, M. Zhang, M. Wang,
+M. Pokrass, M. Florian, M. Pavlov, M. Wang, M. Chen, M. Wang,
+M. Feng, M. Bavarian, M. Lin, M. Abdool, M. Rohaninejad, N. Soto,
+N. Staudacher, N. LaFontaine, N. Marwell, N. Liu, N. Preston,
+N. Turley, N. Ansman, N. Blades, N. Pancha, N. Mikhaylin, N. Felix,
+N. Handa, N. Rai, N. Keskar, N. Brown, O. Nachum, O. Boiko,
+O. Murk, O. Watkins, O. Gleeson, P. Mishkin, P. Lesiewicz, P. Baltescu,
+P. Belov, P. Zhokhov, P. Pronin, P. Guo, P. Thacker, Q. Liu, Q. Yuan,
+Q. Liu, R. Dias, R. Puckett, R. Arora, R. T. Mullapudi, R. Gaon,
+R. Miyara, R. Song, R. Aggarwal, R. J. Marsan, R. Yemiru, R. Xiong,
+R. Kshirsagar, R. Nuttall, R. Tsiupa, R. Eldan, R. Wang, R. James,
+R. Ziv, R. Shu, R. Nigmatullin, S. Jain, S. Talaie, S. Altman,
+S. Arnesen, S. Toizer, S. Toyer, S. Miserendino, S. Agarwal, S. Yoo,
+S. Heon, S. Ethersmith, S. Grove, S. Taylor, S. Bubeck, S. Banesiu,
+S. Amdo, S. Zhao, S. Wu, S. Santurkar, S. Zhao, S. R. Chaudhuri,
+S. Krishnaswamy, Shuaiqi, Xia, S. Cheng, S. Anadkat, S. P. Fishman,
+S. Tobin, S. Fu, S. Jain, S. Mei, S. Egoian, S. Kim, S. Golden,
+S. Q. Mah, S. Lin, S. Imm, S. Sharpe, S. Yadlowsky, S. Choudhry,
+S. Eum, S. Sanjeev, T. Khan, T. Stramer, T. Wang, T. Xin, T. Gogineni,
+T. Christianson, T. Sanders, T. Patwardhan, T. Degry, T. Shadwell,
+T. Fu, T. Gao, T. Garipov, T. Sriskandarajah, T. Sherbakov, T. Kaftan,
+T. Hiratsuka, T. Wang, T. Song, T. Zhao, T. Peterson, V. Kharitonov,
+V. Chernova, V. Kosaraju, V. Kuo, V. Pong, V. Verma, V. Petrov,
+W. Jiang, W. Zhang, W. Zhou, W. Xie, W. Zhan, W. McCabe,
+W. DePue, W. Ellsworth, W. Bain, W. Thompson, X. Chen, X. Qi,
+X. Xiang, X. Shi, Y. Dubois, Y. Yu, Y. Khakbaz, Y. Wu, Y. Qian, Y. T.
+Lee, Y. Chen, Y. Zhang, Y. Xiong, Y. Tian, Y. Cha, Y. Bai, Y. Yang,
+Y. Yuan, Y. Li, Y. Zhang, Y. Yang, Y. Jin, Y. Jiang, Y. Wang, Y. Wang,
+

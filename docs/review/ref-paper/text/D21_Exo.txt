@@ -1,0 +1,1194 @@
+        Exocompilation for Productive Programming of
+                   Hardware Accelerators
+                Yuka Ikarashi∗                           Gilbert Louis Bernstein∗                               Alex Reinking
+                MIT CSAIL, USA                                 UC Berkeley, USA                                UC Berkeley, USA
+
+                                           Hasan Genc                              Jonathan Ragan-Kelley
+                                         UC Berkeley, USA                                MIT CSAIL, USA
+
+Abstract                                                                        ACM Reference Format:
+High-performance kernel libraries are critical to exploiting                    Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc,
+                                                                                and Jonathan Ragan-Kelley. 2022. Exocompilation for Productive
+accelerators and specialized instructions in many applica-
+                                                                                Programming of Hardware Accelerators. In Proceedings of the 43rd
+tions. Because compilers are difficult to extend to support                     ACM SIGPLAN International Conference on Programming Language
+diverse and rapidly-evolving hardware targets, and auto-                        Design and Implementation (PLDI ’22), June 13ś17, 2022, San Diego,
+matic optimization is often insufficient to guarantee state-                    CA, USA. ACM, New York, NY, USA, 16 pages. https://doi.org/10.
+of-the-art performance, these libraries are commonly still                      1145/3519939.3523446
+coded and optimized by hand, at great expense, in low-level
+C and assembly. To better support development of high-                          1 Introduction
+performance libraries for specialized hardware, we propose                      Modern computers are increasingly comprised of accelera-
+a new programming language, Exo, based on the principle of                      tors. From neural and cryptography engines, to image signal
+exocompilation: externalizing target-specific code generation                   processors, to GPUs, a state-of-the-art system-on-chip (SoC)
+support and optimization policies to user-level code. Exo                       today includes dozens of different specialized accelerators.
+allows custom hardware instructions, specialized memories,                      Even within their main CPUs, performance improvement
+and accelerator configuration state to be defined in user li-                   increasingly comes via new instructions performed by spe-
+braries. It builds on the idea of user scheduling to externalize                cialized functional units. This specialized hardware is or-
+hardware mapping and optimization decisions. Schedules                          ders of magnitude more efficient than software running on
+are defined as composable rewrites within the language, and                     general-purpose hardware, but most applications are only
+we develop a set of effect analyses which guarantee program                     able to realize this performance and efficiency insofar as key
+equivalence and memory safety through these transforma-                         low-level libraries of high-performance kernels (e.g., BLAS,
+tions. We show that Exo enables rapid development of state-                     cuDNN, MKL, etc.) are optimized to exploit the hardware.
+of-the-art matrix-matrix multiply and convolutional neural                         While the role played by high-performance kernel libraries
+network kernels, for both an embedded neural accelerator                        is increasingly critical, there is little programming language
+and x86 with AVX-512 extensions, in a few dozen lines of                        support for the performance engineers who write them.
+code each.                                                                      Progress continues to be made after decades of effort on
+                                                                                fully-automatic compiler optimization, but state-of-the-art
+CCS Concepts: • Software and its engineering → Do-                              kernelsÐfrom linear algebra, to deep learning, to signal pro-
+main specific languages.                                                        cessing and cryptographyÐare still predominantly written
+Keywords: program optimization, hardware accelerators,                          by hand, directly in low-level C and hardware-specific in-
+user-schedulable languages, instruction abstraction, sched-                     trinsics or assembly, or with lightweight metaprogramming
+uling, user-extensible backend & scheduling                                     (e.g., macros or C++ templates) of such low-level code. As a
+                                                                                result, developing and tuning these libraries is enormously
+                                                                                labor intensive, limiting the range of accelerated routines and
+∗ Both authors contributed equally to this paper
+                                                                                creating barriers to deploying new or improved accelerators.
+                                                                                   Developing accelerated high-performance libraries is a
+                                                                                unique software engineering task, with several unusual char-
+                                                                                acteristics. First, in contrast to conventional programs on
+                                                                                general-purpose processors, the hardware-software inter-
+This work is licensed under a Creative Commons Attribution 4.0 Interna-         faces to accelerators are both complexÐincluding special-
+tional License.
+                                                                                ized memories, exposed configuration state, and complex
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+                                                                                operationsÐand highly diverse, with different complexities
+© 2022 Copyright held by the owner/author(s).                                   unique to each accelerator. Second, the rates of change at dif-
+ACM ISBN 978-1-4503-9265-5/22/06.                                               ferent levels in the stackÐfrom applications to hardware
+https://doi.org/10.1145/3519939.3523446                                         ISAÐare inverted: accelerator architectures change more
+
+
+
+                                                                          703
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA     Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+
+rapidly than the essential functions which run on them (e.g.,             libraries [12]. Nonetheless, accelerator configuration intro-
+mobile phone SoCs are rebuilt every year, with major re-                  duces global mutable state which breaks the classic łstatic
+visions to nearly every accelerator block, while the BLAS                 control programž assumption, and requires introducing ap-
+standard changes much more slowly), and the implementa-                   proximation into the analyses. Our analyses are then de-
+tion of these functions to most efficiently use the hardware is           fined in a ternary logic, which distinguishes effects which
+iterated more quickly, still. This is especially acute during ac-         definitely occur (necessary for, e.g., eliminating redundant
+celerator development, where target application workloads                 setting of configuration state) from those which maybe oc-
+are often fixed, while both the hardware architecture and                 cur (relevant for reasoning about the statement reorderings
+kernels mapping to it are iteratively co-designed to maximize             which emerge from many loop transformations).
+performance and efficiency.                                                  Finally, we perform a series of case studies applying Exo
+   In this paper, we propose exocompilation as a new ap-                  to optimizing high-performance kernels for specialized hard-
+proach to programming language and compiler support for                   ware. We develop user-level backends for the Berkeley Gem-
+developing hardware-accelerated high-performance libraries.               mini neural network accelerator [16] (a software-controlled
+The principle of exocompilation is to externalize as much                 systolic array similar to many TPU-like architectures) and
+accelerator-specific code-generation logic and optimization               x86-64 with AVX-512. For each target, we focus on opti-
+policy from the compiler as possible, instead exposing them               mizing matrix multiply and convolutional neural network
+at the user level to high-performance library writers. Specif-            layers Ð among the most highly-optimized kernels in com-
+ically, we externalize accelerator specification to user-level            mon libraries. Using Exo, we were able to easily develop
+libraries, and we build on the idea of user scheduling, popular-          implementations competitive with state-of-the-art libraries
+ized by languages like Halide and TVM [8, 29], to externalize             in a few days and a few dozen lines of code.
+hardware mapping and optimization decisions.
+   We develop a new language and compiler called Exo based                2 Example
+on this principle of exocompilation. Exo allows custom hard-
+                                                                          Today’s large machine learning models (and scientific com-
+ware instructions to be user-defined and abstracted as pro-
+                                                                          puting) rely on highly tuned matrix-matrix multiplication
+cedures. It also allows specialized memories and accelerator
+                                                                          kernels (aka. GEMM). In order to introduce Exo, we will
+configuration state to be defined in user code, without modi-
+                                                                          show how to write and optimize such GEMM kernels, target-
+fying the core compiler. User scheduling enables a rich space
+                                                                          ing one to an accelerator ISA designed to resemble machine
+of optimization and hardware mapping choices to be directly
+                                                                          learning accelerators. These accelerators all focus on the ef-
+explored by the performance engineer, rather than requiring
+                                                                          ficient execution of small (e.g. 16 × 16), dense matrix-matrix
+an automated optimizer to always make perfect decisions.
+                                                                          multiplication instructions.
+   In contrast to optimization by manually rewriting low-
+                                                                             Optimizing these kernels is primarily an exercise in or-
+level code, scheduling transformations are concise and safe.
+                                                                          chestrating data movement, and only secondarily a matter
+They elide many details like array and loop re-indexing
+                                                                          of selecting compute instructions, such as the actual matrix
+(which can be automatically inferred), while guaranteeing
+                                                                          multiplication primitive. Therefore, we need to explicitly
+both functional equivalence and memory safety. Different
+                                                                          schedule loads and stores from custom, explicitly managed
+schedules best optimize the same library function for differ-
+                                                                          accelerator memories. Lastly, much of the behavior of hard-
+ent hardware, or even for different parameter values, and
+                                                                          ware accelerators is controlled by infrequently changing con-
+specialized versions for each case can be generated from a
+                                                                          figuration state. Instructions to configure such state usually
+single source algorithm. Arbitrary program fragments can
+                                                                          flush the accelerator pipeline.
+be replaced during scheduling with equivalent user-defined
+                                                                             To model a particular hardware accelerator, users must de-
+accelerator instructions, or specialized subroutines, using
+                                                                          fine custom memories, instructions and configuration state.
+a unification procedure that automates the transformation
+                                                                          This work is done once per accelerator, written as a hardware
+of essential arguments and array indexing. Finally, in con-
+                                                                          library. Throughout the example, we will indicate whether
+trast to languages like Halide and TVM, Exo implements
+                                                                          each piece of code lives in the application (GEMM) or can be
+user scheduling via composable rewrite rules. This allows
+                                                                          abstracted out into a reusable description of the hardware.
+the scheduling language itself to be easily extended, since
+each operator defines an independent rewrite, rather than
+                                                                          2.1   Exo Procedures, Compilation, and Scheduling
+interacting with all others in a monolithic lowering process.
+   We explore what is required of safety analyses for such a              Consider matrix-matrix multiplication, written in Exo:
+language, and define a set of effect analyses which support                  @proc
+guarantees of program equivalence and memory safety af-                      def gemm(A: R[128, 128] @ DRAM, B: ..., C: ...):
+                                                                               for i in seq(0, 128):
+ter scheduling (ğ5). We make the simplifying assumption of
+                                                                                 for j in seq(0, 128):                  in app.py
+affine loops and array indexing, which has been shown to be                        for k in seq(0, 128):
+sufficient for many kernels of interest in high-performance                          C[i, j] += A[i, k] * B[k, j]
+
+
+
+
+                                                                    704
+Exocompilation for Productive Programming of Hardware Accelerators                              PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+
+
+  Exo is embedded in Python, and the function decorator                    explicitly disables code generation for reading, writing and
+@proc indicates the beginning of an Exo function. Function                 accumulating into individual locations, preventing direct
+arguments are given by the syntax                                          access from C. Instead, we will only allow custom instructions
+             ⟨𝑛𝑎𝑚𝑒⟩:⟨𝑡𝑦𝑝𝑒⟩[⟨𝑠𝑖𝑧𝑒⟩] @ ⟨𝑚𝑒𝑚𝑜𝑟𝑦⟩                              (see below) to access this custom memory.
+                                                                              Supposing we have written custom accumulator and
+R is an abstract type for all numeric data types, which can                scratchpad memories, we use stage_mem scheduling oper-
+be specialized to specific precision types such as f32 and i8              ations to stage C, A, and B into these memories:
+via scheduling operations. For simplicity, the ⟨𝑠𝑖𝑧𝑒⟩ in this
+                                                                              def gemm(...):
+example is constant, but usually refers dependently to other                      res: R[...] @ ACCUMULATOR              in app.py
+function arguments. The @ symbol is a memory specification;                       a : R[...] @ SCRATCHPAD
+@DRAM means that the buffer is expected to be in DRAM.                            b : R[...] @ SCRATCHPAD
+Finally, for i in seq(0, 128) is a sequential for loop that                       for io in seq(0, 8):
+                                                                                      for jo in seq(0, 8):
+ranges from 0 to 127 (inclusive).
+                                                                                          ... # Load C to res
+   Exo compiles to C source code in the expected way:                                     for ko in seq(0, 8):
+   void gemm(float *A, float *B, float *C) {                                                  # Load A to a
+     for (int i=0; i<128; i++) {                                                              for ii in seq(0, 16):
+       for (int j=0; i<128; i++) {                                                                for ki in seq(0, 16):
+         for (int k=0; i<128; i++) {                                                                  a[...] = A[...]
+           C[128*i + j] += A[128*i + k] * B[128*k + j];                                       ... # Load B to b
+   } } } }                                                                                    # Matmul of a and b
+                                                                                              for ii in seq(0, 16):
+   In order to target our accelerator, we need to expose a                                        for ji in seq(0, 16):
+16 × 16 matrix-multiplication as the inner loop nest. We do                                           for ki in seq(0, 16):
+                                                                                                          res[..]+=a[..]*b[..]
+this by using scheduling operations to rewrite the procedure.                             ... # Store res to C
+In particular, we split(i,16,io,ii) (sim. for j, k) and then
+reorder() the loops (see ğ3.3) to produce the following tiled              2.3   Instructions
+matrix multiplication:
+                                                                           We can clearly see opportunities in the above code to map
+   def gemm(A: R[128, 128] @ DRAM, B: ..., C: ...):                        loops to semantically equivalent accelerator instructions.
+     for io in seq(0, 8):                                                  However, to do this safely and soundly, the compiler needs
+       for jo in seq(0, 8):                   in app.py
+         for ko in seq(0, 8):
+                                                                           definitions of our accelerator instructions in terms of Exo’s
+           for ii in seq(0, 16):                                           semantics. The key idea of exocompilation is to provide users
+             for ji in seq(0, 16):                                         with a framework for defining these instructions in libraries,
+               for ki in seq(0, 16):                                       without modifying the compiler itself. Below, we show an
+                 C[16*io+ii, 16*jo+ji] += A[..] * B[..]                    example of such a definition for the scratchpad load.
+                                                                              @instr("config_ld({src}.strides[0]);\n"
+2.2   Memories                                                                       "mvin({src}.data, {dst}.data, {m}, {n});")
+                                                                              def ld_data(n: size, m: size,
+Many acceleratorsÐincluding ours in this exampleÐhave ex-                                                               in hw_lib.py
+                                                                                          src: [R][n, m] @ DRAM,
+plicitly-managed memories. Performance critically depends                                 dst: [R][n, 16] @ SCRATCHPAD):
+on how data movement to and from these memories is inter-                         assert m <= 16
+leaved with other computation. Therefore Exo puts schedul-                        for i in seq(0, n):
+ing of data movement in the hands of the programmer. The                              for j in seq(0, m):
+                                                                                          dst[i,j] = src[i,j]
+first step in doing this, is to define custom memories on a
+per-accelerator basis. For example,                                        Notice that this function has been annotated with @instr
+   class ACCUMULATOR(Memory):
+                                                                           rather than @proc. This indicates that the declaration asserts
+       def alloc(...):
+                                             in hw_lib.py                  equivalence between the Exo code in the body and the C
+           return f"{prim_type} {name} = hw_malloc({sz});"                 code template (i.e. macro) in the annotation. The resulting
+       def free(...):                                                      ld_data function may be scheduled and called like any other
+           return f"hw_free({name});"                                      function, but Exo’s C code generator will instead emit the
+       def read(...): # also write, reduce
+           raise MemGenError('memory is not addressable')
+                                                                           C code łconfig_ld({src}.strides...)ž, with argument
+                                                                           placeholders {src} and {dst} substituted appropriately.
+   If a buffer is annotated with accumulator instead of                       Exo provides a replace() scheduling directive (ğ3.4) for
+DRAM, then these alloc and free macros will determine the                  matching code in one procedure with the body of another
+C code that is generated when that buffer is allocated or freed.           procedure (including an @instr like ld_data), then replac-
+(see ğ3) Furthermore, note that the accumulator memory                     ing the matched code with an appropriate procedure call.
+
+
+
+                                                                     705
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA      Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+
+2.4   Configuration State                                                last, we can replace the code in gemm with calls to ld_data
+We could issue this directive now to schedule the accelerator            and inline its definition.
+                                                                            def gemm(...):
+instructions, however, the C code has fused the expensive                       res: R[...] ...                         in app.py
+config_ld instruction to the mvin instruction we are really                     for io in seq(0, 8):
+interested in scheduling. Since the stride does not actually                        for jo in seq(0, 8):
+change during the kernel, this will cause the accelerator                               ... # Loading C to res
+pipeline to repeatedly flush and stall. We must somehow                                 for ko in seq(0, 8):
+                                                                                            config_ld_def(stride(A, 0))
+schedule the configuration instruction independently of the                                 real_ld_data(16, 16, A[...], a[...])
+actual load.                                                                            ... # etc. etc.
+   Therefore, we need a way to define hardware state. The                We will hoist the call to config_ld_def using scheduling
+following code models the stride configuration state in Exo.             operations reorder_stmts(), fission_after(), as well as
+   @config                                                               remove_loop(). Doing so will require Exo’s program analy-
+   class ConfigLoad:                             in hw_lib.py            sis to both reason about when different statements commute
+       src_stride : stride
+                                                                         (can be reordered) as well as when they are idempotent (allow-
+   @instr("config_ld({s});")                                             ing the loop to be removed). To further complicate matters,
+   def config_ld_def(s : stride):                                        the presence of global, mutable configuration state means
+       ConfigLoad.src_stride = s                                         that fully precise analyses are undecidable, and thus impossi-
+Here, ConfigLoad defines a global struct of configuration                ble in Exo. By using a ternary logic (ğ5), Exo can distinguish
+variables, here containing a single src_stride field that                between memory locations that are definitely written to (a
+models the state of the stride hardware parameter. We also               necessary condition for idempotency) and locations that are
+write an instruction definition, config_ld_def, that updates             maybe written to (the relevant condition for commutativity).
+the src_stride field. Now we can write a new instruction                    def gemm(...):
+for the 16 × 16 load without the config_ld setup:                               config_ld(stride(A, 0))                in app.py
+   @instr("mvin({src}.data, {dst}.data, {m}, {n});")                            res: R[...] ...
+   def real_ld_data(...):                                                       for io in seq(0, 8):
+       assert ConfigLoad.src_stride ==       in hw_lib.py                           for jo in seq(0, 8):
+              stride(src, 0)                                                            ... # Loading C to res
+       # same as ld_data                                                                for ko in seq(0, 8):
+                                                                                            real_ld_data(16, 16, A[...], a[...])
+Using scheduling instructions, we will rewrite the body of                              ... # etc. etc.
+ld_data into a call to config_ld_def(), followed by a call               All of the above code transformations are achievable using
+to real_ld_data(). First, we use the configwrite_at()                    the scheduling primitives discussed in Section 3. Full defi-
+scheduling operation to rewrite ld_data into the following:              nitions of the memory, configuration, and load instructions
+   def ld_data(...):                         in hw_lib.py                for the Gemmini accelerator can be found in supplemental
+       assert m <= 16
+       ConfigLoad.src_stride = stride(src, 0)
+                                                                         appendix G.1
+       for i in seq(0, n):
+           for j in seq(0, m):                                           3 The Exo Language and System
+               dst[i,j] = src[i,j]                                       The Exo system consists of an imperative programming lan-
+Unlike previous scheduling operations, configwrite_at()                  guage (ğ3.1), means of defining hardware targets via libraries
+only partially preserves procedure equivalenceÐthe new                   (ğ3.2), and a rewrite-based scheduling system (ğ3.3, 3.4). Fig-
+ld_data() is only equivalent up to the configuration state               ure 1 shows the Exo system from the standpoint of a particu-
+ConfigLoad.src_stride. In general, Exo needs to reason                   lar program being compiled. In this section, we explain each
+about this kind of program equivalence modulo configura-                 part of this process.
+tion state (see definition 4.1 and ğ6.2).
+   Since the statement ConfigLoad.src_stride = ... is                    3.1 The Exo Language
+equivalent to the body of config_ld_def, and the state-                  Exo is a familiar imperative language in the mold of the
+ment for i in seq(...):... is equivalent to the body of                  static control program model [12]. It supports for-loops, if-
+real_ld_data, we can now replace() the body of ld_data                   conditions, arrays and procedures, but not while-loops or
+with the two calls, as desired:                                          recursion. A BNF grammar for its formal core is defined
+   def ld_data(...):                                                     later (Fig. 3). In addition to that grammar, the full language
+       assert m <= 16                            in hw_lib.py
+                                                                         supports stride values and expressions, as well as memory
+       config_ld_def(stride(src, 0))
+       real_ld_data(n, m, src, dst)                                      annotations, both of which were shown in the example (ğ2).
+By following this same procedure, we can create instruction              1 Appendices are available as Supplemental Material on the ACM Digital
+
+abstractions for our 16x16 matmul and store instructions. At             Library.
+
+
+
+
+                                                                   706
+Exocompilation for Productive Programming of Hardware Accelerators                                              PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+
+                      User schedules via rewrites (§3.3)
+         Frontend
+                                                                                          3.1.1 Backend Checks: Precision and Memory. Type-
+                            .split()
+                            .reorder()                     Backend                        checking, bounds-checking, and assertion checking are all
+        Type Check          …                        Memory/Precision Check
+ *.exo Bounds Check         .unroll()                                         *.c         front-end checks on Exo code. By contrast, consistency of
+                            .inline()                Codegen User deﬁned (§3.2):
+       Assert Check         .replace() (§3.4)                  • Memory
+                                                                                          data-variable precision types as well as consistency of mem-
+                                                               • Conﬁg                    ory annotations are performed as back-end checks immedi-
+                                                               • Instructions
+                                                                                          ately prior to code generation. Exo requires all data-expres-
+                                                                                          sions to have consistent precision, (e.g. multiplying an f32
+                Figure 1. Exo system overview                                             and i8 is forbidden) but inserts type-casts as necessary just
+                                                                                          before writing or reducing data values.
+   Six relatively standard (but not universally adopted) fea-
+                                                                                          3.1.2 Code Generation. Exo is designed to generate hu-
+tures of Exo are worth discussing further: (1) control/data
+                                                                                          man-readable C-code that is more or less a syntactic trans-
+separation, (2) mutable global control state, (3) dependently
+                                                                                          lation of the corresponding Exo code. This enables the pro-
+typed arrays [38], (4) array windowing/slicing, (5) explicit
+                                                                                          grammer to more easily integrate Exo with existing tools
++= reduction primitives, and (6) static assertions.
+                                                                                          and workflows. There are a few non-obvious details with this
+   (1) Exo is built around a distinction between control and
+                                                                                          translation that merit discussion. First, all data values (in-
+data values. Control values (types int, bool, size, etc.)
+                                                                                          cluding scalars, buffers, and windows) are passed by pointer
+are constrained so that they may be analyzed more pre-
+                                                                                          rather than by value. This is necessary even in the case of
+cisely. Arithmetic on integer control values must be quasi-
+                                                                                          scalars to allow łreturningž modified scalar values to a caller.
+affine, meaning that values can only be multiplied, divided,
+                                                                                          Second, windows are compiled to structs containing both
+or modulo-ed by an integer literal. Expressions inside loop
+                                                                                          the data pointer and stride values, since the static size of
+bounds and branches must be control values. Meanwhile,
+                                                                                          a window is insufficient to compute a linear address into
+data values (types R, f32, i8, etc.) are floating-point or fixed-
+                                                                                          the underlying buffer. Lastly, we translate static assertions
+point numbers stored in scalars or arrays. There are no re-
+                                                                                          into compiler-specific optimization hints to help improve
+strictions on allowed computations between data values. (2)
+                                                                                          downstream analyses and optimizations.
+Configuration state (ğ2) is introduced via structs of variables
+using @config and modeled formally as global variables (ğ4).                              3.2   Hardware Targets as Libraries
+Unlike the other sources of control values, configuration
+                                                                                          To add support for a new hardware accelerator to Exo, pro-
+state is mutable. Consistent with the idea of static control
+                                                                                          grammers write a library, rather than a compiler backend.
+programs, Exo currently prohibits any dependence of control
+                                                                                          These libraries use three key features of the Exo language: (1)
+values on data-values, regardless of whether those control
+                                                                                          memories, (2) instructions, and (3) configuration state. Using
+variables are local or global.
+                                                                                          these features, an Exo programmer can hand-write code to
+   (3) Dependently typed arrays allow sizes to be specified
+                                                                                          target a given accelerator, or use scheduling to rewrite a
+by control value expressions of strictly positive value. Exo
+                                                                                          simple program into one targeting a given accelerator (ğ3.3).
+then performs static bounds checks, guaranteeing memory
+                                                                                             Defining hardware in libraries has two advantages over
+safety without incurring any of the costs of dynamic bounds
+                                                                                          defining hardware in compiler backends (as Halide, TVM,
+checks. This is made possible by the control/data separation
+                                                                                          LLVM and most compilers do). First, hardware vendors do
+idea. (4) Arrays in Exo are further extended with support
+                                                                                          not need to maintain compiler forks in order to protect pro-
+for windowing (aka. slicing) via the x[lo:hi] syntax. Cre-
+                                                                                          prietary details of their hardware. Second, the cost of adding
+ating a window does not copy data; instead, reading from
+                                                                                          support for new hardware is significantly reduced. Our ex-
+and writing to locations in a window accesses the under-
+                                                                                          perience adding support for new hardware to both Exo and
+lying buffer (e.g. if y = x[3:8] then y[2] == x[3+2]). In
+                                                                                          Halide suggests that the library approach requires at least
+particular, note that windows may be lower-dimensional
+                                                                                          an order of magnitude less development time.
+than their underlying buffers by slicing some indices, while
+point-accessing others. For instance, x[0:n,j] creates a 1-                               3.2.1 Memories. By default, all Exo buffers are assumed
+dimensional window on column j of matrix x. (5) In addition                               to reside in system DRAM and are managed using standard
+to primitive reading and writing, reduction via the += syn-                               malloc and free. However, hardware accelerators often re-
+tax is supported as a special commutative and associative                                 quire modeling buffers that are resident in special acceler-
+operation from the point of view of program analysis.                                     ator memories, are pinned to special address ranges in the
+   (6) Finally, we allow static assertions about control values                           global address space, or otherwise exhibit strange behavior.
+to be made at the beginning of procedures. These asser-                                   To support these scenarios, Exo allows users to tag buffer
+tions act as pre-conditions and not as dynamic tests. Program                             and window types with a memory annotation. For example,
+analysis within a procedure may assume its asserted pre-                                  x : f32[n] @ MEM says that the vector x lives in a custom
+conditions, whereas a calling procedure is only valid if it                               memory MEM. These custom memories are defined by sub-
+ensures that the callee’s pre-conditions are true.                                        classing a Memory base class (ğ2) and overloading methods.
+
+
+
+                                                                                    707
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA     Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+
+   Exo allows custom memories to change code generation                     Command                             Transform
+                                                                                                                for i:          for j:
+for buffer alloc, free, and windowing via string interpola-                 p.reorder(i,j)                                  ⇝
+                                                                                                                   for j:          for i:
+tion. The author of a custom memory chooses whether to                                                                          for io<I/c:
+allow standard reading and writing the buffer (e.g., if the                 p.split(i,c,io,ii)                  for i<I: ⇝
+                                                                                                                                   for ii<c:
+memory simply changes the memory management policy) or                                                                       for 0:
+                                                                            p.unroll(i)                         for i: ⇝
+disable all usual accessing of the memory. The latter option                                                                 ...
+is ideal for modeling hardware scratchpads, which should                    p.inline(foo)                       inline a callsite of foo in p
+                                                                            p.set_memory(a,MEM’)                a @ MEM ⇝ a @ MEM’
+only be accessed using custom instructions. Such improper
+                                                                            p.set_precision(a,typ’)             a : typ ⇝ a : typ’
+accesses are prevented by łbackend checks.ž In general, mem-                p.call_eqv(foo,foo’)                call foo’ at a callsite of foo
+ory annotations are ignored during scheduling.                                                                        a’ : R
+                                                                            p.bind_expr(a,a’)                   s ⇝ a’ = a
+3.2.2 Instructions. Instructions in Exo are procedures                                                                s[a ↦→ a’]
+that are annotated with a macro/string-template. For ex-                                                              a’ : R[]
+ample, given a vector load procedure with the signature                                                               for i:
+load(n : size, dst : f32[n], src : f32[n]), we can                          p.stage_mem(a,a’,s)                 s⇝
+                                                                                                                        a’ = a
+make it into an instruction by annotating it with @instr(                                                             s[a |↦→ a’]
+                                                                                                                      for i:
+"hw_ld({src},{dst},{n})") instead of @proc. When code                                                                   a = a’
+generating calls to instructions, this annotation string is used                                                      config = a
+instead of a sub-procedure call. Arguments are interpolated                 p.bind_config(config,a)             s⇝
+                                                                                                                      s[a ↦→ config]
+into the template as strings. This works as well for schedul-                                                   for i:         a : R
+ing fine-grained intrinsics as it does for coarse-grained calls             p.lift_alloc(a:R)                      a : R ⇝ for i:
+                                                                                                                   s             s
+to existing microkernels or library calls.
+                                                                                                                             for i:
+   As a result, the annotated Exo procedure has no effect on                                                    for i:
+                                                                                                                                s1
+code generation, but instead serves as a semantic specifica-                p.fission_after(s1)                    s1 ⇝
+                                                                                                                             for i:
+                                                                                                                   s2
+tion of the instruction for the purposes of checking cor-                                                                       s2
+rectness and program equivalence (for scheduling). This                     p.reorder_stmts(s1,s2)
+                                                                                                                s1
+                                                                                                                    ⇝
+                                                                                                                       s2
+approach to an instruction mechanism has the following                                                          s2     s1
+                                                                                                                      s
+benefits and tradeoffs. First, programmers need not learn                   p.configwrite_at(s,config,e)        s⇝
+                                                                                                                      config = e
+any additional specification language beyond Exo. Second,                   p.replace(s,foo)                    s ⇝ foo(ńinferredż)
+Exo entrusts programmers with the responsibility of veri-                                                             if e: s
+                                                                            p.add_guard(s,e)                    s⇝
+fying the link between the Exo procedure and annotation.                                                              else: s
+Third and finally, programmers can use instructions in clever                                                   for i:
+                                                                                                                             for i:
+                                                                                                                   s1
+ways, including as an escape hatch. For example, a prefetch                 p.fuse_loop(i)                               ⇝ s1
+                                                                                                                for i:
+instruction can be modeled using a no-op procedure and                                                             s2
+                                                                                                                                s2
+thereby be inserted anywhere.                                                                                   for i:           if c:
+                                                                            p.lift_if(if c: s)                                ⇝
+                                                                                                                   if c: s          for i: s
+3.2.3 Configuration State. As we saw in ğ2, Exo models                                                          for i in lo,hi:
+hardware configuration state via global structs of control                                                      ⇝
+                                                                            p.partition_loop(i,c)
+variables annotated by @config. When defining configura-                                                        for i in lo,c:
+tions, programmers have the choice of realizing them as                                                         for i in c,hi:
+DRAM-resident data or disabling direct access to the config-                                                    for i:
+                                                                            p.remove_loop(i)                             ⇝s
+                                                                                                                   s
+uration state (similar to disabling direct reading and writing
+of a memory). In the latter case, no global struct is generated.
+                                                                         Figure 2. Some primitive Exo scheduling operators. Each
+3.3   Scheduling via Rewrites                                            operator rewrites 𝑠 0 ⇝ 𝑠 1 within a procedure p. This sort of
+                                                                         rewrite based scheduling makes it easier to expand the list of
+Rather than directly writing code that uses a hardware li-
+                                                                         primitive operators, since the correctness of each operator
+brary, Exo users transform a simple program into an equiva-
+                                                                         is independent of the correctness of each other operator.
+lent, but more complex and high-performance version, tar-
+geted to the specific hardware accelerator. This transforma-
+tion is accomplished via successive rewriting of the applica-
+tionÐa process called scheduling.                                        rewritten procedure as output. Most of these operators re-
+   Because Exo is an embedded DSL, schedules are written                 quire pointing at a location within the procedure. In our
+as meta-programs in the host language (Python). Each prim-               prototype, this is accomplished via simple syntactic pattern
+itive scheduling operator (Figure 2) takes a procedure p plus            matching strings. For instance, src : _ points at the first
+some other arguments as input, and returns an equivalent,                allocation of a buffer named src, and for i in _: _ #2
+
+
+
+                                                                   708
+Exocompilation for Productive Programming of Hardware Accelerators                                PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+
+
+points at the third loop in p with an iteration variable named                If Exo did not support windowing, then we could deter-
+i. This API is currently being re-designed, but was sufficient             mine expressions for the unknown argument variables by
+to demonstrate the benefits of rewrite-based scheduling.                   symbolically solving the resulting linear system of equa-
+   Exo advances the idea of user-scheduling in two important               tions. However, the possibility of windowing expressions as
+ways. First, like Lift and Elevate [19, 31] but unlike Halide              arguments forces us to make categorical choices between
+and TVM, scheduling operators are rewrites of programs,                    different possible windowing expressions, resulting in dis-
+rather than arguments to a monolithic lowering process. As                 junctions as well as conjunctions of linear equalities. For
+a result, the implementation and correctness of a schedul-                 example, if replace is asked to infer a 1-dimensional window
+ing primitive is independent of each other primitive. This                 onto a 2-dimensional buffer x, it could infer an expression
+makes the Exo implementation much simpler and easier to                    of the form x[i,jlo:jhi] or of the form x[ilo:ihi,j]. To
+maintain. Importantly, Exo rewrites imperative rather than                 handle this complication, we observe that all inferred integer
+functional programs (Lift and Elevate). This makes checking                expressions must be affine combinations of the known, free
+the correctness of primitive rewrites more complex (ğ5,F).                 variables. Therefore, we can transform our symbolic linear
+   Second, Exo supports scheduling of programs decomposed                  system problem into a linear system in the unknown coeffi-
+into procedures. This happens via the inline(), call_eqv(),                cients of these affine expressions. Once encoded in this way,
+and replace() primitives. inline() simply inlines a proce-                 we can discharge the problem to an SMT solver.
+dure’s body at some call site, and replace() can be thought
+of as the inverse of inline() (see next section). call_eqv()               4 Formal Core Language
+on the other hand replaces a call to some sub-procedure f
+with a call to an equivalent sub-procedure f’. This equiva-                In order to define our program analysis, we provide a for-
+lence is tracked by provenance, since the Exo system records               mal definition of the core of Exo, including a denotational
+the sequence of transformations by which f was transformed                 semantics. The core idea is that statements denote store-
+into f’. This concept of an equivalent sub-procedure is com-               transforming functions of type Σ → Σ. Using these seman-
+                                                                           tics we can define equivalence of Exo programs as functional
+plicated by those scheduling primitives which pollute con-
+                                                                           equivalence of their denotations. A scheduling transforma-
+figuration state (e.g. bind_config()). To handle these, Exo
+tracks a lattice of different equivalence relations, modulo                tion can then be said to be safe when it transforms between
+different parts of the configuration state (ğ6).                           equivalent Exo programs.
+   This provenance tracking system also enables an impor-
+tant optimization: when constructing SMT queries we may                    4.1   Mathematical Model of Exo Programs
+use the simplest equivalent (including configuration) defini-              The main concept in our mathematical model of Exo pro-
+tion of a procedure when constructing SMT queries. This                    grams is the store, which represents the program state at
+is necessary to keep the cost of calling the solver low as                 any given point during its execution. The simplest model
+scheduling complicates a procedure.                                        of a store 𝜎 ∈ Σ would be a partial function from variable
+                                                                           names to values. However, we must complicate this naive
+                                                                           model in a few ways. Rather than present the full definitions
+3.4   Code Replacement & Instruction Selection
+                                                                           (available in a supplemental appendix), we will focus on a
+The replace() scheduling primitive takes a designated state-               high level gloss of the ideas here.
+ment block s and replaces it with a call to a designated sub-                 Control values are modeled as Boolean or integer values
+procedure foo. In particular, when foo is an @instr, this                  (in B and Z) while data values are modeled as real numbers
+rewriting performs instruction selection. In other cases, it               (in R). Names of variables are drawn from a set of identifiers
+allows Exo programmers to manage code size trade-offs, as                  Name. Additionally, we rely on exceptional values to capture
+well as more neatly abstract and organize their code.                      errors 𝜖 and unknown or uninitialized data ⊥. For simplicity,
+   Our implementation of replace() is based on a form of                   we assume that all built in functions on data (basic arithmetic
+unification modulo linear equalities. First, we attempt to                 and the math library) are total, so that e.g. 0/0 is not an error.
+unify (i.e. pattern match) the body of the sub-procedure foo                  The first complication is that we need to model buffers
+with the designated statement block s. When doing this,                    and windows. Buffers can be thought of as maps from co-
+the arguments of foo are designated as unknowns, the free                  ordinate tuples to data Z𝑚 → (R ⊎ {⊥, 𝜖}), where ⊥ desig-
+variables of s as known symbols and any symbols intro-                     nates uninitialized but allocated memory, whereas 𝜖 desig-
+duced/bound in the body of foo or within s are unified. The                nates out-of-bounds memory. These buffers are placed in
+ASTs are required to match exactly with respect to state-                  the store Σ at special addresses ℓ ∈ Name that are disjoint
+ments, and with respect to all expressions which are not                   from names used in the program. Then windows can be
+simply integer typed control. Equivalences between integer                 modeled as a pair of a buffer address ℓ and affine-indexing
+typed control expressions are recorded as a system of linear               function 𝜙 ∈ Z𝑛 → Z𝑚 . For instance, reading a window at
+equations to be solved in a second step.                                   coordinates 𝑖 would translate to the lookup 𝜎 (ℓ)(𝜙 (𝑖)).
+
+
+
+                                                                     709
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA        Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+
+   Having modeled buffers and windows, we can define stores                         𝜏𝑎 : ArgType F bool | int | R[𝑒 ∗ ]
+𝜎 ∈ Σ as partial functions from Name to buffers, windows,                            𝜏𝑠 : SigType F (𝑥 : 𝜏𝑎 ) → 𝜏𝑠 | unit
+or control values. In order to further capture the concept of                             𝜏 : Type F 𝜏𝑎 | R
+                                                                                   note: we use · ∗ to mean 0 or more
+program crashes (which should never happen for well-typed,
+well-bounded and assertion-satisfying programs) we expand                                𝑒 : Expr F 𝑥                            variables
+                                                                                                     | 𝑜𝑝(𝑒 ∗ )                  built-in operations
+the domain of stores to include the special value 𝜖. We may
+                                                                                                     | 𝑒[𝑒 ∗ ]                   array read
+assume that all functions are strict with respect to 𝜖, meaning                                      | win(𝑒, 𝑤 ∗ )              window expression
+that once a program crashes it remains crashed.                                    𝑤 : WinCoord F 𝑒                              point-access
+                                                                                                     | 𝑒. .𝑒                     interval-access
+4.2 Syntax, Semantics, and Well-Typed Programs
+                                                                                                                               
+                                                                                                 +, -, *, /, mod, and, or, not,
+                                                                                          op ∈                                    ∪ 𝐿𝑖𝑡𝑒𝑟𝑎𝑙𝑠
+                                                                                                 ==, <, <=, >, >=
+The syntax for the formal core of Exo is straightforward (Fig-
+ure 3). The denotation of a statement or procedure 𝑠 is written                          𝑠 : Stmt F 𝑠;𝑠                        sequencing
+S J𝑠K and is a function Σ → Σ. The full definition of denota-                                      | if 𝑒 then 𝑠               guards
+                                                                                                   | for 𝑥 in 𝑒..𝑒 do 𝑠        sequential loops
+tions for expressions, statements and procedures are deferred                                      | alloc 𝑥(𝑒 ∗ )             array allocation
+to a supplemental appendix (ğA). Note again that this core                                         | 𝑒[𝑒 ∗ ]= 𝑒                array write
+language makes no reference to user-defined instructions or                                        | 𝑒[𝑒 ∗ ]+= 𝑒               array reduce
+memories. This is because the core program analysis is blind                                       | 𝑥 =𝑒                      global write
+to those featuresÐwhich only affect code generation. This                                          | 𝑝(𝑒 ∗ )                   sub-procedure call
+separation is what allows us to make the program analysis                                               proc 𝑝 : 𝜏𝑠
+extensible to new hardware backends.                                                 𝑝𝑑𝑒 𝑓 : Proc F     assert 𝑒
+                                                                                                        do 𝑠
+   Our focus in this paper is not on basic type-checking
+(which is standard) or even bounds-checking and assertion-                                              globals (𝑥 : 𝜏) ∗
+                                                                                           𝐿 : Lib F
+checking (which are straightforward based on prior work                                                 𝑝𝑑𝑒 𝑓 ∗
+and repurposing our later analysis machinery). However, it
+is worth re-iterating what guarantees all of these front-end                       Figure 3. Abstract Syntax for Exo core language
+checks provide for Exo programs. First, all integer-valued
+control expressions are constrained to be quasi-affine. Sec-
+ond, all windowing and accessing of buffers and windows is                   5 Effect Analysis & Transformation of
+statically guaranteed to be in-bounds. Lastly, any procedure
+                                                                               Programs
+call is guaranteed to satisfy the asserted pre-conditions of
+the called procedure. Mutation of non-global control values                  Our analysis of Exo programs is based on an effect analysis.
+is also prohibited. The quasi-affine restriction in particular               An effect 𝑎 extracted from a statement 𝑠 characterizes which
+is what allows us to translate arbitrary control expressions                 functions 𝑓 : Σ → Σ the statement 𝑠 could possibly denote
+into SAT queries modulo the Linear Integer Arithmetic (LIA)                  S J𝑠K. This effect analysis allows us to determine when code
+theory, and thus discharge problems to an SMT solver.                        transformations like 𝑠 1 ;𝑠 2 ⇝ 𝑠 2 ;𝑠 1 and 𝑠 1 ;𝑠 2 ⇝ 𝑠 2 are valid.
+                                                                                This analysis will require us to define (1) effect-expressions
+4.3 Program Equivalence                                                      and environments, (2) a global symbolic data-flow analysis,
+Definition 4.1 (program equivalence). Let 𝑠 1, 𝑠 2 both be                   (3) location sets as a symbolic abstraction of store locations,
+Stmt or Proc. These two programs are equivalent, written                     and finally (4) effects as an abstraction of programs. We can
+𝑠 1  𝑠 2 when the store-transforming functions they denote                  then state safety conditions for various program rewrites
+are equivalent S J𝑠 1 K = S J𝑠 2 K on valid input storesÐi.e. stores         using these building blocks.
+which are not in an error state and satisfy any precondition
+assertions of 𝑠 1 and 𝑠 2 , which are equivalent.                            5.1 Ternary Logic
+                                                                             When extended with ⊥, B becomes a ternary logic with the
+   As we discussed earlier (ğ2), we often want to reason
+                                                                             values true (true or 𝑇 ), false (false or 𝐹 ), and unknown (⊥).
+about programs that are equivalent łup-to/excluding a set of
+                                                                             Intuitively, this ternary logic will allow us to distinguish
+globals Lž because many transformations end up polluting
+                                                                             between statements that are definitely true, and statements
+configuration state. We define a lattice of weaker equivalence
+                                                                             that may be true. As detailed in supplemental appendix B,
+relations:
+                                                                             this logic can be encoded in classical logic for the purposes
+Definition 4.2 (program equivalence modulo globals). Let                     of targeting SMT solvers.
+𝑠 1, 𝑠 2 both be Stmt or Proc, and let L ⊆ Name𝑔𝑙𝑜𝑏𝑎𝑙 be a set of               We define two additional operators for collapsing back
+globals to ignore. The two programs are equivalent łmodulo                   down from ternary to classical logic. 𝐷 𝑝 (łdefinitely 𝑝ž) is
+Lž, written 𝑠 1  L 𝑠 2 when ∀𝜎, 𝑥 ∉ L. S J𝑠 1 K 𝜎 𝑥 = S J𝑠 2 K 𝜎 𝑥,         defined by 𝐷𝑇 = 𝑇 , 𝐷⊥ = 𝐹 , and 𝐷𝐹 = 𝐹 ; 𝑀 𝑝 (łmaybe 𝑝ž)
+with the same caveats about valid input stores.                              is defined by 𝑀𝑇 = 𝑇 , 𝑀⊥ = 𝑇 , and 𝑀𝐹 = 𝐹 .
+
+
+
+                                                                       710
+Exocompilation for Productive Programming of Hardware Accelerators                                  PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+
+
+5.2   Effect Expressions                                                     These sets support a set membership predicate (_ ∈ _) :
+Effect Expressions both give us a way of expressing symbolic               (Name × EffExpr𝑛 ) → LocSet → EffExpr and an is-empty
+values and of encoding sentences in a first-order logic, for               predicate (_ = ∅) : LocSet → EffExpr, both in the expected
+discharging to an SMT solver.                                              way (see supplemental appendix D for details)
+
+Definition 5.1 (Effect Expressions). We define the following                  Note that because effect expressions are a ternary logic,
+grammar of effect-expressions                                              these location sets express upper and lower bounds on a set
+                                                                           of locations: points definitely not in the set, points definitely
+  𝑒𝑒 : EffExpr F 𝑥 | 𝑐 | ⊥ | op(𝑒𝑒 ∗ ) | 𝑒𝑒? 𝑒𝑒 else 𝑒𝑒 | ∀𝑥 .𝑒𝑒           in the set, and a penumbra of points ambiguously in the
+where every expression either has sort bool or sort int. The               set. We collapse these sets down to łclassical setsž using the
+operators are the same as the bool and int operators from                  aforementioned operators: 𝐷L meaning points definitely
+Figure 3. Recall that in the case of int operators, the pseudo-            in the set, and 𝑀 L meaning points that might be in the
+affine condition means that the quotient for / and mod must                set. Thus 𝑥 ∈ 𝐷L means 𝐷 (𝑥 ∈ 𝐿𝑠) and 𝑥 ∉ 𝑀L means
+be a constant, and one side of ∗ must be a constant.                       𝐷 (𝑥 ∉ L).
+
+Definition 5.2 (Effect Environments).                                      5.5 Effects
+      𝛾 : EffEnv = (Name𝑔𝑙𝑜𝑏𝑎𝑙 ⊎ Name𝑙𝑜𝑐𝑎𝑙 ) → EffExpr                     Definition 5.4 (Effects).
+
+are partial functions that default to mapping 𝑥 to 𝑥, not ⊥.                    𝑎 : Effect    F 𝑎;𝑎 | ∅ | Guard(𝑒𝑒, 𝑎) | Loop(𝑥, 𝑎)
+   Effect environments abstract functions Σ → Σ with re-                                       | GlobalRead(𝑥) | GlobalWrite(𝑥)
+spect to control values, not stores Σ. This is why they may                                    | Read(𝑥, 𝑒𝑒 ∗ ) | Write(𝑥, 𝑒𝑒 ∗ )
+appear to be impredicative (mapping 𝑥 to 𝑥 by default). We                                     | Reduce(𝑥, 𝑒𝑒 ∗ ) | Alloc(𝑥)
+define substitution 𝛾 (𝑒𝑒) in the usual way. Using this, we can               This definition allows us to define the obvious transla-
+define composition of two effect environments (𝛾 · 𝛾 ′)𝑥 =                 tion of expressions (Eff 𝑒 : Expr → Effect) and statements
+𝛾 (𝛾 ′ (𝑥)), which may also be resolved by substituting with 𝛾             (Eff : Stmt → Effect) into effects (see supplemental appen-
+inside the expressions bound by 𝛾 ′. This definition of substi-            dix E). Effects then allow us to define read, write, and reduce
+tution extends naturally up to our later definitions of location           location sets.
+sets LocSet, and effects 𝑎.                                                   To start, we define the set of buffers allocated by and
+                                                                           visible to subsequent statements/effects:
+5.3   Global Dataflow                                                                        A : Effect → LocSet
+The major complication in our program analyses is handling                                   A Alloc(𝑥) = {𝑥 }
+mutable, global control stateÐwhich makes precise analysis                                   A (𝑎 1 ;𝑎 2 ) = A(𝑎 1 ) ∪ A(𝑎 2 )
+of program control logic undecidable. Our dataflow analysis                                  A_            =∅
+is symbolic (producing effect environments as a result) and
+                                                                           Definition 5.5 (Locations of an Effect). Let RdG , WrG , RdH ,
+control-sensitive (symbolic values reflect guards wrapped
+                                                                           WrH , and R+H , be functions Effect → LocSet. To avoid re-
+around statements). However we must make some kind of
+                                                                           dundancy, define common cases for all such functions F :
+approximation to force convergence on loops. We use a very
+simple heuristic, expressed symbolically: If every loop itera-                          F : Effect → LocSet
+tion does not change the value of a global variable 𝑥, then                             F Guard(𝑒𝑒, 𝑎) = filter(𝑒𝑒, F 𝑎)
+                                                                                        F Loop(𝑥, 𝑎) = 𝑥 F 𝑎 ′
+                                                                                                           Ð
+the loop behaves as an identity function. Otherwise, the loop
+drives 𝑥 to the uncertain value ⊥. This usually suffices be-               Sequencing is defined differently for read and write sets:
+cause configuration state that depends on the loop iteration                RdG (𝑎 1 ;𝑎 2 ) = RdG (𝑎 1 ) ∪ (RdG (𝑎 2′ ) − WrG (𝑎 1 ) − A(𝑎 1 ))
+is usually meaningless outside of the loop.                                 WrG (𝑎 1 ;𝑎 2 ) = WrG (𝑎 1 ) ∪ (WrG (𝑎 2′ ) − A(𝑎 1 ))
+   We define global dataflow analysis ValG : Stmt → EffEnv                  RdH (𝑎 1 ;𝑎 2 ) = RdH (𝑎 1 ) ∪ (RdH (𝑎 2′ ) − WrH (𝑎 1 ) − A(𝑎 1 ))
+precisely in supplemental appendix C, along with lifting of                 WrH (𝑎 1 ;𝑎 2 ) = WrH (𝑎 1 ) ∪ (WrH (𝑎 2′ ) − A(𝑎 1 ))
+expressions to effect expressions Lift : Expr → EffExpr.                    R+H (𝑎 1 ;𝑎 2 ) = R+H (𝑎 1 ) ∪ (R+H (𝑎 2′ ) − A(𝑎 1 ))
+5.4   Location Sets                                                        Each function detects its corresponding leaf-node:
+Definition 5.3 (Location Set).                                                    RdG GlobalRead(𝑥)                 = {𝑥 }
+                                                                                  WrG GlobalWrite(𝑥)                = {𝑥 }
+                           ∅ | {𝑥, 𝑒𝑒 ∗ } | L ∪ L | 𝑥 L
+                                                     Ð
+       L : LocSet     F                                                           RdH Read(𝑥, 𝑒𝑒 1, . . . , 𝑒𝑒𝑛 ) = {𝑥, 𝑒𝑒 1, . . . , 𝑒𝑒𝑛 }
+                       |   L ∩ L | L − L | filter(𝑒𝑒, L)                          WrH Write(𝑥, 𝑒𝑒 1, . . . , 𝑒𝑒𝑛 ) = {𝑥, 𝑒𝑒 1, . . . , 𝑒𝑒𝑛 }
+Location sets symbolically abstract sets of global and heap                       R+H Reduce(𝑥, 𝑒𝑒 1, . . . , 𝑒𝑒𝑛 ) = {𝑥, 𝑒𝑒 1, . . . , 𝑒𝑒𝑛 }
+locations in the store.                                                           F _                               =∅
+
+
+
+                                                                     711
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA     Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+
+  From these five primitive sets we can define six other                  Definition 5.7 (Shadowing).
+useful sets:                                                                Shadows 𝑎 1 𝑎 2 =
+             Rd 𝑎 = RdG 𝑎 ∪ RdH 𝑎
+                                                                            ∀𝑥 ∈ 𝑀Mod(𝑎 1 ) =⇒ (𝑥 ∉ 𝑀Rd(𝑎 2 ) ∧ 𝑥 ∈ 𝐷Wr(𝑎 2 ))
+             Wr 𝑎 = WrG 𝑎 ∪ WrH 𝑎
+             R+ 𝑎 = R+H 𝑎 − WrH 𝑎                                            New config write. The rewrite 𝑠 ⇝ 𝑠;𝑥𝑔 =𝑒 is always safe,
+             All 𝑎 = Rd 𝑎 ∪ Wr 𝑎 ∪ R+H 𝑎                                  but only results in code that is equivalent modulo {𝑥𝑔 }. As
+             Mod 𝑎 = Wr 𝑎 ∪ R+H 𝑎                                         we will soon see (ğ6.2), performing this rewrite in a context
+             RW 𝑎 = Rd 𝑎 ∪ Wr 𝑎                                           requires satisfying additional conditions, but in isolation it
+                                                                          is very simple.
+5.6 Effects as Abstraction
+The different objects we have talked about so far each ab-                5.8 Loop Rewrites
+stract some part of the program. For instance, the dataflow               When working with rewrites of loops, it is convenient to
+analysis of a statement ValG J𝑠K is an abstraction of its deno-           abbreviate notation for an iteration variable being in bounds.
+tation S J𝑠K with respect to global values. Similarly, the effect         If the variable 𝑥 occurs in for 𝑥 in 𝑒𝑙𝑜 ..𝑒ℎ𝑖 do , then let
+extracted from an expression Eff 𝑒 J𝑒K abstracts its denota-              Bd(𝑥) = Lift J𝑒𝑙𝑜 K ≤ 𝑥 < Lift J𝑒ℎ𝑖 K in the following.
+tion E J𝑒K, and the effect extracted from a statement Eff J𝑠K
+abstracts its denotation S J𝑠K. But what do we mean by this?                  Loop reordering. One of the most basic non-trivial loop
+   The effect abstraction 𝑎 for a statement 𝑠 with denotation             transformations is loop-reordering. When can we rewrite
+𝑓 guarantees a few properties. First, it provides an analogue             for 𝑥 do for 𝑦 do 𝑠 into for 𝑦 do for 𝑥 do 𝑠? This transfor-
+of the łframe axiomž from separation logic. If a location                 mation is valid when the loop bounds commute with the
+𝑥 lies outside of 𝑀Mod(𝑎), then it is unmodified: 𝑓 𝜎𝑥 =                  body, and when any loop iterations that are moved past each
+𝜎𝑥. Second, if a location is in the write set 𝑥 ∈ 𝐷Wr(𝑎),                 other commute. To formulate these conditions, let 𝑎𝑥 be the
+then the post-hoc value at that location 𝑓 𝜎𝑥 is determined               effect of the 𝑥-loop’s bound-expressions and 𝑎 𝑦 similarly for
+solely by the values at read locations 𝑦 ∈ 𝑀Rd(𝑎). Third,                 the 𝑦-loop. Let 𝑥 ′, 𝑦 ′ be copies of these iteration variables s.t.
+if a location is reduced to 𝑥 ∈ 𝐷R+(𝑎), then the difference               𝑠 ′ = [𝑥 ↦→ 𝑥 ′] [𝑦 ↦→ 𝑦 ′]𝑠. Let 𝑎 = Eff J𝑠K and 𝑎 ′ = Eff J𝑠 ′K.
+between the initial and final value at that location 𝑓 𝜎𝑥 − 𝜎𝑥            Then the reordering condition may be precisely stated as
+is determined solely by values at read locations 𝑦 ∈ 𝑀Rd(𝑎).                  ∀𝑥,               𝑦) =⇒ Commutes((𝑎𝑥 ;𝑎 𝑦 ), 𝑎)
+                                                                                                                                       
+                                                                                 𝑦. 𝑀Bd(𝑥,
+Finally, so long as the values at read locations 𝑦 ∈ 𝑀Rd(𝑎)                       ∀𝑥, 𝑦, 𝑥 ′, 𝑦 ′ . 𝑀 (Bd(𝑥, 𝑦, 𝑥 ′, 𝑦 ′) ∧ 𝑥 < 𝑥 ′ ∧ 𝑦 ′ < 𝑦)
+                                                                                                                                               
+are determined, then one of the three previous cases applies                 ∧
+                                                                                                                     =⇒ Commutes(𝑎, 𝑎 ′)
+to every store location, even if we can’t be certain which
+set(s) the location is in.                                                     Loop fusion & fission. Another basic loop transforma-
+   Even more simply in the case of expression abstraction,                tion is to fuse two loops together, or in reverse to fission
+the effect 𝑎 of an expression 𝑒 with denotation 𝑓 : Σ → Val               one loop in two. When can we rewrite for 𝑥 do 𝑠 1 ;𝑠 2 into
+guarantees one property: The value 𝑓 𝜎 is solely determined               (for 𝑥 do 𝑠 1 );for 𝑥 do 𝑠 2 ? This is possible when the loop
+by the values at read locations 𝑦 ∈ 𝑀Rd(𝑎).                               bound commutes with the first statement, and when the
+                                                                          statements that get reordered commute with each other.
+5.7   Basic Program Rewrites                                              Letting 𝑎𝑥 be the effect of the loopq ybounds, 𝑎 1 = Eff J𝑠 1 K,
+The preceding analysis objects allow us to turn program                   𝑠 2′ = [𝑥 ↦→ 𝑥 ′]𝑠 2 and 𝑎 2′ = Eff 𝑠 2′ we can state fission
+equivalence checks into SMT queries.                                      conditions precisely as
+   Reorder statements. The rewrite 𝑠 1 ;𝑠 2 ⇝ 𝑠 2 ;𝑠 1 is safe              (∀𝑥 . 𝑀Bd(𝑥) =⇒ Commutes(𝑎𝑥 , 𝑎 1 )) ∧
+                                                                             ∀𝑥, 𝑥 ′ . 𝑀 (Bd(𝑥, 𝑥 ′) ∧ 𝑥 ′ < 𝑥) =⇒ Commutes(𝑎 1, 𝑎 2′ )
+                                                                                                                                        
+when Commutes Eff J𝑠 1 K Eff J𝑠 2 K holds. Commutativity of
+statements is defined as non-interference of effects. A special
+                                                                             Loop removal. In order for the rewrite for 𝑥 do 𝑠 ⇝ 𝑠
+exception must be made for locations that are reduced.
+                                                                          to be safe, the variable 𝑥 must not be free in 𝑠, 𝑠 must be
+Definition 5.6 (Commutativity).                                           idempotent, and the loop must run for at least one iteration.
+   Commutes
+              𝑎1 𝑎2 =                                                   If 𝑎 = Eff J𝑠K, then these conditions are precisely
+       Wr(𝑎 1 ) ∩ All(𝑎 2 ) = ∅ ∧ Wr(𝑎 2 ) ∩ All(𝑎 1 ) = ∅
+   𝐷                                                                                      (∃𝑥 . 𝐷Bd(𝑥)) ∧ Shadows(𝑎, 𝑎)
+       R+(𝑎 1 ) ∩ Rd(𝑎 2 ) = ∅ ∧ R+(𝑎 2 ) ∩ Rd(𝑎 1 ) = ∅
+
+  Shadow statement. The rewrite 𝑠 1 ;𝑠 2 ⇝ 𝑠 2 is safe when               6 Contextual Analyses
+Shadows Eff J𝑠 1 K Eff J𝑠 2 K holds. Whereas commutativity re-            In order to make our program rewriting primitives useful,
+quires reasoning about what definitely doesn’t intersect (and             we must be able to modify some fragment of a procedure in
+hence what memory might be touched), shadowing requires                   a context. In this section, we define one-holed statement con-
+reasoning positively about what definitely is overwrittenÐ                texts, define how to process them, and extend equivalences
+which is why a one-sided approximation sets is insufficient.              between statements to account for context.
+
+
+
+                                                                    712
+Exocompilation for Productive Programming of Hardware Accelerators                                                              PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+
+
+6.1   Contexts & Derived Quantities                                                                                      Old-lib                         Exo-lib                               Hardware
+                                                                                                                                                   99%                                                                98%
+Definition 6.1 (Contexts).                                                                 100              95%
+                                                                                                                                                                          90%                    87%
+      𝐶 : Ctxt    F     • | 𝐶;𝑠 | 𝑠;𝐶 | for 𝑥 in 𝑒..𝑒 do 𝐶                                             79%
+                                                                                           80                                  72%
+
+
+
+
+                                                                           % Utilization
+                   |    if 𝑒 then 𝐶                                                                                                                                                        67%
+                                                                                                                                                                    62%                                           62%
+                                                                                           60
+The expression 𝐶 [𝑠] means a statement resulting from sub-                                                                 49%
+                                                                                                                                                40%
+stituting the hole (•) in context 𝐶 with statement 𝑠. Similarly,                           40
+we can have a Proc context: proc 𝑝 : 𝜏𝑠 assert 𝑒 do 𝐶.                                            18%                                  20%                                           19%                    18%
+                                                                                           20                         14%                                     16%
+   We define three derived quantities from a context/state-
+                                                                                            0
+ment pair 𝐶/𝑠: (1) CtrlPred J𝐶K 𝑠 : EffExpr, a predicate ex-
+                                                                                                                 12                   64                  56                     28                     12                  56
+pressing under what conditions the statement 𝑠 will execute;                                               2   x5               56x                 4   x2                 2   x1                 8   x5              4   x2
+                                                                                                        51                   x2                  x6                     51                     12                 102
+(2) PreValG J𝐶K 𝑠 : EffEnv, capturing the dataflow values                                          2x                 54
+                                                                                                                         4
+                                                                                                                                           54
+                                                                                                                                             4
+                                                                                                                                                               36
+                                                                                                                                                                    x
+                                                                                                                                                                                      36
+                                                                                                                                                                                           x
+                                                                                                                                                                                                             4x
+                                                                                                 51                 12                12                     31                     31                     78
+right before executing 𝑠; and (3) PostEff J𝐶K 𝑠 : Effect, telling
+us the effect of context code that executes after 𝑠. (See sup-               (a) matmul utilization (as a percentage of peak FLOPS). X axis
+plemental appendix F for details.)                                           labels are the size of matrices in 𝑁 x 𝑀 x 𝐾.
+
+                                                                                                                           Old-lib                       Exo-lib                               Hardware
+6.2   Context Extension
+                                                                                           100                        95%                                           91%                                               94%
+Using these tools we can get from an argument of the form
+                                                                                                                                                                                                             78%
+                                                                                           80                                                            72%
+
+
+                                                                           % Utilization
+𝑠 1  𝑠 2 back up to an argument of the form 𝐶 [𝑠 1 ]  𝐶 [𝑠 2 ].                                           71%
+Thus, we can reach into the body of some procedure and                                     60
+perform a local rewrite, while maintaining equivalence of
+                                                                                           40
+the overall procedure.                                                                                25%                                        27%                                              25%
+                                                                                           20
+    Consider a context 𝐶 with statements 𝑠 1 and 𝑠 2 , as well as
+a set of global names L to consider equivalence łup to.ž                                    0
+                                                                                                       56 x 64 x 64                              28 x 128 x 128                                   14 x 256 x 256
+                    Let 𝑝 = CtrlPred 𝐶 𝑠 1
+                            𝛾 = PreValG 𝐶 𝑠 1                                (b) conv utilization (as a percentage of peak FLOPS). X axis labels
+                            𝑎 = PostEff 𝐶 𝑠 1                                are the shape of convolution in output dimension x output channel
+                                                                             x input channel.
+                         L ′ = 𝑀 (L − WrG 𝑎)
+                    𝑠 1′ , 𝑠 2′ = 𝛾 (𝑠 1 ), 𝛾 (𝑠 2 )
+                                                                             Figure 4. Performance of Exo-generated code on the Gem-
+      If   (𝑀𝑝 =⇒ 𝑠 1′  L 𝑠 2′ ) ∧ 𝐷 (RdG 𝑎 ∩ L = ∅)
+                                                                             mini DNN accelerator. Exo-generated code achieves much
+      Then 𝐶 [𝑠 1 ]  L′ 𝐶 [𝑠 2 ]
+                                                                             higher performance than the DNN kernels hand-written by
+                                                                             the designers of Gemmini (Old-lib). Gemmini’s dynamically-
+7 Case Studies                                                               scheduled hardware loop unrollers (Hardware) outperform
+7.1   Gemmini                                                                Exo by using additional hardware resources, but therefore
+Using Exo, we developed highly-optimized schedules for                       require additional chip area and power consumption.
+Gemmini [16], a DNN accelerator, which significantly out-
+performed DNN kernel implementations that had been hand-
+written by Gemmini’s designers.                                             The hardware implementations typically run much faster
+   We targeted Gemmini’s default architectural instantiation,               than the software implementations at the cost of hardware
+which include a 16x16 systolic array that performs block                    complexity, area, power consumption, and reduced sched-
+matrix multiplications, a 256KB scratchpad for quantized                    uling flexibility. The hardware kernels also have fixed loop
+inputs and weights, and a 64KB accumulator for partial sums.                orders and dataflows, while the software can adapt these to
+Gemmini’s instruction set architecture (ISA) includes low-                  different tensor shapes.
+level instructions to move strided matrices to and from the                    We implemented kernels for matrix multiply (matmul)
+scratchpad, as well as instructions to calculate dot products               and convolutional (conv) layers in Exo and compared their
+and perform non-linear activations on this data.                            performance against Gemmini’s handwritten C library and
+   Gemmini also ships with a hand-written C library for com-                hardware loop unrollers. The results are shown in Figures 4a
+mon DNN kernels. This library wraps calls to Gemmini’s low-                 and 4b, respectively. The tensor shapes in both are selected
+level ISA in statically-scheduled, hand-tuned loops. However,               from those in a ResNet-50 DNN with a batch size of 4.
+Gemmini can also be built with hardware loop unrollers that                    On average, Exo-generated code outperforms Gemmini’s
+dynamically schedule these kernels to maximize overlap be-                  handwritten C library by 3.5× on the matmul sizes listed
+tween data loads, data stores, and matrix multiply operations.              above, and achieves 67% of the performance of the hardware
+
+
+
+                                                                     713
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA             Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+                                                                                        137.60                                                                               100%
+loop unrollers. For the convolutions listed, it runs 2.9× faster
+than the handwritten library, and is competitive with the                               114.67                                                                               83%
+hardware loop unroller, achieving 79% of its performance.
+   Note that the hardware loop unrollers use optional hard-                                  91.73                                                                           67%
+ware resources (increasing area and power consumption)
+
+
+
+
+                                                                                                                                                                                    % of peak
+                                                                                   GFLOP/s
+which are not available to Exo or the handwritten C library.                                 68.80                                                                           50%
+
+However, we expect that changing Gemmini’s ISA to support
+coarser-granularity instructions and better schedules may                                    45.87                                                                           33%
+
+be able to close this performance gap in the future, provid-                                               exo
+                                                                                             22.93                                                                           17%
+ing software-programmable performance comparable to the                                                    MKL
+                                                                                                           OpenBLAS
+inflexible hardware loop-unrollers.                                                           0.00                                                                           0%
+   Finally, Exo enabled faster co-design of Gemmini’s hard-                                          0    250   500     750     1000    1250
+                                                                                                                       Dimension (𝑀 = 𝑁 = 𝐾 )
+                                                                                                                                                1500     1750         2000
+
+ware-software interface. When we started targeting Gem-
+mini, its low-level hardware configuration instructions had                        (a) sgemm performance on square matrices. We approximately
+many side effects which made optimizations difficult to rea-                       match other systems on square matrices.
+son about, limiting the performance we could achieve. We                                137.60                                                                               100%
+worked with the Gemmini hardware designers to disaggre-
+gate these configuration instructions into more orthogonal                              114.67                                                                               83%
+
+components; e.g. instructions which configured Gemmini’s
+                                                                                             91.73                                                                           67%
+memory units would no longer have any side effects on the
+
+
+
+
+                                                                                                                                                                                    % of peak
+                                                                                   GFLOP/s
+arithmetic units. 46 lines in Gemmini’s handwritten C li-
+                                                                                             68.80                                                                           50%
+brary had to be updated after this change, compared to only
+5 in Exo’s implementation. Exo made it easier for program-                                   45.87                                                                           33%
+mers to target fluid and changing hardware targets, which
+                                                                                                                                exo
+is common when developing new accelerators.                                                  22.93                                                                           17%
+                                                                                                                                MKL
+                                                                                                                                OpenBLAS
+7.2   x86                                                                                     0.00                                                                           0%
+                                                                                                         10−3   10−2     10−1     100     101      102          103
+As an acid test of the language design, we optimized matrix-                                                             Aspect ratio (𝑀/𝑁 )
+matrix multiplication (sgemm) for x86, where we can com-                           (b) sgemm performance with fixed workload and variable output
+pare against state-of-the-art libraries that run near theoreti-                    aspect ratio. 𝐾 = 512 and 𝑀 × 𝑁 = 5122 , with the ratio of 𝑀 to 𝑁
+cal peak compute throughput. We chose to target single-core                        varying. We match OpenBLAS performance across aspect ratios.
+x86 with AVX512 extensions.2
+   Recall that the computation is given by 𝐶 += 𝐴 ·𝐵 where 𝐶                       Figure 5. sgemm performance compared to state-of-the-art
+is 𝑀 ×𝑁 , 𝐴 is 𝑀 ×𝐾, and 𝐵 is 𝐾 ×𝑁 . Our Exo implementation                        libraries on x86. Benchmarks were run on one core of an
+decomposes the problem as follows: at the deepest level                            Intel i7-1185G7 running at 4.3GHz.
+of blocking, a register-blocked micro-kernel accumulates
+the inner dimension into a 6 × 64 panel of 𝐶, the output
+matrix. The level above the micro-kernel handles edge cases                           The performance results are shown in Figure 5. All bench-
+by dispatching to specialized versions of the micro-kernel                         marks were run on an Intel i7-1185G7 at 4.3 GHz, a Tiger Lake
+for each edge case. Along the bottom, five distinct kernels                        CPU with AVX-512 instructions and peak single-precision
+are needed as they are always 64 elements wide and never                           floating-point performance of 137.60 GFLOPs. We tested
+0 or 6 tall; similarly, four distinct kernels are needed along                     our sgemm against the hand-optimized implementations
+the right. The variable tail on the right edge is handled by                       in Intel’s MKL and the open-source OpenBLAS in two ex-
+masked loads. Finally, one level above this handles staging                        periments. First (Fig. 5a), we tested square matrices , so
+memory and blocking.                                                               𝑀 = 𝑁 = 𝐾. Each implementation performs quite closely
+   Every one of these routines was produced by scheduling                          (within measurement noise), between 80-95% of theoretical
+and specializing a single, naive implementation of sgemm                           peak FLOPS across the parameter range.
+consisting of three nested loops. Unification and equivalent-                         Second (Fig. 5b), we tested our sgemm on a fixed workload,
+call replacement were crucial for avoiding any sort of error-                      but with a variable aspect ratio for 𝐶. Specifically, we fix the
+prone, manual optimization.                                                        inner dimension 𝐾 = 512 and the product 𝑀𝑁 = 5122 , then
+2 Although multi-core implementations are valuable, single-core workloads          we sweep across the ratio 𝑀/𝑁 keeping the total FLOP count
+are representative of practice (ML inference in interactive web services           identical across experiments. Here, Exo matches OpenBLAS
+is often run batch-parallel on single-core kernels), and the baselines are         almost exactly, but MKL pulls ahead of both implementations
+highly-optimized.                                                                  when the aspect ratio is very far from square. MKL includes
+
+
+
+                                                                             714
+Exocompilation for Productive Programming of Hardware Accelerators                               PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+
+
+       Impl.       N    W      H     IC     OC     % of peak                  App.       Platform     C (gen)    C (ref)     Alg.    Sched.
+        Exo        5    82    102    128    128     40.50%                   matmul      Gemmini        462       313         23       43
+       Halide      5    82    102    128    128     40.59%                    conv       Gemmini       8317       450         26       44
+      oneDNN       5    82    102    128    128     40.55%                   sgemm          x86         846      >1,690       11      162
+                                                                              conv          x86         102      >5,400       23       39
+Figure 6. Summary of x86 conv performance results. Single-
+threaded performance of various implementations with no                     Figure 7. Source code sizes for matrix multiplication and
+padding and unit stride. A ReLU activation is applied. Bench-               convolutional layer on Gemmini and x86. Gemmini imple-
+marks were run on an Intel i7-1185G7 running at 4.3GHz on                   ments a fixed-point matrix multiply neural network layer
+a single core. The size was chosen to match the previously-                 (with fused ReLU activation), while x86 implements the BLAS
+published hand-scheduled Halide implementation. All three                   SGEMM kernel. Both implement a standard 2D convolutional
+specialize or JIT to tune their code to specific sizes.                     layer with ReLU activation. The Exo sources are counted in
+                                                                            lines of code for the algorithm and number of directives for
+                                                                            the schedule. This is compared to the size of both the Exo-
+more specialized kernels for these extreme aspect ratios,                   generated C and state-of-the-art reference implementations
+which would be natural to do with further scheduling in Exo,                (Gemmini standard library, OpenBLAS, and oneDNN, respec-
+as well.                                                                    tively) in source lines of code.
+   For a final experiment, we tried to replicate the convolu-
+tional layer performance of a highly-tuned implementation
+provided by the Halide project. State of the art convolutions               since other specialized versions can be quickly instantiated
+specialize or JIT-compile code templates to particular input,               by meta-programming the schedule in Python. The size of
+output, and kernel sizes. In Halide’s case, it specialized to               the most comparable open-source implementation, Intel’s
+a batch size of 5, a kernel size of 3 × 3, an output size of                oneDNN, is difficult to measure; just one file in the imple-
+80 × 100, and 128 channels for both input and output. There                 mentation measures well over 5000 source lines of code4 . The
+is no padding and unit stride is used. We configured Intel’s                size of the Halide code and schedule was nearly identical to
+oneDNN convolution to use these parameters and scheduled                    ours: 64 relevant lines, compared to 62.
+a basic description of convolution in Exo to these parameters,                 The story is similar for our Gemmini kernels. Both the
+too. The results are shown in Figure 6. Our conv performs                   matmul and conv Exo implementations are an order of mag-
+almost identically to the optimized baselines.                              nitude smaller than the original, handwritten C implementa-
+   Overall, we believe these results show that Exo can be                   tions. The large generated code sizes reflect the high degree
+used to achieve performance competitive with state-of-the-                  of loop unrolling in the generated schedules. A real appli-
+art, highly hand-tuned libraries on x86.                                    cation would likely either resort to the C preprocessor to
+                                                                            manage this complexity, or not attempt the transformation
+7.3   Code Size                                                             at all (or as aggressively) beyond whatever the C compiler
+Figure 7 summarizes some statistics regarding the size of                   might choose to do automatically.
+Exo programs relative to hand-written C baselines.
+   On x86, our SGEMM schedule instantiates many special-                    8 Related Work
+ized micro-kernels for handling loop tail cases at higher                   User-Schedulable Languages Exo builds on the idea of
+levels. Unlike Gemmini, it does not have SGEMM-specific                     programmer-visible scheduling languages, popularized in
+hardware to utilize that might reduce the scheduling burden.                part by Halide and TVM, and used in many recent languages
+Even so, the basic algorithm is expressed in 11 statements                  and systems [5, 8, 18, 21, 24, 28, 29, 34, 35, 41]. The ex-
+(the function signature, three loops, an accumulation state-                plicit control over compiler transformations offered by user-
+ment, and a handful of size assertions) and 162 scheduling                  schedulable languages was foreshadowed earlier in many
+directives. The generated C code totals 831 source lines of                 script- or pragma-based compiler tools in HPC [7, 10, 11, 20,
+code This already constitutes a nearly 5x code size reduction,              39], and the definition of parametric optimization spaces in
+but a comparison to OpenBLAS (an established open-source                    SPIRAL [15], all of which have been applied to matrix-matrix
+implementation) is even more favorable: at least 1690 source                multiply and related kernels. The polyhedral loop optimiza-
+lines of code3 make up that implementation. MKL is more                     tion community has simultaneously explored similar ideas
+complex, still.                                                             in its own context [3, 4, 32, 36, 37, 40].
+   Although the x86 conv implementation is łonlyž half the                     Exo builds on attempts to formalize guarantees of safety
+size of the equivalent generated C, it is much more flexible                and equivalence under scheduling in Halide [30]. In sharp
+                                                                            contrast to Halide, Exo adopts the approach of implementing
+3 Summing the source line counts of the files mentioned in kernel/-
+                                                                            scheduling via algebraic rewrites within a core language.
+x86_64/KERNEL.SKYLAKEX for non-transposed SGEMM gives a very loose
+lower bound                                                                 4 src/cpu/x64/jit_avx512_common_conv_kernel.cpp
+
+
+
+
+                                                                      715
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA     Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+
+While prior systems which follow this approach work mostly               9 Limitations & Future Work
+on restricted functional languages, where equivalence before             Multi-Core Semantics Although the instruction replace-
+and after rewrites is straightforward (and often not formally            ment directive (ğ3.4) enables users to access fine-grained
+checked) [19, 25, 31], Exo rewrites imperative code, and relies          intra-instruction or SIMD parallelism, Exo does not currently
+on effect analyses which reduce to SMT for verification.                 model multi-core parallelism. Naïvely, we could introduce
+                                                                         a parallel for-loop with OpenMP-like semantics. Our effect
+Instruction Selection Exo’s instruction/procedure mapping                analysis is powerful enough to conservatively check that
+mechanism is related to the classic problem of instruction               different loop iterations touch strictly disjoint regions of
+selection [2]. Traditional instruction selection applies local           memory. However, there is no single platform independent
+pattern matching rules to replace small IR fragments with                approach to threadingÐwhich clashes with our design goal
+equivalent instructions, but this struggles to effectively ex-           of externalizing hardware backends. A more ambitious solu-
+ploit accelerator instructions which correspond to large, com-           tion would find some way to externalize both the semantics
+plex program fragments. Recent work applies more powerful                and primitives associated with different kinds of threading.
+search techniques to target more complex SIMD instructions               (e.g. pthreads, CUDA, MPI, etc.)
+using program synthesis [27] and equality saturation [33].                  Alternatively, the .replace() directive applied to a no-
+Exo allows substitution of much larger program fragments                 op instruction can serve an escape hatch to, for example,
+with arbitrary equivalent procedures, under explicit pro-                inject OpenMP pragmas around a given loop. We tested this
+grammer control, and allows these substitutions to be in-                on our conv implementation and observed that our new
+terleaved with further scheduling transformations rather                 implementation still matches Halide, while both pull ahead
+than confined to the compiler backend. TVM provides a re-                of oneDNN by 25% (flops) on 8 or more threads.
+lated łtensorizationž directive for replacing loop fragments
+with instructions asserted as equivalent [8], but it lacks the           Automatic Scheduling We have not yet written any au-
+combination of automation and checking provided by Exo’s                 toschedulers [1, 9, 26, 42] for Exo, but plan to. We expect Exo
+unification procedure.                                                   autoscheduling to differ from prior systems in two essential
+                                                                         ways. First, because hardware targets are externalized, id-
+Program Analysis Our framework for verifying equiva-                     iosyncratic, and frequently proprietary, we do not expect any
+lence and safety of Exo programs builds on several threads               one single autoscheduling strategy to work across all accel-
+from type systems and dependence analysis. Dependently-                  erators. Second, because Exo schedules are composable (as
+typed arrays, especially as adapted in the formalization of              successive rewrites) rather than monolithic, Exo autosched-
+Halide, inform our treatment of memory safety [22, 23, 30,               ulers can also be developed compositionally. This opens up
+38]. Dependence analysis, especially on static control pro-              the possibility of developing libraries of re-usable mid-level
+grams, forms a common basis for reasoning about the safety               scheduling operators built from semi-automated combina-
+of loop transformations [12, 14]. When combined with rea-                tions of primitive scheduling operators. With time, whole
+soning about affine indexing, this is the basis of polyhedral            suites of optimization passes could be writtenÐentirely ex-
+compilation [13]. In contrast, our approach builds on effect             ternal to the Exo compiler.
+types, as proposed by Gifford and Lucassen [17]. While these
+approaches are distinct, the earliest foundations of depen-              Acknowledgments
+dencies for program parallelization define conditions on read            We would like to thank the first Exo users, especially Grace
+and write sets closely related to our effect analyses [6].               Dinh, Abhijit Davare, and Kevin Qian, for providing feed-
+   Despite this difference, Exo can be seen as a polyhedral              back. We would also like to thank the PLDI reviewers for
+compiler, in the sense that it is built on linear integer arith-         their suggestions. This work was partially supported by the
+metic and static control programs. However, the program                  Applications Driving Architectures (ADA) center, one of six
+analysis used in Exo goes beyond what is normally called                 centers of JUMP, a Semiconductor Research Corporation pro-
+łpolyhedral analysisž in two respects: mutable control state             gram co-sponsored by DARPA. It was also funded in part
+(for which we must rely on an approximating symbolic                     by the U.S. Government under the DARPA RTML program
+dataflow analysis ğ5.3), and justifying code deletion/insertion          (contract FA8650-20-2-7006) and NSF awards CCF-1723445
+(ğ5.7, ğ6.2). Both of these phenomena are necessary to sup-              & CCF-1846502. The views and conclusions contained in
+port scheduling of hardware accelerators that make use of                this document are those of the authors and should not be
+configuration state. They also forced us to adopt ternary logic          interpreted as representing the official policies, either ex-
+at the base of our program analysis in order to safely prop-             pressed or implied, of the U.S. Government. Yuka Ikarashi
+agate the dataflow approximations. If configuration state                was supported by a Funai Overseas Scholarship, Masason
+were eliminated, Exo would more closely resemble tradi-                  Foundation fellowship, and Great Educators fellowship.
+tional polyhedral compilers focused purely on reordering
+statement instances.
+
+
+
+                                                                   716
+Exocompilation for Productive Programming of Hardware Accelerators                                               PLDI ’22, June 13ś17, 2022, San Diego, CA, USA
+
+
+References                                                                            [12] Paul Feautrier. 1991. Dataflow analysis of array and scalar references.
+ [1] Andrew Adams, Karima Ma, Luke Anderson, Riyadh Baghdadi, Tzu-                         Int. J. Parallel Program. 20, 1 (1991), 23ś53. https://doi.org/10.1007/
+     Mao Li, Michaël Gharbi, Benoit Steiner, Steven Johnson, Kayvon Fata-                  BF01407931
+     halian, Frédo Durand, and Jonathan Ragan-Kelley. 2019. Learning to               [13] Paul Feautrier and Christian Lengauer. 2011. The Polyhedron Model.
+     optimize Halide with tree search and random programs. ACM Trans.                      In Encyclopedia of Parallel Computing, David Padua (Ed.). Springer,
+     Graph. 38, 4 (2019), 121:1ś121:12. https://doi.org/10.1145/3306346.                   1581ś1592. https://doi.org/10.1007/978-0-387-09766-4_502
+     3322967                                                                          [14] Jeanne Ferrante, Karl J. Ottenstein, and Joe D. Warren. 1987. The
+ [2] Alfred V. Aho, Monica S. Lam, Ravi Sethi, and Jeffrey D. Ullman. 2006.                Program Dependence Graph and Its Use in Optimization. ACM Trans.
+     Compilers: Principles, Techniques, and Tools (2 ed.). Pearson Education.              Program. Lang. Syst. 9, 3 (jul 1987), 319ś349. https://doi.org/10.1145/
+ [3] Riyadh Baghdadi, Ulysse Beaugnon, Albert Cohen, Tobias Grosser,                       24039.24041
+     Michael Kruse, Chandan Reddy, Sven Verdoolaege, Adam Betts, Alas-                [15] Franz Franchetti, Tze Meng Low, Doru-Thom Popovici,
+     tair F. Donaldson, Jeroen Ketema, Javed Absar, Sven van Haastregt,                    Richard Michael Veras, Daniele G. Spampinato, Jeremy R. Johnson,
+     Alexey Kravets, Anton Lokhmotov, Robert David, and Elnar Hajiyev.                     Markus Püschel, James C. Hoe, and José M. F. Moura. 2018. SPIRAL:
+     2015. PENCIL: A Platform-Neutral Compute Intermediate Language                        Extreme Performance Portability. Proc. IEEE 106, 11 (2018), 1935ś1968.
+     for Accelerator Programming. In PACT. IEEE Computer Society, San                      https://doi.org/10.1109/JPROC.2018.2873289
+     Francisco, CA, USA, 138ś149. https://doi.org/10.1109/PACT.2015.17                [16] Hasan Genc, Seah Kim, Alon Amid, Ameer Haj-Ali, Vighnesh Iyer,
+ [4] Riyadh Baghdadi, Jessica Ray, Malek Ben Romdhane, Emanuele Del                        Pranav Prakash, Jerry Zhao, Daniel Grubb, Harrison Liew, Howard
+     Sozzo, Abdurrahman Akkas, Yunming Zhang, Patricia Suriana, Shoaib                     Mao, Albert Ou, Colin Schmidt, Samuel Steffl, John Wright, Ion Sto-
+     Kamil, and Saman P. Amarasinghe. 2019. Tiramisu: A Polyhedral                         ica, Jonathan Ragan-Kelley, Krste Asanovic, Borivoje Nikolic, and
+     Compiler for Expressing Fast and Portable Code. In IEEE/ACM In-                       Yakun Sophia Shao. 2021. Gemmini: Enabling Systematic Deep-
+     ternational Symposium on Code Generation and Optimization, CGO                        Learning Architecture Evaluation via Full-Stack Integration. In Pro-
+     2019 (Washington, DC, USA). IEEE, Piscataway, NJ, USA, 193ś205.                       ceedings of the 58th Annual Design Automation Conference (DAC). 769ś
+     https://doi.org/10.1109/CGO.2019.8661197                                              774. https://doi.org/10.1109/DAC18074.2021.9586216
+ [5] Michael Bauer, Sean Treichler, Elliott Slaughter, and Alex Aiken. 2012.          [17] David K. Gifford and John M. Lucassen. 1986. Integrating Functional
+     Legion: expressing locality and independence with logical regions. In                 and Imperative Programming. In Proceedings of the 1986 ACM Confer-
+     SC Conference on High Performance Computing Networking, Storage                       ence on LISP and Functional Programming (Cambridge, Massachusetts,
+     and Analysis, SC ’12 (Salt Lake City, UT, USA). IEEE, Piscataway, NJ,                 USA) (LFP ’86). Association for Computing Machinery, New York, NY,
+     USA, 66. https://doi.org/10.1109/SC.2012.71                                           USA, 28ś38. https://doi.org/10.1145/319838.319848
+ [6] A. J. Bernstein. 1966. Analysis of Programs for Parallel Processing.             [18] Bastian Hagedorn, Archibald Samuel Elliott, Henrik Barthels, Rastislav
+     IEEE Transactions on Electronic Computers EC-15, 5 (1966), 757ś763.                   Bodik, and Vinod Grover. 2020. Fireiron: A Scheduling Language for
+     https://doi.org/10.1109/PGEC.1966.264565                                              High-Performance Linear Algebra on GPUs. arXiv:2003.06324 [cs.PL]
+ [7] Chun Chen, Jacqueline Chame, and Mary Hall. 2008. CHiLL: A frame-                [19] Bastian Hagedorn, Johannes Lenfers, Thomas Koehler, Sergei Gorlatch,
+     work for composing high-level loop transformations. Technical Report.                 and Michel Steuwer. 2020. A Language for Describing Optimization
+     University of Southern California.                                                    Strategies. arXiv:2002.02268 [cs.PL]
+ [8] Tianqi Chen, Thierry Moreau, Ziheng Jiang, Lianmin Zheng, Eddie                  [20] Albert Hartono, Boyana Norris, and Ponnuswamy Sadayappan. 2009.
+     Yan, Meghan Cowan, Haichen Shen, Leyuan Wang, Yuwei Hu, Luis                          Annotation-based empirical performance tuning using Orio. In 23rd
+     Ceze, Carlos Guestrin, and Arvind Krishnamurthy. 2018. TVM: An                        IEEE International Symposium on Parallel and Distributed Processing,
+     Automated End-to-end Optimizing Compiler for Deep Learning. In                        IPDPS 2009, Rome, Italy, May 23-29, 2009 (Rome, Italy). IEEE, Piscataway,
+     Proceedings of the 12th USENIX Conference on Operating Systems Design                 NJ, USA, 1ś11. https://doi.org/10.1109/IPDPS.2009.5161004
+     and Implementation (Carlsbad, CA, USA) (OSDI’18). USENIX Associa-                [21] Yuanming Hu, Tzu-Mao Li, Luke Anderson, Jonathan Ragan-Kelley,
+     tion, Berkeley, CA, USA, 579ś594. http://dl.acm.org/citation.cfm?id=                  and Frédo Durand. 2019. Taichi: a language for high-performance
+     3291168.3291211                                                                       computation on spatially sparse data structures. ACM Trans. Graph.
+ [9] Tianqi Chen, Lianmin Zheng, Eddie Q. Yan, Ziheng Jiang, Thierry                       38, 6 (2019), 201:1ś201:16. https://doi.org/10.1145/3355089.3356506
+     Moreau, Luis Ceze, Carlos Guestrin, and Arvind Krishnamurthy. 2018.              [22] C. Barry Jay and Milan Sekanina. 1997. Shape Checking of Array
+     Learning to Optimize Tensor Programs. In Advances in Neural Infor-                    Programs. In Computing: the Australasian Theory Symposium. Sydney,
+     mation Processing Systems 31: Annual Conference on Neural Information                 Australia.
+     Processing Systems 2018, NeurIPS 2018, 3-8 December 2018, Montréal,              [23] C. B. Jay and P. A. Steckler. 1998. The functional imperative: Shape!.
+     Canada. 3393ś3404. http://papers.nips.cc/paper/7599-learning-to-                      In Programming Languages and Systems, Chris Hankin (Ed.). Springer,
+     optimize-tensor-programs                                                              Berlin, Heidelberg, 139ś153. https://doi.org/10.1007/BFb0053568
+[10] Sébastien Donadio, James C. Brodman, Thomas Roeder, Kamen Yotov,                 [24] Fredrik Kjolstad, Shoaib Kamil, Stephen Chou, David Lugato, and
+     Denis Barthou, Albert Cohen, María Jesús Garzarán, David A. Padua,                    Saman Amarasinghe. 2017. The tensor algebra compiler. Proceedings
+     and Keshav Pingali. 2005. A Language for the Compact Representation                   of the ACM on Programming Languages 1, OOPSLA (oct 2017), 1ś29.
+     of Multiple Program Versions. In Languages and Compilers for Parallel                 https://doi.org/10.1145/3133901
+     Computing, 18th International Workshop, LCPC 2005. Springer Berlin               [25] Amanda Liu, Gilbert Louis Bernstein, Adam Chlipala, and Jonathan
+     Heidelberg, Berlin, Heidelberg, 136ś151. https://doi.org/10.1007/978-                 Ragan-Kelley. 2022. Verified Tensor-Program Optimization Via High-
+     3-540-69330-7_10                                                                      level Scheduling Rewrites. Proc. ACM Program. Lang. 6, POPL, Article
+[11] Kayvon Fatahalian, Daniel Reiter Horn, Timothy J. Knight, Larkhoon                    55 (jan 2022), 28 pages. https://doi.org/10.1145/3498717
+     Leem, Mike Houston, Ji Young Park, Mattan Erez, Manman Ren,                      [26] Ravi Teja Mullapudi, Andrew Adams, Dillon Sharlet, Jonathan Ragan-
+     Alex Aiken, William J. Dally, and Pat Hanrahan. 2006. Sequoia:                        Kelley, and Kayvon Fatahalian. 2016. Automatically scheduling halide
+     Programming the Memory Hierarchy. In Proceedings of the 2006                          image processing pipelines. ACM Trans. Graph. 35, 4 (2016), 83:1ś83:11.
+     ACM/IEEE Conference on Supercomputing (Tampa, Florida) (SC ’06).                      https://doi.org/10.1145/2897824.2925952
+     Association for Computing Machinery, New York, NY, USA, 83śes.                   [27] Phitchaya Mangpo Phothilimthana, Archibald Samuel Elliott, An
+     https://doi.org/10.1145/1188455.1188543                                               Wang, Abhinav Jangda, Bastian Hagedorn, Henrik Barthels, Samuel J.
+                                                                                           Kaufman, Vinod Grover, Emina Torlak, and Rastislav Bodik. 2019.
+
+
+
+
+                                                                                717
+PLDI ’22, June 13ś17, 2022, San Diego, CA, USA              Yuka Ikarashi, Gilbert Louis Bernstein, Alex Reinking, Hasan Genc, and Jonathan Ragan-Kelley
+
+
+     Swizzle Inventor: Data Movement Synthesis for GPU Kernels. In Pro-                   Framework-Agnostic High-Performance Machine Learning Abstrac-
+     ceedings of the Twenty-Fourth International Conference on Architectural              tions. arXiv:1802.04730 [cs.PL]
+     Support for Programming Languages and Operating Systems (Provi-                 [35] Anand Venkat, Tharindu Rusira, Raj Barik, Mary Hall, and Leonard
+     dence, RI, USA) (ASPLOS ’19). Association for Computing Machinery,                   Truong. 2019. SWIRL: High-performance many-core CPU code
+     New York, NY, USA, 65ś78. https://doi.org/10.1145/3297858.3304059                    generation for deep neural networks. The International Journal of
+[28] Jonathan Ragan-Kelley, Andrew Adams, Sylvain Paris, Marc Levoy,                      High Performance Computing Applications 33, 6 (2019), 1275ś1289.
+     Saman P. Amarasinghe, and Frédo Durand. 2012. Decoupling al-                         https://doi.org/10.1177/1094342019866247
+     gorithms from schedules for easy optimization of image process-                 [36] Sven Verdoolaege. 2010. isl: An Integer Set Library for the Polyhe-
+     ing pipelines. ACM Trans. Graph. 31, 4 (2012), 32:1ś32:12. https:                    dral Model. In Mathematical Software ś ICMS 2010, Komei Fukuda,
+     //doi.org/10.1145/2185520.2185528                                                    Joris van der Hoeven, Michael Joswig, and Nobuki Takayama (Eds.).
+[29] Jonathan Ragan-Kelley, Andrew Adams, Dillon Sharlet, Connelly                        Springer, Berlin, Heidelberg, 299ś302. https://doi.org/10.1007/978-3-
+     Barnes, Sylvain Paris, Marc Levoy, Saman P. Amarasinghe, and Frédo                   642-15582-6_49
+     Durand. 2018. Halide: decoupling algorithms from schedules for high-            [37] Sven Verdoolaege, Serge Guelton, Tobias Grosser, and Albert Cohen.
+     performance image processing. Commun. ACM 61, 1 (2018), 106ś115.                     2014. Schedule Trees. In Proceedings of the 4th International Workshop
+     https://doi.org/10.1145/3150211                                                      on Polyhedral Compilation Techniques, Sanjay Rajopadhye and Sven
+[30] Alex Reinking, Gilbert Bernstein, and Jonathan Ragan-Kelley. 2020.                   Verdoolaege (Eds.). INRIA, Vienna, Austria, 1ś9.
+     Formal Semantics for the Halide Language. Master’s thesis. EECS                 [38] Hongwei Xi and Frank Pfenning. 1999. Dependent Types in Practical
+     Department, University of California, Berkeley. http://www2.eecs.                    Programming. In Proceedings of the 26th ACM SIGPLAN-SIGACT Sym-
+     berkeley.edu/Pubs/TechRpts/2020/EECS-2020-40.html                                    posium on Principles of Programming Languages (San Antonio, Texas,
+[31] Michel Steuwer, Toomas Remmelg, and Christophe Dubach. 2017. LIFT:                   USA) (POPL ’99). Association for Computing Machinery, New York,
+     A functional data-parallel IR for high-performance GPU code genera-                  NY, USA, 214ś227. https://doi.org/10.1145/292540.292560
+     tion. In 2017 IEEE/ACM International Symposium on Code Generation               [39] Qing Yi, Keith Seymour, Haihang You, Richard W. Vuduc, and Daniel J.
+     and Optimization (CGO). 74ś85. https://doi.org/10.1109/CGO.2017.                     Quinlan. 2007. POET: Parameterized Optimizations for Empirical
+     7863730                                                                              Tuning. In 21st International Parallel and Distributed Processing Sym-
+[32] Adilla Susungi, Norman A. Rink, Albert Cohen, Jeronimo Castrillon,                   posium (IPDPS 2007) (Rome, Italy). IEEE, Piscataway, NJ, USA, 1ś8.
+     and Claude Tadonki. 2018. Meta-Programming for Cross-Domain Ten-                     https://doi.org/10.1109/IPDPS.2007.370637
+     sor Optimizations. In Proceedings of the 17th ACM SIGPLAN Interna-              [40] Tomofumi Yuki, Gautam Gupta, DaeGon Kim, Tanveer Pathan, and
+     tional Conference on Generative Programming: Concepts and Experiences                Sanjay Rajopadhye. 2013. AlphaZ: A System for Design Space Explo-
+     (Boston, MA, USA) (GPCE 2018). Association for Computing Machinery,                  ration in the Polyhedral Model. In Languages and Compilers for Parallel
+     New York, NY, USA, 79ś92. https://doi.org/10.1145/3278122.3278131                    Computing, Hironori Kasahara and Keiji Kimura (Eds.). Springer, Berlin,
+[33] Alexa VanHattum, Rachit Nigam, Vincent T. Lee, James Bornholt,                       Heidelberg, 17ś31. https://doi.org/10.1007/978-3-642-37658-0_2
+     and Adrian Sampson. 2021. Vectorization for Digital Signal Proces-              [41] Yunming Zhang, Mengjiao Yang, Riyadh Baghdadi, Shoaib Kamil,
+     sors via Equality Saturation. In Proceedings of the 26th ACM Inter-                  Julian Shun, and Saman P. Amarasinghe. 2018. GraphIt: a high-
+     national Conference on Architectural Support for Programming Lan-                    performance graph DSL. PACMPL 2, OOPSLA (2018), 121:1ś121:30.
+     guages and Operating Systems (Virtual, USA) (ASPLOS 2021). Asso-                     https://doi.org/10.1145/3276491
+     ciation for Computing Machinery, New York, NY, USA, 874ś886.                    [42] Lianmin Zheng, Chengfan Jia, Minmin Sun, Zhao Wu, Cody Hao Yu,
+     https://doi.org/10.1145/3445814.3446707                                              Ameer Haj-Ali, Yida Wang, Jun Yang, Danyang Zhuo, Koushik Sen,
+[34] Nicolas Vasilache, Oleksandr Zinenko, Theodoros Theodoridis, Priya                   et al. 2020. Ansor: Generating High-Performance Tensor Programs
+     Goyal, Zachary DeVito, William S. Moses, Sven Verdoolaege, An-                       for Deep Learning. In Proceedings of the 14th USENIX Symposium on
+     drew Adams, and Albert Cohen. 2018. Tensor Comprehensions:                           Operating Systems Design and Implementation (OSDI’20). Article 49,
+                                                                                          17 pages. https://doi.org/10.5555/3488766.3488815
+
+
+
+
+                                                                               718
+

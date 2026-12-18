@@ -1,0 +1,914 @@
+                                              Sympiler: Transforming Sparse Matrix Codes by Decoupling
+                                                                 Symbolic Analysis
+                                                                   Kazem Cheshmi                                                          Shoaib Kamil
+                                                                   Rutgers University                                                    Adobe Research
+                                                                   Piscataway, NJ, US                                                   Cambridge, MA, US
+                                                                 kazem.ch@rutgers.edu                                                   kamil@adobe.com
+
+                                                                Michelle Mills Strout                                             Maryam Mehri Dehnavi
+                                                                 University of Arizona                                                 Rutgers University
+arXiv:1705.06575v1 [cs.PL] 18 May 2017
+
+
+
+
+                                                                    Tucson, AZ, US                                                     Piscataway, NJ, US
+                                                                mstrout@cs.arizona.edu                                             maryam.mehri@rutgers.edu
+
+                                         ABSTRACT                                                                   While hand-written specialized libraries can provide high perfor-
+                                         Sympiler is a domain-specific code generator that optimizes sparse         mance, they must be manually ported to new architectures and may
+                                         matrix computations by decoupling the symbolic analysis phase              stagnate as architectural advances continue. Alternatively, com-
+                                         from the numerical manipulation stage in sparse codes. The com-            pilers can be used to optimize code while providing architecture
+                                         putation patterns in sparse numerical methods are guided by the            portability. However, indirect accesses and the resulting complex
+                                         input sparsity structure and the sparse algorithm itself. In many          dependence structure run into compile-time loop transformation
+                                         real-world simulations, the sparsity pattern changes little or not at      framework limitations.
+                                         all. Sympiler takes advantage of these properties to symbolically              Compiler loop transformation frameworks such as those based
+                                         analyze sparse codes at compile-time and to apply inspector-guided         on the polyhedral model use algebraic representations of loop nests
+                                         transformations that enable applying low-level transformations to          to transform code and successfully generate highly-efficient dense
+                                         sparse codes. As a result, the Sympiler-generated code outperforms         matrix kernels [5, 10, 41, 54, 65, 67]. However, such frameworks
+                                         highly-optimized matrix factorization codes from commonly-used             are limited when dealing with non-affine loop bounds and/or array
+                                         specialized libraries, obtaining average speedups over Eigen and           subscripts, both of which arise in sparse codes. Recent work has
+                                         CHOLMOD of 3.8× and 1.5× respectively.                                     extended polyhedral methods to effectively operate on kernels with
+                                                                                                                    static index arrays by building run-time inspectors that examine the
+                                         KEYWORDS                                                                   nonzero structure and executors that use this knowledge to trans-
+                                                                                                                    form code execution [63, 66, 68–70]. However, these techniques
+                                         Matrix computations, sparse methods, loop transformations, domain-         are limited to transforming sparse kernels with static index arrays.
+                                         specific compilation                                                       Sympiler addresses these limitations by performing symbolic anal-
+                                                                                                                    ysis at compile-time to compute fill-in structure and to remove
+                                                                                                                    dynamic index arrays from sparse matrix computations. Symbolic
+                                         1   INTRODUCTION                                                           analysis is a term from the numerical computing community. It
+                                         Sparse matrix computations are at the heart of many scientific ap-         refers to phases that determine the computational patterns that
+                                         plications and data analytics codes. The performance and efficient         only depend on the nonzero pattern and not on numerical values.
+                                         memory usage of these codes depends heavily on their use of spe-           Information from symbolic analysis can be used to make subse-
+                                         cialized sparse matrix data structures that only store the nonzero         quent numeric manipulation faster, and the information can be
+                                         entries. However, such compaction is done using index arrays that          reused as long as the matrix nonzero structure remains constant.
+                                         result in indirect array accesses. Due to these indirect array accesses,       For a number of sparse matrix methods such as LU and Cholesky,
+                                         it is difficult to apply conventional compiler optimizations such as       it is well known that viewing their computations as a graph (e.g.,
+                                         tiling and vectorization even for static index array operations like       elimination tree, dependence graph, and quotient graph) and apply-
+                                         sparse matrix vector multiply. A static index array does not change        ing a method-dependent graph algorithm yields information about
+                                         during the algorithm; for more complex operations with dynamic             dependences that can then be used to more efficiently compute
+                                         index arrays such as matrix factorization and decomposition, the           the numerical method [14]. Most high-performance sparse matrix
+                                         nonzero structure is modified during the computation, making con-          computation libraries utilize symbolic information, but couple this
+                                         ventional compiler optimization approaches even more difficult to          symbolic analysis with numeric computation, further making it
+                                         apply.                                                                     difficult for compilers to optimize such codes.
+                                             The most common approach to accelerating sparse matrix com-                This work presents Sympiler, which generates high-performance
+                                         putations is to identify a specialized library that provides a manually-   sparse matrix code by fully decoupling the symbolic analysis from
+                                         tuned implementation of the specific sparse matrix routine. A large        numeric computation and transforming code to utilize the symbolic
+                                         number of sparse libraries are available (e.g., SuperLU [22], MUMPS        information. After obtaining symbolic information by running a
+                                         [2], CHOLMOD [11], KLU [20], UMFPACK [15]) for different numer-            symbolic inspector, Sympiler applies inspector-guided transforma-
+                                         ical kernels, supported architectures, and specific kinds of matrices.     tions, such as variable-sized blocking, resulting in performance
+,,                                                         Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and Maryam Mehri Dehnavi
+                                                                                                 x=b; // copy RHS to x
+                                                                                                 for(j=0;j<n;j++){
+              L: {n,Lp,Li,Lx}                              Dependence Graph (DGL )                 x[j]/=Lx[Lp[j]];
+                                             x         b                                           for(p=Lp[j]+1;p<Lp[j+1];p++){
+        1                                                    β = {i|bi 6= 0} = {1, 6}
+                                 x1                    •
+                                                                                                      x[Li[p]]-=Lx[p]*x[j];}}
+            2                                               ReachL (β) = {1, 6, 7, 8, 9, 10} 1
+                                 x2
+            • 3                  x3                                                                                  (b) Forward substitution
+                                 x4
+                                                              2                     10           7
+                4                                                           9
+                • 5              x5                                                       8
+            • • • • 6          * x6 =                  •          3
+                                                                                                          x=b;
+                                 x7                                                                       x[0] /= Lx[0]; // Peel col 0
+        •             7                                                4        5
+                    • • 8        x8                                                                       for(p = 1; p < 3; p++)
+              • • •     • 9      x9                                                                           x[Li[p]] -= Lx[p] * x[0];
+        •               • • 10   x10                                            6                         for(px=1;px<3;px++){
+                                         1                                                                  j=reachSet[px];x[j]/=Lx[Lp[j]];
+                                                 (a)
+                                                                                                            for(p=Lp[j]+1;p<Lp[j+1];p++)
+                                                                                                                x[Li[p]]-=Lx[p]*x[j];}
+                                                                                                          x[7] /= Lx[20]; // Peel col 7
+     x=b;                                              x=b;
+                                                                                                          for(p = 21; p < 23; p++)
+     for(j=0;j<n;j++){                                 for(px=0;px<reachSetSize;px++){
+                                                                                                              x[Li[p]] -= Lx[p] * x[7];
+       if(x[j] != 0){                                    j=reachSet[px];                                  for(px=4;px<reachSetSize;px++){
+         x[j]/=Lx[Lp[j]];                                x[j]/=Lx[Lp[j]];                                   j=reachSet[px];x[j]/=Lx[Lp[j]];
+         for(p=Lp[j]+1;p<Lp[j+1];p++)                    for(p=Lp[j]+1;p<Lp[j+1];p++){                      for(p=Lp[j]+1;p<Lp[j+1];p++)
+           x[Li[p]]-=Lx[p]*x[j];}}                           x[Li[p]]-=Lx[p]*x[j];}}                            x[Li[p]]-=Lx[p]*x[j];}
+            (c) Library implementation                            (d) Decoupled code                                 (e) Sympiler-generated
+
+Figure 1: Four different codes for solving the linear system in (a). In all four code variants, the matrix L is stored in compressed
+sparse column (CSC) format, with {n,Lp,Li,Lx} representing {matrix order, column pointer, row index, nonzeros} respectively.
+The dependence graph DG L is the adjacency graph of matrix L; the vertices of DG L correspond to columns of L and its edges
+show dependencies between columns in triangular solve. Vertices corresponding to nonzero columns are colored blue, and
+columns that must participate in the computation due to dependence structure are colored red; the white vertices can be
+skipped during computation. The boxes around columns show supernodes of different sizes. (b) is a forward substitution algo-
+rithm. (c) is a library implementation that skips iterations when the corresponding entry in the x is zero. (d) is the decoupled
+code that uses symbolic information given in reachSet, which is computed by performing a depth-first search on DG L . (e) is the
+Sympiler-generated code which peels iterations corresponding to columns within the reach-set with more than 2 nonzeros.
+
+
+equivalent to hand-tuned libraries. But Sympiler goes further than              Taking advantage of this property requires first determining the
+existing numerical libraries by generating code for a specific ma-              nonzero pattern of x. Based on a theorem from Gilbert and Peierls
+trix nonzero structure. Because matrix structure often arises from              [34], the dependence graph DG L = (V , E) for matrix L with nodes
+properties of the underlying physical system that the matrix rep-               V = {1, ..., n} and edges E = {(j, i)|Li j , 0} can be used to compute
+resents, in many cases the same structure reoccurs multiple times,              the nonzero pattern of x, where n is the matrix rank and numerical
+with different values of nonzeros. Thus, Sympiler-generated code                cancellation is neglected. The nonzero indices in x are given by
+can combine inspector-guided and low-level transformations to                   Reach L (β) which is the set of all nodes reachable from any node in
+produce even more efficient code. The transformations applied by                β = {i |bi , 0}, and can be computed with a depth-first search of
+Sympiler improves the performance of sparse matrix codes through                the directed graph DG L staring with β. An example dependence
+applying optimizations for a single-core such as vectorization and              graph is illustrated in Figure 1a. The blue colored nodes correspond
+increased data locality which should extend to improve perfor-                  to set β and the final reach-set Reach L (β) contains all the colored
+mance on shared and distributed memory systems.                                 nodes in the graph.
+                                                                                   Figure 1 shows four different implementations of sparse trian-
+1.1     Motivating Scenario                                                     gular solve. Most solvers assume the input matrix L is stored in a
+Sparse triangular solve takes a lower triangular matrix L and a right-          compressed sparse column (CSC) storage format. While the naïve
+hand side (RHS) vector b and solves the linear equation Lx = b for              implementation in Figure 1b traverses all columns, the typical li-
+x. It is a fundamental building block in many numerical algorithms              brary implementation shown in Figure 1c skips iterations when the
+such as factorization [14, 44], direct system solvers [13], and rank            corresponding value in x is zero.
+update methods [18], where the RHS vector is often sparse. A naïve                 The implementation in Figure 1d shows a decoupled code that
+implementation visits every column of matrix L to propagate the                 uses the symbolic information provided by the pre-computed reach-
+contributions of its corresponding x value to the rest of x (see                set. This decoupling simplifies numerical manipulation and reduces
+Figure 1b). However, with a sparse b, the solution vector is also               the run-time complexity from O(|b | +n+ f ) in Figure 1c to O(|b | + f )
+sparse, reducing the required iteration space of sparse triangular              in Figure 1d, where f is the number of floating point operations
+solve to be proportional to the number of nonzero values in x.                  and |b| is the number of nonzeros in b. Sympiler goes further by
+Sympiler: Transforming Sparse Codes                                                                                                          ,,
+
+
+building the reach-set at compile-time and leveraging it to generate          • A demonstration of the performance impact of our code
+code specialized for the specific matrix structure and RHS. The                 generator, showing that Sympiler-generated code can out-
+Sympiler-generated code is shown in Figure 1e, where the code                   perform state-of-the-art libraries for triangular solve and
+only iterates over reached columns and peels iterations where the               Cholesky factorization by up to 1.7× and 6.3× respectively.
+number of nonzeros in a column is greater than some threshold (in
+the case of the figure, this threshold is 2). These peeled loops can    2     SYMPILER: A SYMBOLIC-ENABLED CODE
+be further transformed with vectorization to speed up execution.              GENERATOR
+This shows the power of fully decoupling the symbolic analysis
+                                                                        Sympiler generates efficient sparse kernels by tailoring sparse code
+phase from the code that manipulates numeric values: the compiler
+                                                                        to specific matrix sparsity structures. By decoupling the symbolic
+can aggressively apply conventional optimizations, using the reach-
+                                                                        analysis phase, Sympiler uses information from symbolic analysis
+set to guide the transformation. On matrices from the SuiteSparse
+                                                                        to guide code generation for the numerical manipulation phase
+Matrix Collection, the Sympiler-generated code shows speedups
+                                                                        of the kernel. In this section, we describe the overall structure of
+between 8.4× to 19× with an average of 13.6× compared to the for-
+                                                                        the Sympiler code generator, as well as the domain-specific trans-
+ward solve code (Figure 1b) and from 1.2× to 1.7× with an average
+                                                                        formations enabled by leveraging information from the symbolic
+of 1.3× compared to the library-equivalent code (Figure 1c).
+                                                                        inspector.
+
+
+1.2    Static Sparsity Patterns                                         2.1    Sympiler Overview
+                                                                        Sparse triangular solve and Cholesky factorization are currently
+A fundamental concept that Sympiler is built on is that the structure
+                                                                        implemented in Sympiler. Given one of these numerical methods
+of sparse matrices in scientific codes is dictated by the physical
+                                                                        and an input matrix stored using compressed sparse column (CSC)
+domain and as such does not change in many applications. For
+                                                                        format, Sympiler utilizes a method-specific symbolic inspector to
+example, in power system modeling and circuit simulation prob-
+                                                                        obtain information about the matrix. This information is used to
+lems the sparse matrix used in the matrix computations is often
+                                                                        apply domain-specific optimizations while lowering the code for
+a Jacobian matrix, where the structure is derived from intercon-
+                                                                        the numerical method. In addition, the lowered code is annotated
+nections among the power system and circuit components such
+                                                                        with additional low-level transformations (such as unrolling) when
+as generation, transmission, and distribution resources. While the
+                                                                        applicable based on domain- and matrix-specific information. Fi-
+numerical values in the sparse input matrix change often, a change
+                                                                        nally, the annotated code is further lowered to apply low-level
+in the sparsity structure occurs on rare occasions with a change
+                                                                        optimizations and output to C source code.
+in circuit breakers, transmission lines, or one of the physical com-
+                                                                           Code implementing the numerical solver is represented in a
+ponents. The sparse systems in simulations in domains such as
+                                                                        domain-specific abstract syntax tree (AST). Sympiler produces the
+electromagentics [24, 28, 29, 47], computer graphics [33], and fluid
+                                                                        final code by applying a series of phases to this AST, transforming
+mechanics [6] are assembled by discretizing a physical domain and
+                                                                        the code in each phase. An overview of the process is shown in
+approximating a partial differential equation on the mesh elements.
+                                                                        Figure 2. The initial AST for triangular solve is shown in Figure 2a
+A sparse matrix method is then used to solve the assembled systems.
+                                                                        prior to any transformations.
+The sparse structure originates from the physical discretization and
+therefore the sparsity pattern remains the same except where there
+are deformations or if adaptive mesh refinement is used. Sparse
+                                                                        2.2    Symbolic Inspector
+matrices in many other physical domains exhibit the same behavior       Different numerical algorithms can make use of symbolic informa-
+and benefit from Sympiler.                                              tion in different ways, and prior work has described run-time graph
+                                                                        traversal strategies for various numerical methods [12, 14, 45, 52].
+                                                                        The compile-time inspectors in Sympiler are based on these strate-
+1.3    Contributions                                                    gies. For each class of numerical algorithms with the same symbolic
+This work describes Sympiler, a sparsity-aware code generator           analysis approach, Sympiler uses a specific symbolic inspector to
+for sparse matrix algorithms that leverages symbolic information        obtain information about the sparsity structure of the input ma-
+to generate fast code for a specific matrix structure. The major        trix and stores it in an algorithm-specific way for use during later
+contributions of this paper are:                                        transformation stages.
+                                                                           We classify the used symbolic inspectors based on the numerical
+                                                                        method as well as the transformations enabled by the obtained
+      • A novel approach for building compile-time symbolic in-
+                                                                        information. For each combination of algorithm and transformation,
+        spectors that obtain information about a sparse matrix, to
+                                                                        the symbolic inspector creates an inspection graph from the given
+        be used during compilation.
+                                                                        sparsity pattern and traverses it during inspection using a specific
+      • Inspector-guided transformations that leverage compile-time
+                                                                        inspection strategy. The result of the inspection is the inspection set,
+        information to transform sparse matrix code for specific
+                                                                        which contains the result of running the inspector on the inspection
+        algorithms.
+                                                                        graph. Inspection sets are used to guide the transformations in
+      • Implementations of symbolic inspectors and inspector-
+                                                                        Sympiler. Additional numerical algorithms and transformations
+        guided transformations for two algorithms: sparse trian-
+                                                                        can be added to Sympiler, as long as the required inspectors can be
+        gular solve and sparse Cholesky factorization.
+                                                                        described in this manner as well.
+,,                                                                    Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+
+               Sparsity
+                                                            Symbolic Inspector
+               Pattern
+
+
+              Numerical                                                                                         Low-Level                       Code
+                                                    VS-Block                         VI-Prune
+               Method                                                                                        Transformations                  Generation
+                                                     Inspector-Guided Transformations
+         (a) Initial AST                                              (b) After VI-Prune                                   (c) After Low-Level Transformations
+
+VI-Prune                                                   peel(0,3)                                                         s0 =pruneSet0 ;
+for sol.j0 in 0..Lsp.n                                     for sol.p0 in 0..pruneSetSize                                     x[bsps0 ]/=Lx[Lsp.diag(s0 )];
+VS-Block                                                     j0 =pruneSetp0 ;                                                for sol.j1 in Lsp.cols0 ..Lsp.cols0 +1
+  x[bspj0 ]/=Lx[Lsp.diag(j0 )];                              x[bspj0 ]/=Lx[Lsp.diag(j0 )];                                      x[Lsp.rowj1 ]-=Lx[j1 ]*x[bsps0 ];
+  VS-Block                                                   vec(0)                                                          for sol.p0 in 0..pruneSetSize
+  for sol.j1 in Lsp.colj0 ..Lsp.colj0 +1                     for sol.j1 in Lsp.colj0 ..Lsp.colj0 +1                             j0 =pruneSetp0 ;
+    x[Lsp.rowj1 ]-=Lx[j1 ]*x[bspj0 ];                           x[Lsp.rowj1 ]-=Lx[j1 ]*x[bspj0 ];                               x[bspj0 ]/=Lx[Lsp.diag(j0 )];
+                                                                                                                                for sol.j1 in Lsp.colj0 ..Lsp.colj0 +1
+                                                                                                                                   x[Lsp.rowj1 ]-=Lx[j1 ]*x[bspj0 ];
+                                                                  1
+Figure 2: Sympiler lowers a functional representation of a sparse kernel to imperative code using the inspection sets. Sympiler
+constructs a set of loop nests and annotates them with some domain-specific information that is later used in inspector-
+guided transformations. The inspector-guided transformations use the lowered code and inspection sets as input and apply
+transformations. Inspector-guided transformations also provide hints for further low-level transformations by annotating the
+code. For instance, the transformation steps for the code in Figure 1 are: (a) Initial AST with annotated information showing
+where the VI-Prune and VS-Block transformations apply. (b) The symbolic inspector sends the reach-set as pruneSet, which
+VI-Prune uses to add hints to further steps— in this case, peeling iterations 0 and 3. (c). The hinted low-level transformations
+are applied and final code generated (peeling is only shown for the iteration zero).
+
+
+
+                                                                                         1   for(I 1 ) {
+                               1    for(I 1 ){
+                                                                                         2    .
+                               2     .
+                                                                                         3     .
+                               3      .
+                                                                                         4      for(Ip < pruneSetSize) {
+                               4       for(I k < m) {
+                                                                                         5       I k0 = pruneSet[Ip ];
+                               5        .
+                                                                                         6       .
+                               6         .
+                                                                                         7          .
+                               7           for(I n (I k , ..., I n−1 )) {
+                                                                                         8           for(I n (I k0 , ..., I n−1 )) {
+                               8               a[idx(I 1 ,...,I k ,...,I n )];
+                                                                                         9               a[idx(I 1 ,...,I k0 ,...,I n )];
+                               9           }
+                                                                                        10           }
+                           10           }
+                                                                                        11       }
+                           11       }
+                                                                                        12   }
+                                                 (a) Before                                                   (b) After
+                                               Variable Iteration Space Pruning, loop[k].VI-Prune(pruneSet,pruneSetSize)
+
+
+                                                                                 1   for(b < blockSetSize) {
+                           1       for(I) {                                      2     for( J1 < blockSet[b].x) {
+                           2         for(J) {                                    3       for( J2 < blockSet [b].y ) {
+                           3           B[idx1(I,J)] op1= a[idx2(I,J)];           4         B[idx1(b, J1 , J2 )] op1 = A[idx2(b, J1 , J2 )];
+                           4         }                                           5       }
+                           5       }                                             6     }
+                                                                                 7   }
+                                                 (c) Before                                                 (d) After
+                                                   2D Variable-Sized Blocking, loop[I].VS-Block(blockSet,blockSetSize)
+
+
+Figure 3: The inspector-guided transformations. Top: The loop over Ik with iteration space m in (a) transforms to a loop over
+Ip with iteration space pruneSetSize in (b). Any use of the original loop index Ik is replaced with its corresponding value from
+pruneSet i.e., Ik0 . Bottom: The two nested loops in (c) are transformed into loops over variable-sized blocks in (d).
+Sympiler: Transforming Sparse Codes                                                                                                       ,,
+
+
+   For our motivating example, triangular solve, the reach-set can be    inputs in sparse kernels make blocking optimizations challenging.
+used to prune loop iterations that perform work that is unnecessary      The symbolic inspector identifies sub-kernels with similar structure
+due to the sparseness of matrix or the right hand side. In this case,    in the sparse matrix methods and the sparse inputs to provide the
+the inspection set is the reach-set, and the inspection strategy is to   VS-Block stage with “blockable” sets that are not necessarily of the
+perform a depth-first search over the inspection graph, which is the     same size or consecutively located. These blocks are similar to the
+directed dependency graph DG L of the triangular matrix. For the         concept of supernodes [44] in sparse libraries. VS-Block must deal
+example linear system shown in Figure 1, the symbolic inspector          with a number of challenges:
+generates the reach-set {6, 1, 7, 8, 9, 10}.
+                                                                               • The block sizes are variable in a sparse kernel.
+2.3    Inspector-guided Transformations                                        • Due to using compressed storage formats, the block ele-
+                                                                                 ments may not be in consecutive memory locations.
+The initial lowered code along with the inspection sets obtained by
+                                                                               • The type of numerical method used may need to change af-
+the symbolic inspector are passed to a series of passes that further
+                                                                                 ter applying this transformation. For example, applying VS-
+transform the code. Sympiler currently supports two transforma-
+                                                                                 Block to Cholesky factorization requires dense Cholesky
+tions guided by the inspection sets: Variable Iteration Space Pruning
+                                                                                 factorization on the diagonal segment of the blocks, and
+and 2D Variable-Sized Blocking, which can be applied independently
+                                                                                 the off-diagonal segments of the blocks must be updated
+or jointly depending on the input sparsity. As shown in Figure 2a,
+                                                                                 using a set of dense triangular solves.
+the code is annotated with information showing where inspector-
+guided transformations may be applied. The symbolic inspector                To address the first challenge, the symbolic inspector uses an
+provides the required information to the transformation phases,          inspection strategy that provides an inspection set specifying the
+which decide whether to transform the code based on the inspection       size of each block. For the second challenge, the transformed code
+sets. Given the inspection set and annotated code, transformations       allocates temporary block storage and copies data as needed prior
+occur as illustrated in Figure 3.                                        to operating on the block. Finally, to deal with the last challenge,
+                                                                         the synthesized loops/instructions in the lowering phase contain
+    2.3.1 Variable Iteration Space Pruning. Variable Iteration Space
+                                                                         information about the block location in the matrix, and when ap-
+Pruning (VI-Prune) prunes the iteration space of a loop using infor-
+                                                                         plying this transformation, the correct operation is chosen for each
+mation about the sparse computation. The iteration space for sparse
+                                                                         loop/instruction. As with the VI-Prune transformation, VS-Block
+codes can be considerably smaller than that for dense codes, since
+                                                                         also annotates loops with further low-level transformations such as
+the computation needs to only consider iterations with nonzeros.
+                                                                         tiling to be applied during code generation. By leveraging specific
+The inspection stage of Sympiler generates an inspection set that
+                                                                         information about the matrix when applying the transformation,
+enables transforming the unoptimized sparse code to a code with a
+                                                                         Sympiler is able to mitigate all of the difficulties of applying VS-
+reduced iteration space.
+                                                                         Block to sparse numerical methods.
+    Given this inspection set, the VI-Prune transformation can be
+                                                                             An off-diagonal version of the VS-Block transformation is shown
+applied at a particular loop-level to the sparse code to transform
+                                                                         in Figures 3c and 3d. As shown, a new outer loop is made that pro-
+it from Figure 3a to Figure 3b. In the figure, the transformation is
+                                                                         vides the block information to the inner loops using the given
+applied to the k t h loop nest in line 4. In the transformed code the
+                                                                         blockSet. The inner loop in Figure 3c transforms to two nested
+iteration space is pruned to pruneSetSize, which is the inspec-
+                                                                         loops (lines 2–6) that iterate over the block specified by the outer
+tion set size. In addition to the new loop, all references to Ik (the
+                                                                         loop. The diagonal version VS-Block heavily depends on domain
+loop index before transformation) are replaced by its correspond-
+                                                                         information. More detailed examples of applying this transforma-
+ing value from the inspection set, pruneSet[Ip ]. Furthermore, the
+                                                                         tion to triangular solve and Cholesky factorization is described in
+transformation phase utilizes inspection set information to anno-
+                                                                         Section 3.
+tate specific loops with further low-level optimizations to be applied
+by later stages of code generation. These annotations are guided by
+thresholds that decide when specific low-level optimizations result      2.4   Enabled Conventional Low-level
+in faster code.                                                                Transformations
+    In our running example of triangular solve, the generated inspec-
+                                                                         While applying inspector-guided transformations, the original loop
+tion set from the symbolic inspector enables reducing the iteration
+                                                                         nests are transformed into new loops with potentially different
+space of the code. The VI-Prune transformation elides unnecessary
+                                                                         iteration spaces, enabling the application of conventional low-level
+iterations due to zeros in the right hand side. In addition, depending
+                                                                         transformations. Based on the applied inspector-guided transfor-
+on the number of iterations the loops will run (which is known
+                                                                         mations as well as the properties of the input matrix and right-hand
+thanks to the symbolic inspector), loops are annotated with direc-
+                                                                         side vectors, the code is annotated with some transformation di-
+tives to unroll and/or vectorize during code generation.
+                                                                         rectives. An example of these annotations are shown in Figure 2b
+  2.3.2 2D Variable-Sized Blocking. 2D Variable-Sized Blocking           where loop peeling is annotated within the VI-Pruned code. To
+(VS-Block) converts a sparse code to a set of non-uniform dense sub-     decide when to add these annotations, the inspector-guided trans-
+kernels. In contrast to the conventional approach of blocking/tiling     formations use sparsity-related parameters such as the average
+dense codes, where the input and computations are blocked into           block size. The main sources of enabling low-level transformations
+smaller uniform sub-kernels, the unstructured computations and           are:
+,,                                                       Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+
+     (1) Symbolic information provides dependency information                          A                                L              T
+                                                                          1 •           •     • •         1
+         at compile-time, allowing Sympiler to apply more transfor-       • 2                 •               2
+                                                                                                                                       10
+
+         mations such as peeling based on the reach-set in Figure 1;            3
+                                                                                    4 • •
+                                                                                            • •
+                                                                                                •
+                                                                                                  •           • 3
+                                                                                                                    4
+                                                                                                                                       9
+     (2) Inspector-guided transformations remove some of the indi-                  • 5     •        −→         • 5                    8
+                                                                          •         •   6   •   •           • • • • 6
+         rect memory accesses and annotate the code with potential            •   • •       7     •       •       • • 7                7
+         conventional transformations;                                    • • •               8   •       • • •     • • 8          1        6
+                                                                          •     •   •           9 •         • • • • • • • 9            3        5
+     (3) Sparsity-specific code generation enables Sympiler to know           •             • • • 10      •           • • • 10
+                                                                                                                                       2        4
+         details such as loop boundaries at compile-time. Thus, sev-                            1
+
+
+         eral customized transformations are applied such vectoriza-
+         tion of loops with iteration counts greater than a threshold;   Figure 5: An example matrix A and its L factor from
+                                                                         Cholesky factorization. The corresponding elimination tree
+   Figure 1e shows how some of the iterations in the triangular
+                                                                         (T ) of A is also shown. Nodes in T and columns in L high-
+solve code after VI-Prune can be peeled. In this example, the inspec-
+                                                                         lighted with the same color belong to the same supernode.
+tion set used for VI-Prune is the reach-set {1, 6, 8, 9, 10}. Because
+                                                                         The red nonzeros in L are fill-ins.
+the reach-set is created in topological order, iteration ordering de-
+pendencies are met and thus code correctness is guaranteed after
+loop peeling. As shown in Figure 2b, the transformed code after VI-
+                                                                         set for the VI-Prune transformation, which in this case is the reach-
+Prune is annotated with the enabled peeling transformation based
+                                                                         set from DG L and the right-hand side vector. The graph DG L can
+on the number of nonzeros in the columns (the column count).
+                                                                         also be used to detect blocks with similar sparsity patterns, also
+The two selected iterations with column count greater than 2 are
+                                                                         known as supernodes, in sparse triangular solve. The block-set,
+peeled to replace them with a specialized kernel or to apply another
+                                                                         which contains columns of L grouped into supernodes, are identified
+transformation such as vectorization.
+                                                                         by inspecting DG L using a node equivalence method. The node
+                                                                         equivalence algorithm first assumes nodes vi and v j are equivalent
+3      CASE STUDIES                                                      and then compares their outgoing edges. If the outgoing edges go
+                                                                         to the same destination nodes then the two nodes are equal and are
+ 1 for(column j = 0 to n){
+ 2   f = A(:,j)
+                                                                         merged.
+ 3   PruneSet = The sparsity pattern of row j                               Inspector-guided Transformations: Using the reach-set,VI-
+ 4   for(every row r in PruneSet){ // Update                             Prune limits the iteration spaces of the loops in triangular solve to
+ 5       f -= L(j:n,r) * L(j,r);                                         only those that operate on the necessary nonzeros. The VS-Block
+ 6   }                                                                   transformation changes the loops to apply blocking as shown in
+ 7   L(k,k) = sqrt(f(k)); // Diagonal                                    Figure 2a in triangular solve. The diagonal block of each column-
+ 8   for(off-diagonal elements in f){ // Off-diagonal                    block, which is a small triangular solve, is solved first. The solution
+ 9     L(k+1:n,k) = f(k+1:n) / L(k,k);                                   of the diagonal components is then substituted in the off-diagonal
+10   }                                                                   segment of the matrix.
+11 }                                                                        Symbolic Inspection: The time complexity of DFS on graph
+                                                                         DG L is proportional to the number of edges traversed and the
+     Figure 4: The pseudo-code of the left-looking Cholesky.             number of nonzeros in the RHS of the system. The time complexity
+                                                                         for the node equivalence algorithm is proportional to the number
+   Sympiler currently supports two important sparse matrix com-          of nonzeros in L. We provide overheads for these methods for the
+putations: triangular solve and Cholesky factorization. This sec-        tested matrices in Section 4.3.
+tion discusses some of the graph theory and algorithms used in
+Sympiler’s symbolic inspector to extract inspections sets for these      3.2        Cholesky Factorization
+two matrix methods. The run-time complexity of the Symbolic in-          Cholesky factorization is commonly used in direct solvers and
+spector is also presented to evaluate inspection overheads. Finally,     is used to precondition iterative solvers. The algorithm factors a
+we demonstrate how the VI-Prune and VS-Block transformations             Hermitian positive definite matrix A into LLT , where matrix L is a
+are applied using the inspection sets. Table 1 shows a classification    lower triangular matrix. Figure 5 shows an example matrix A and
+of the inspection graphs, strategies, and resulting inspection sets      the corresponding L matrix after factorization.
+for the two studied numerical algorithms in Sympiler. As shown in           Theory: The elimination tree (etree) [17] is one of the most
+Table 1, the symbolic inspector performs a set of known inspection       important graph structures used in the symbolic analysis of sparse
+methods and generates some sets which includes symbolic informa-         factorization algorithms. Figure 5 shows the corresponding elimi-
+tion. The last column of Table 1 shows the list of transformations       nation tree for factorizing the example matrix A. The etree of A is a
+enabled by each inspector-guided transformation. We also discuss         spanning tree of G + (A) satisfying parent[j] = min{i > j : Li j , 0}
+extending Sympiler to other matrix methods.                              where G + (A) is the graph of L + LT . The filled graph or G + (A)
+                                                                         results at the end of the elimination process and includes all edges
+3.1      Sparse Triangular Solve                                         of the original matrix A as well as fill-in edges. In-depth discussions
+Theory: In the symbolic inspector, the dependency graph DG L is          of the theory behind the elimination tree, the elimination process,
+traversed using depth first search (DFS) to determine the inspection     and the filled graph can be found in [14, 52].
+Sympiler: Transforming Sparse Codes                                                                                                                ,,
+
+Table 1: Inspection and transformation elements in Sympiler for triangular solve and Cholesky. DG: dependency graph, SP
+(RHS): sparsity patterns of the right-hand side vector, DFS: depth-first search, SP(A): sparsity patterns of the coefficient A, SP
+(L j ): sparsity patterns of the j t h row of L, unroll: loop unrolling, peel: loop peeling, dist: loop distribution, tile: loop tiling.
+
+                                         Triangular Solve                                     Cholesky
+  Transformations
+                            Inspection     Inspection   Inspection Set       Inspection     Inspection      Inspection Set   Enabled
+                            Graph          Strategy                          Graph          Strategy                         Low-level
+  VI-Prune                  DG +           DFS          Prune-set            etree +        Single-node     Prune-set        dist, unroll, peel,
+                            SP(RHS)                     (reach-set)          SP(A)          up-traversal    (SP(L j ))       vectorization
+  VS-Block                  DG             Node         Block-set            etree      +   Up-traversal    Block-set        tile, unroll, peel,
+                                           equivalence (supernodes)          ColCount(A)                    (supernodes)     vectorization
+
+
+   Figure 4 shows the pseudo-code of the left-looking sparse Cholesky,        factorization phases. Therefore, the outer loop in the Cholesky al-
+which is performed in two phases of update (lines 3–6) and column             gorithm in Figure 4 is converted to a new loop that iterates over
+factorization (lines 7–10). The update phase gathers the contribu-            the provided block-set. All references to the columns j in the inner
+tions from the already factorized columns on the left. The column             loops will be changed to the blockSet[j]. For the diagonal part of
+factorization phase calculates the square root of the diagonal ele-           the column factorization, a dense Cholesky needs to be computed
+ment and applies it to the off-diagonal elements.                             instead of the square root in the non-supernodal version. The result-
+   To find the prune-set that enables the VI-Prune transformation,            ing factor from the diagonal elements applies to the off-diagonal
+the row sparsity pattern of L has to be computed; Figure 4 shows              rows through a sequence of dense triangular solves. VS-Block also
+how this information is used to prune the iteration space of the              converts the update phase from vector operations to matrix opera-
+update phase in the Cholesky algorithm. Since L is stored in column           tions.
+compressed format, the etree and the sparsity pattern of A are used              Symbolic Inspection: The computational complexity for build-
+to determine the L row sparsity pattern. A non-optimal method                 ing the etree in sympiler is nearly O(|A|). The run-time complexity
+for finding the row sparsity pattern of row i in L is that for each           for finding the sparsity pattern of row i is proportional to the num-
+nonzero Ai j the etree of A is traversed upwards from node j until            ber of nonzeros in row i of A. The method is executed for all columns
+node i is reached or a marked node is found. The row-count of i is            which results in a run-time of nearly O(|A|).The inspection over-
+the visited nodes in this subtree. Sympiler uses a similar but more           head for finding the block-set for VS-Block includes the sparsity
+optimized approach from [14] to find row sparsity patterns.                   detection which is done in nearly O(|A| + 2n) and the supernode
+   Supernodes used in VS-Block for Cholesky are found with the L              detection which has a run-time complexity of O(n) [14].
+sparsity pattern and the etree. The sparsity pattern of L is different
+from A because of fill-ins created during factorization. However,             3.3    Other Matrix Methods
+the elimination tree T along with the sparsity pattern of A are used          The inspection graphs and inspection strategies supported in the
+to find the sparsity pattern of L prior to factorization. As a result,        current version of Sympiler can support a large class of commonly-
+memory for L can be allocated ahead of time to eliminate the need             used sparse matrix computations. The applications of the elimina-
+for dynamic memory allocation. To create the supernodes, the fill-            tion tree go beyond the Cholesky factorization method and extend
+in pattern should be first determined. Equation (1) is based on a             to some of the most commonly used sparse matrix routines in
+theorem from [31] and computes the sparsity pattern of column                 scientific applications such as LU, QR, orthogonal factorization
+j in L, L j , where T (s) is the parent of node s in T and “\" means          methods [46], and incomplete and factorized sparse approximate
+exclusion. The theorem states that the nonzero pattern of L j is the          inverse preconditioner computations [40]. Inspection of the de-
+union of the nonzero patterns of the children of j in the etree and           pendency graph and proposed inspection strategies that extract
+the nonzero pattern of column j in A.                                         reach-sets and supernodes from the dependency graph are the fun-
+                                                                              damental symbolic analyses required to optimize algorithms such
+                            Ø    Ø© Ø                                         as rank update and rank increase methods [18], incomplete LU(0)
+                 L j = Aj       {j}           Ls \{s}®                (1)     [49], incomplete Cholesky preconditioners, and up-looking imple-
+                                                     ª
+                                     ­
+                                     «j=T (s)        ¬                        mentations of factorization algorithms. Thus, Sympiler with the
+When the sparsity pattern of L is obtained, the following rule is used        current set of symbolic inspectors can be made to support many of
+to merge columns to create basic supernodes: when the number                  these matrix methods. We plan to extend to an even larger class of
+of nonzeros in two adjacent columns j and j − 1, regardless of the            matrix methods and to support more optimization methods.
+diagonal entry in j − 1, is equal, and j − 1 is the only child of j in T ,
+the two columns can be merged.                                                4     EXPERIMENTAL RESULTS
+   Inspector-guided transformations: The VI-Prune transforma-                 We evaluate Sympiler by comparing the performance to two state-
+tion applies to the update phase of Cholesky. With the row sparsity           of-the-art libraries, namely Eigen [36] and CHOLMOD [11], for
+pattern information, when factorizing column i Sympiler only iter-            the Cholesky factorization method and the sparse triangular solve
+ates over dependent columns instead of all columns smaller than i.            algorithm. Section 4.1 discusses the experimental setup and ex-
+The VS-Block transformation applies to both update and column                 perimental methodology. In Section 4.2 we demonstrate that the
+,,                                                      Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+Table 2: Matrix set: The matrices are sorted based on the                                                      Sympiler: VS-Block
+                                                                                                               Sympiler: VS-Block+VI-Prune
+number of nonzeros in the original matrix; nnz refers to
+                                                                                                               Sympiler: VS-Block+VI-Prune+Low-Level
+number of nonzeros, n is the rank of the matrix.                                                               Eigen
+                                                                                                   2
+
+        Problem       Name              n (103 )   nnz (A)
+
+
+
+
+                                                                        Triangular Solve GFLOP/s
+        ID                                         (106 )
+        1            cbuckle             13.7      0.677
+        2         Pres_Poisson           14.8      0.716
+                                                                                                   1
+        3             gyro               17.4      1.02
+        4            gyro_k              17.4      1.02
+        5           Dubcova2             65.0      1.03
+        6           msc23052             23.1      1.14
+        7       thermomech_dM            204       1.42
+        8           Dubcova3             147       3.64                                                1   2     3     4      5      6     7      8    9   10   11
+
+        9         parabolic_fem          526       3.67
+        10          ecology2             1000      5.00                 Figure 6: Sympiler’s performance compared to Eigen for tri-
+        11          tmt_sym              727       5.08                 angular solve. The stacked-bars show the performance of
+                                                                        the Sympiler (numeric) code with VS-Block and VI-Prune.
+                                                                        The effects of VS-Block, VI-Prune, and low-level transforma-
+                                                                        tions on Sympiler performance are shown separately.
+transformations enabled by Sympiler generate highly-optimized
+codes for sparse matrix algorithms compared to state-of-the-art
+libraries. Although symbolic analysis is performed only once at         4.2                            Performance of Generated Code
+compile-time for a fixed sparsity pattern in Sympiler, we analyze
+the cost of the symbolic inspector in Section 4.3 and compare it        This section shows how the combination of the introduced transfor-
+with symbolic costs in Eigen and CHOLMOD.                               mations and the decoupling strategy enable Sympiler to outperform
+                                                                        two state-of-the-art libraries for sparse Cholesky and sparse trian-
+                                                                        gular solve.
+4.1    Methodology                                                      Triangular solve: Figure 6 shows the performance of Sympiler-
+We selected a set of symmetric positive definite matrices from [19],    generated code compared to the Eigen library for a sparse triangular
+which are listed in Table 2. The matrices originate from different      solve with a sparse RHS. The nonzero fill-in of the RHS in our
+domains and vary in size. All matrices have real numbers and            experiments is selected to be less than 5%. The sparse triangular
+are in double precision. The testbed architecture is a 3.30GHz          system solver is often used as a sub-kernel in algorithms such as
+Intel®Core™i7-5820K processor with L1, L2, and L3 cache sizes           left-looking LU [14] and Cholesky rank update methods [18] or as
+of 32KB, 256KB, and 15MB respectively and turbo-boost disabled.         a solver after matrix factorizations. Thus, typically the sparsity of
+We use OpenBLAS.0.2.19 [71] for dense BLAS (Basic Linear Alge-          the RHS in sparse triangular systems is close to the sparsity of the
+bra Subprogram) routines when needed. All Sympiler-generated            columns of a sparse matrix. For the tested problems, the number of
+codes are compiled with GCC v.5.4.0 using the -O3 option. Each          nonzeros for all columns of L was less than 5%.
+experiment is executed 5 times and the median is reported.                 The average improvement of Sympiler-generated code, which we
+   We compare the performance of the Sympiler-generated code            refer to as Sympiler (numeric), over the Eigen library is 1.49×. Eigen
+with CHOLMOD [11] as a specialized library for Cholesky factoriza-      implements the approach demonstrated in Figure 1c, where sym-
+tion and with Eigen [36] as a general numerical library. CHOLMOD        bolic analysis is not decoupled from the numerical code. However,
+provides one of the fastest implementations of Cholesky factoriza-      the Sympiler-generated code only manipulates numerical values
+tion on single-core architectures [35]. Eigen supports a wide range     which leads to higher performance. Figure 6 also shows the effect
+of sparse and dense operations including sparse triangular solve        of each transformation on the overall performance of the Sympiler-
+and Cholesky. Thus, for Cholesky factorization we compare with          generated code. In the current version of Sympiler the symbolic
+both Eigen and CHOLMOD while results for triangular solve are           inspector is designed to generate sets so that VS-Block can be ap-
+compared to Eigen. Both libraries are installed and executed using      plied before VI-Prune. Our experiments show that this ordering
+the recommended default configuration. Since Sympiler’s current         often leads to better performance mainly because Sympiler supports
+version does not support node amalgamation [26], this setting is        supernodes with a full diagonal block. As support for more trans-
+not enabled in CHOLMOD. For the Cholesky factorization both             formations are added to Sympiler, we will enable it to automatically
+libraries support the more commonly used left-looking (supernodal)      decide the best transformation ordering. Whenever applicable, the
+algorithm which is also the algorithm used by Sympiler. Sympiler        vectorization and peeling low-level transformations are also applied
+applies either both or one of the inspector-guided transformations      after VS-Block and VI-Prune. Peeling leads to higher performance if
+as well as some of the enabled low-level transformations; currently,    applied after VS-Block where iterations related to single-column su-
+Sympiler implements unrolling, scalar replacement, and loop disti-      pernodes are peeled. Vectorization is always applied after VS-Block
+bution from among the possible low-level transformations.               and does not lead to performance if only VI-Prune is applied.
+Sympiler: Transforming Sparse Codes                                                                                                                                                   ,,
+
+                   10                                                                                                       2.0
+                            Sympiler: VS-Block                                                                                         Sympiler (Numeric)
+                            Sympiler: VS-Block+Low-Level                                                                               Sympiler (Symbolic)
+
+
+
+
+                                                                                     Triangular Solve Time / (Eigen Time)
+                            Eigen (Numeric)                                                                                            Eigen
+                            CHOLMOD (Numeric)
+                                                                                                                            1.5
+Cholesky GFLOP/s
+
+
+
+
+                   5
+                                                                                                                            1.0
+
+
+
+
+                                                                                                                            0.5
+
+
+
+
+                        1       2      3     4     5       6   7   8   9   10   11
+                                                                                                                                   1        2     3      4   5   6   7   8   9   10   11
+
+
+Figure 7: The performance of Sympiler (numeric) for                                  Figure 8: The figure shows the sparse triangular solve sym-
+Cholesky compared to CHOLMOD (numeric) and Eigen                                     bolic+numeric time for Sympiler and Eigen’s runtime nor-
+(numeric). The stacked-bar shows the performance of the                              malized over the Eigen time (lower is better).
+Sympiler-generated code. The effect of VS-Block and low-
+level transformations are shown separately. The VI-Prune
+transformation is already applied to the baseline code so it                            The application of kernel-specific and aggressive optimizations
+is not shown here.                                                                   when generating code for dense sub-kernels enables Sympiler to
+                                                                                     generate fast code for any sparsity pattern. Since BLAS routines
+                                                                                     are not well-optimized for small dense kernels they often do not
+    Matrices 3, 4, 5, and 7 do not benefit from the VS-Block transfor-               perform well for the small blocks produced when applying VS-
+mation so their Sympiler run-times in Figure 6 are only for VI-Prune.                Block to sparse codes [61]. Therefore, libraries such as CHOLMOD
+Since small supernodes often do not lead to better performance,                      do not perform well for matrices with small supernodes. Sympiler
+Sympiler does not apply the VS-Block transformation if the average                   has the luxury to generate code for its dense sub-kernels; instead
+size of the participating supernodes is smaller than a threshold.This                of being handicapped by the performance of BLAS routines, it
+parameter is currently hand-tuned and is set to 160. VS-Block is not                 generates specialized and highly-efficient codes for small dense
+applied to matrices 3, 4, 5, and 7 since the average supernode size is               sub-kernels. If the average column-count for a matrix is below a
+too small and thus does not improve performance. Also, since these                   tuned threshold, Sympiler will call BLAS routines [71] instead. Since
+matrices have a small column count vectorization does not payoff.                    the column-count directly specifies the number of dense triangular
+Cholesky: We compare the numerical manipulation code of Eigen                        solves, which is the most important dense sub-kernel in Cholesky,
+and CHOLMOD for Cholesky factorization with the Sympiler-                            the average column-count is used to decide when to switch to BLAS
+generated code. The results for CHOLMOD and Eigen in Figure 7                        routines [71]. For example, the average column-count of matrices
+refer to the numerical code performance in floating point operations                 3, 4, 6, and 8 are less than the column-count threshold.
+per second (FLOP/s). Eigen and CHOLMOD both execute parts of                            Decoupling the prune-set calculation from the numerical ma-
+the symbolic analysis only once if the user explicitly indicates that                nipulation phase also improves the performance of the Sympiler-
+the same sparse matrix is used for subsequent executions. However,                   generated code. As discussed in subsection 3.2, the sparse Cholesky
+even with such an input from the user, none of the libraries fully                   implementation needs to obtain the row sparsity pattern of L. The
+decouple the symbolic information from the numerical code. This is                   elimination tree of A and the upper triangular part of A are both
+because they can not afford to have a separate implementation for                    used in CHOLMOD and Eigen to find the row sparsity pattern.
+each sparsity pattern and also do not implement sparsity-specific                    Since A is symmetric and only its lower part is stored, both libraries
+optimizations. For fairness, when using Eigen and CHOLMOD we                         compute the transpose of A in the numerical code to access its upper
+explicitly tell the library that the sparsity is fixed and thus report               triangular elements. Through fully decoupling symbolic analysis
+only the time related to the the library’s numerical code (which                     from the numerical code, Sympiler has the L row sparsity informa-
+still contains some symbolic analysis).                                              tion in the prune-set ahead of time and therefore, both the reach
+    As shown in Figure 7, for Cholesky factorization Sympiler per-                   function and the matrix transpose operations are removed from
+forms up to 2.4× and 6.3× better than CHOLMOD and Eigen re-                          the numeric code.
+spectively. Eigen uses the left-looking non-supernodal approach
+therefore, its performance does not scale well for large matrices.                   4.3                                          Symbolic Analysis Time
+CHOLMOD benefits from supernodes and thus performs well for                          All symbolic analysis is performed at compile-time in Sympiler
+large matrices with large supernodes. However, CHOLMOD does                          and its generated code only manipulates numerical values. Since
+not perform well for some small matrices and large matrices with                     symbolic analysis is performed once for a specific sparsity pattern,
+small supernodes. Sympiler provides the highest performance for                      its overheads amortize with repeat executions of the numerical
+almost all tested matrix types which demonstrates the power of                       code. However, as demonstrated in Figures 8 and 9 even if the
+sparsity-specific code generation.                                                   numerical code is executed only once, which is not common in
+,,                                                        Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+                                                                                                         2.0
+scientific applications, the accumulated symbolic+numeric time of                                                  Sympiler (Numeric)
+Sympiler is close to Eigen for the triangular solve and faster than                                                Sympiler (Symbolic)
+                                                                                                                   Eigen (Numeric)
+both Eigen and CHOLMOD for Cholesky.
+
+
+
+
+                                                                          Cholesky Time / (Eigen Time)
+                                                                                                         1.5       Eigen (Symbolic)
+    Triangular solve: Figure 8 shows the time Sympiler spends                                                      CHOLMOD (Numeric)
+to do symbolic analysis at compile-time, Sympiler (symbolic), for                                                  CHOLMOD (Symbolic)
+the sparse triangular solve. No symbolic time is available for Eigen
+                                                                                                         1.0
+since as discussed, Eigen uses the code in Figure 1c for its triangular
+solve implementation. Figure 8 shows the symbolic analysis and
+numerical manipulation time of Sympiler normalized over Eigen’s
+run-time. Sympiler’s numeric plus symbolic time is on average                                            0.5
+
+1.27× slower than the Eigen code. In addition, code generation and
+compilation in Sympiler costs between 6–197× the cost of the nu-
+meric solve, depending on the matrix. It is important to note that                                             1       2     3     4     5   6   7   8   9   10   11
+since the sparsity structure of the matrix in triangular solve does
+not change in many applications, the overhead of the symbolic             Figure 9: The figure shows the symbolic+numeric time for
+inspector and compilation is only paid once. For example, in pre-         Sympiler, CHOLMOD, and Eigen for the Cholesky algo-
+conditioned iterative solvers a triangular system must be solved per      rithm. All times are normalized over the Eigen’s accumu-
+iteration, and often the iterative solver must execute thousands of it-   lated symbolic+numeric time (lower is better).
+erations [8, 42, 50] until convergence since the systems in scientific
+applications are not necessarily well-conditioned.
+    Cholesky: Sparse libraries perform symbolic analysis ahead of         are limited in that they only apply to sparse codes with static index
+time which can be re-used for same sparsity patterns and improves         arrays; such codes require the matrix structure to not change during
+the performance of their numerical executions. We compare the             the computation. The aforementioned approach performs well for
+analysis time of the libraries with Sympiler’s symbolic inspection        methods such as sparse incomplete LU(0) and Gauss-Seidel meth-
+time. Figure 9 provides the symbolic analysis and numeric manipu-         ods where additional nonzeros/fill-ins are not introduced during
+lation times for both libraries normalized to Eigen time. The time        computation. However, in a large class of sparse matrix methods,
+spent by Sympiler to perform symbolic analysis is referred to as          such as direct solvers including Cholesky, LU, and QR decomposi-
+Sympiler symbolic. CHOLMOD (symbolic) and Eigen (symbolic)                tions, index arrays dynamically change during computation since
+refer to the partially decoupled symbolic code that is only run once      the algorithm itself introduces fill-ins. In addition, the indirections
+if the user indicates that sparsity remains static. In nearly all cases   and dependencies in sparse direct solvers are tightly coupled with
+Sympiler’s accumulated time is better than the other two libraries.       the algorithm, making it difficult to apply inspector-executor tech-
+Code generation and compilation, which are not shown in the chart,        niques.
+add a very small amount of time, costing at most 0.3× the cost of            Domain-specific compilers integrate domain knowledge into
+numeric factorization. Also, like the triangular solve example, the       the compilation process, improving the compiler’s ability to trans-
+matrix with a fixed sparsity pattern must be factorized many times        form and optimize specific kinds of computations. Such an approach
+in scientific applications. For example, in Newton-Raphson (NR)           has been used successfully for stencil computations [39, 55, 64], sig-
+solvers for nonlinear systems of equations, a Jacobian matrix is fac-     nal processing [53], dense linear algebra [37, 62], matrix assembly
+torized in each iteration and the NR solvers require tens or hundreds     and mesh analysis [1, 48], simulation [9, 43], and sparse opera-
+of iterations to converge [21, 51].                                       tions [16, 56]. Though the simulations and sparse compilers use
+                                                                          some knowledge of matrix structure to optimize operations, they
+                                                                          do not build specialized matrix solvers.
+5    RELATED WORK                                                            Specialized Libraries are the typical approach for sparse direct
+Compilers for general languages are hampered by optimization              solvers. These libraries differ in (1) which numerical methods are
+methods that either give up on optimizing sparse codes or only            implemented, (2) the implementation strategy or variant of the
+apply conservative transformations that do not lead to high per-          solver, (3) the type of the platform supported, and (4) whether the
+formance. This is due to the indirection required to index and loop       algorithm is specialized for specific applications.
+over the nonzero elements of sparse data structures. Polyhedral              Each numerical method is suitable for different classes of ma-
+methods are limited when dealing with non-affine loop nests or            trices; for example, Cholesky factorization requires the matrix
+subscripts [5, 10, 41, 54, 65, 67] which are common in sparse com-        be symmetric (or Hermitian) positive definite. Libraries such as
+putations.                                                                SuperLU [22], KLU [20], UMFPACK [12], and Eigen [36] provide
+   To make it possible for compilers to apply more aggressive loop        optimized implementations for LU decomposition methods. The
+and data transformations to sparse codes, recent work [63, 66, 68–        Cholesky factorization is available through libraries such as Eigen [36],
+70] has developed compile-time techniques for automatically creat-        CSparse [14], CHOLMOD [11], MUMPS [2–4], and PARDISO [57,
+ing inspectors and executors for use at run-time. These techniques        58]. QR factorization is implemented in SPARSPAK[30, 32], SPLOOES
+use an inspector to analyze index arrays in sparse codes at run-time      [7], Eigen [36], and CSparse [14]. The optimizations and algorithm
+and an executor that uses this run-time information to execute code       variants used to implement sparse matrix methods differ between
+with specific optimizations. These inspector-executor techniques          libraries. For example LU decomposition can be implemented using
+Sympiler: Transforming Sparse Codes                                                                                                                                             ,,
+
+
+multifrontal methods [12, 15, 38], left-looking [20, 22, 27, 30], right-                     [16] Timothy A Davis. 2013. Algorithm 930: FACTORIZE: An object-oriented linear
+looking [25, 45, 59], and up-looking [13, 60] methods. Libraries are                              system solver for MATLAB. ACM Transactions on Mathematical Software (TOMS)
+                                                                                                  39, 4 (2013), 28.
+developed to support different platforms such as sequential imple-                           [17] Timothy A Davis and William W Hager. 2005. Row modifications of a sparse
+mentations [11, 14, 20], shared memory [15, 23, 57], and distributed                              Cholesky factorization. SIAM J. Matrix Anal. Appl. 26, 3 (2005), 621–639.
+                                                                                             [18] Timothy A Davis and William W Hager. 2009. Dynamic supernodes in sparse
+memory [3, 23]. Finally, some libraries are designed to perform well                              Cholesky update/downdate and triangular solves. ACM Transactions on Mathe-
+on matrices arising from a specific domain. For example, KLU [20]                                 matical Software (TOMS) 35, 4 (2009), 27.
+works best for circuit simulation problems. In contrast, SuperLU-                            [19] Timothy A Davis and Yifan Hu. 2011. The University of Florida sparse matrix
+                                                                                                  collection. ACM Transactions on Mathematical Software (TOMS) 38, 1 (2011), 1.
+MT applies optimizations with the assumption that the input matrix                           [20] Timothy A Davis and Ekanathan Palamadai Natarajan. 2010. Algorithm 907:
+structure leads to large supernodes; such a strategy is a poor fit for                            KLU, a direct sparse solver for circuit simulation problems. ACM Transactions
+circuit simulation problems.                                                                      on Mathematical Software (TOMS) 37, 3 (2010), 36.
+                                                                                             [21] Ailson P de Moura and Adriano Aron F de Moura. 2013. Newton–Raphson power
+                                                                                                  flow with constant matrices: a comparison with decoupled power flow methods.
+                                                                                                  International Journal of Electrical Power & Energy Systems 46 (2013), 108–114.
+6     CONCLUSION                                                                             [22] James W Demmel, Stanley C Eisenstat, John R Gilbert, Xiaoye S Li, and
+In this paper we demonstrated how decoupling symbolic analysis                                    Joseph WH Liu. 1999. A supernodal approach to sparse partial pivoting. SIAM J.
+                                                                                                  Matrix Anal. Appl. 20, 3 (1999), 720–755.
+from numerical manipulation can enable the generation of domain-                             [23] James W Demmel, John R Gilbert, and Xiaoye S Li. 1999. An asynchronous
+specific highly-optimized sparse codes with static sparsity patterns.                             parallel supernodal algorithm for sparse gaussian elimination. SIAM J. Matrix
+                                                                                                  Anal. Appl. 20, 4 (1999), 915–952.
+Sympiler, the proposed domain-specific code generator, takes the                             [24] Richard C Dorf. 2006. Electronics, power electronics, optoelectronics, microwaves,
+sparse matrix pattern and the sparse matrix algorithm as inputs to                                electromagnetics, and radar. CRC press.
+perform symbolic analysis at compile-time. It then uses the informa-                         [25] Iain S Duff, Nick IM Gould, John K Reid, Jennifer A Scott, and Kathryn Turner.
+                                                                                                  1991. The factorization of sparse symmetric indefinite matrices. IMA J. Numer.
+tion from symbolic analysis to apply a number of inspector-guided                                 Anal. 11, 2 (1991), 181–204.
+and low-level transformations to the sparse code. The Sympiler-                              [26] Iain S Duff and John K Reid. 1983. The multifrontal solution of indefinite sparse
+generated code outperforms two state-of-the-art sparse libraries,                                 symmetric linear. ACM Transactions on Mathematical Software (TOMS) 9, 3 (1983),
+                                                                                                  302–325.
+Eigen and CHOLMOD, for the sparse Cholesky and the sparse                                    [27] Iain S Duff and John Ker Reid. 1996. The design of MA48: a code for the direct
+triangular solve algorithms.                                                                      solution of sparse unsymmetric linear systems of equations. ACM Transactions
+                                                                                                  on Mathematical Software (TOMS) 22, 2 (1996), 187–226.
+                                                                                             [28] Yousef El-Kurdi, Maryam Mehri Dehnavi, Warren J. Gross, and Dennis Gianna-
+REFERENCES                                                                                        copoulos. 2015. Parallel finite element technique using Gaussian belief propa-
+                                                                                                  gation. Computer Physics Communications 193, Complete (2015), 38–48. DOI:
+ [1] Martin S Alnæs, Anders Logg, Kristian B Ølgaard, Marie E Rognes, and Garth N                 https://doi.org/10.1016/j.cpc.2015.03.019
+     Wells. 2014. Unified form language: A domain-specific language for weak for-            [29] Gonzalo Exposito-Dominguez, Jose-Manuel Fernandez Gonzalez, Pablo Padilla de
+     mulations of partial differential equations. ACM Transactions on Mathematical                La Torre, and Manuel Sierra-Castaner. 2012. Dual circular polarized steering
+     Software (TOMS) 40, 2 (2014), 9.                                                             antenna for satellite communications in X band. Progress In Electromagnetics
+ [2] Patrick R Amestoy, Iain S Duff, and J-Y L’Excellent. 2000. Multifrontal parallel             Research 122 (2012), 61–76.
+     distributed symmetric and unsymmetric solvers. Computer methods in applied              [30] Alan George and Joseph WH Liu. 1979. The design of a user interface for a
+     mechanics and engineering 184, 2 (2000), 501–520.                                            sparse matrix package. ACM Transactions on Mathematical Software (TOMS) 5, 2
+ [3] Patrick R Amestoy, Iain S Duff, Jean-Yves L’Excellent, and Jacko Koster. 2001. A             (1979), 139–162.
+     fully asynchronous multifrontal solver using distributed dynamic scheduling.            [31] Alan George and Joseph W. Liu. 1981. Computer Solution of Large Sparse Positive
+     SIAM J. Matrix Anal. Appl. 23, 1 (2001), 15–41.                                              Definite. Prentice Hall Professional Technical Reference.
+ [4] Patrick R Amestoy, Abdou Guermouche, Jean-Yves LâĂŹExcellent, and Stéphane              [32] Alan George and Joseph W Liu. 1981. Computer solution of large sparse positive
+     Pralet. 2006. Hybrid scheduling for the parallel solution of linear systems. Parallel        definite. (1981).
+     computing 32, 2 (2006), 136–156.                                                        [33] Sarah FF Gibson and Brian Mirtich. 1997. A survey of deformable modeling in
+ [5] Corinne Ancourt and François Irigoin. 1991. Scanning polyhedra with DO loops.                computer graphics. Technical Report. Citeseer.
+     In ACM Sigplan Notices, Vol. 26. ACM, 39–50.                                            [34] John R Gilbert and Tim Peierls. 1988. Sparse partial pivoting in time proportional
+ [6] Dale Arden Anderson, John C Tannehill, and Richard H Pletcher. 1984. Compu-                  to arithmetic operations. SIAM J. Sci. Statist. Comput. 9, 5 (1988), 862–874.
+     tational fluid mechanics and heat transfer. (1984).                                     [35] Nicholas IM Gould, Jennifer A Scott, and Yifan Hu. 2007. A numerical evaluation
+ [7] Cleve Ashcraft and Roger G Grimes. 1999. SPOOLES: An Object-Oriented Sparse                  of sparse direct solvers for the solution of large sparse symmetric linear systems
+     Matrix Library.. In PPSC.                                                                    of equations. ACM Transactions on Mathematical Software (TOMS) 33, 2 (2007),
+ [8] Michele Benzi, Jane K Cullum, and Miroslav Tuma. 2000. Robust approximate                    10.
+     inverse preconditioning for the conjugate gradient method. SIAM Journal on              [36] Gaël Guennebaud and Benoit Jacob. 2010. Eigen. URl: http://eigen. tuxfamily. org
+     Scientific Computing 22, 4 (2000), 1318–1332.                                                (2010).
+ [9] Gilbert Louis Bernstein, Chinmayee Shah, Crystal Lemire, Zachary Devito,                [37] John A Gunnels, Fred G Gustavson, Greg M Henry, and Robert A Van De Geijn.
+     Matthew Fisher, Philip Levis, and Pat Hanrahan. 2016. Ebb: A DSL for Physical                2001. FLAME: Formal linear algebra methods environment. ACM Transactions
+     Simulation on CPUs and GPUs. ACM Trans. Graph. 35, 2, Article 21 (May 2016),                 on Mathematical Software (TOMS) 27, 4 (2001), 422–455.
+     12 pages. DOI:https://doi.org/10.1145/2892632                                           [38] Anshul Gupta, George Karypis, and Vipin Kumar. 1997. Highly scalable parallel
+[10] Chun Chen. 2012. Polyhedra scanning revisited. ACM SIGPLAN Notices 47, 6                     algorithms for sparse matrix factorization. IEEE Transactions on Parallel and
+     (2012), 499–508.                                                                             Distributed Systems 8, 5 (1997), 502–520.
+[11] Yanqing Chen, Timothy A Davis, William W Hager, and Sivasankaran Rajaman-               [39] Justin Holewinski, Louis-Noël Pouchet, and P. Sadayappan. 2012. High-
+     ickam. 2008. Algorithm 887: CHOLMOD, supernodal sparse Cholesky factoriza-                   performance Code Generation for Stencil Computations on GPU Architectures.
+     tion and update/downdate. ACM Transactions on Mathematical Software (TOMS)                   In Proceedings of the 26th ACM International Conference on Supercomputing (ICS
+     35, 3 (2008), 22.                                                                            ’12). ACM, New York, NY, USA, 311–320. DOI:https://doi.org/10.1145/2304576.
+[12] Timothy A Davis. 2004. Algorithm 832: UMFPACK V4. 3—an unsymmetric-                          2304619
+     pattern multifrontal method. ACM Transactions on Mathematical Software (TOMS)           [40] Carlo Janna, Massimiliano Ferronato, and Giuseppe Gambolati. 2015. The use
+     30, 2 (2004), 196–199.                                                                       of supernodes in factored sparse approximate inverse preconditioning. SIAM
+[13] Timothy A Davis. 2005. Algorithm 849: A concise sparse Cholesky factorization                Journal on Scientific Computing 37, 1 (2015), C72–C94.
+     package. ACM Transactions on Mathematical Software (TOMS) 31, 4 (2005), 587–            [41] Wayne Kelly. 1998. Optimization within a unified transformation framework.
+     591.                                                                                         (1998).
+[14] Timothy A Davis. 2006. Direct methods for sparse linear systems. Vol. 2. Siam.          [42] David S Kershaw. 1978. The incomplete CholeskyâĂŤconjugate gradient method
+[15] Timothy A Davis. 2011. Algorithm 915, SuiteSparseQR: Multifrontal multi-                     for the iterative solution of systems of linear equations. J. Comput. Phys. 26, 1
+     threaded rank-revealing sparse QR factorization. ACM Transactions on Mathe-                  (1978), 43–65.
+     matical Software (TOMS) 38, 1 (2011), 8.
+,,                                                                     Kazem Cheshmi, Shoaib Kamil, Michelle Mills Strout, and Maryam Mehri Dehnavi
+
+
+[43] Fredrik Kjolstad, Shoaib Kamil, Jonathan Ragan-Kelley, David IW Levin, Shinjiro      [66] Harmen LA Van Der Spek and Harry AG Wijshoff. 2010. Sublimation: expanding
+     Sueda, Desai Chen, Etienne Vouga, Danny M Kaufman, Gurtej Kanwar, Woj-                    data structures to enable data instance specific optimizations. In International
+     ciech Matusik, and Saman Amarasinghe. 2016. Simit: A language for physical                Workshop on Languages and Compilers for Parallel Computing. Springer, 106–120.
+     simulation. ACM Transactions on Graphics (TOG) 35, 2 (2016), 20.                     [67] Nicolas Vasilache, Cédric Bastoul, and Albert Cohen. 2006. Polyhedral code
+[44] Xiaoye S Li. 2005. An overview of SuperLU: Algorithms, implementation, and                generation in the real world. In International Conference on Compiler Construction.
+     user interface. ACM Transactions on Mathematical Software (TOMS) 31, 3 (2005),            Springer, 185–201.
+     302–325.                                                                             [68] Anand Venkat, Mary Hall, and Michelle Strout. 2015. Loop and data transforma-
+[45] Xiaoye S Li and James W Demmel. 2003. SuperLU_DIST: A scalable distributed-               tions for sparse matrix code. In Proceedings of the 36th ACM SIGPLAN Conference
+     memory sparse direct solver for unsymmetric linear systems. ACM Transactions              on Programming Language Design and Implementation. ACM, 521–532.
+     on Mathematical Software (TOMS) 29, 2 (2003), 110–140.                               [69] Anand Venkat, Mahdi Soltan Mohammadi, Jongsoo Park, Hongbo Rong, Rajk-
+[46] Joseph W. H. Liu. 1990. The Role of Elimination Trees in Sparse Factorization.            ishore Barik, Michelle Mills Strout, and Mary Hall. 2016. Automating wavefront
+     SIAM J. Matrix Anal. Appl. 11, 1 (Jan. 1990), 134–172. DOI:https://doi.org/10.            parallelization for sparse matrix computations. In Proceedings of the International
+     1137/0611010                                                                              Conference for High Performance Computing, Networking, Storage and Analysis.
+[47] José A Zevallos Luna, Alexandre Siligaris, Cédric Pujol, and Laurent Dussopt.             IEEE Press, 41.
+     2013. A packaged 60 GHz low-power transceiver with integrated antennas for           [70] Anand Venkat, Manu Shantharam, Mary Hall, and Michelle Mills Strout. 2014.
+     short-range communications.. In Radio and Wireless Symposium. 355–357.                    Non-affine extensions to polyhedral code generation. In Proceedings of Annual
+[48] Fabio Luporini, David A Ham, and Paul HJ Kelly. 2016. An algorithm for the                IEEE/ACM International Symposium on Code Generation and Optimization. ACM,
+     optimization of finite element integration loops. arXiv preprint arXiv:1604.05872         185.
+     (2016).                                                                              [71] Z Xianyi. 2016. OpenBLAS: an optimized BLAS library. (2016).
+[49] Maxim Naumov. 2012. Parallel incomplete-LU and Cholesky factorization in
+     the preconditioned iterative methods on the GPU. NVIDIA Technical Report
+     NVR-2012-003 (2012).
+[50] M Papadrakakis and N Bitoulas. 1993. Accuracy and effectiveness of precon-
+     ditioned conjugate gradient algorithms for large and ill-conditioned problems.
+     Computer methods in applied mechanics and engineering 109, 3-4 (1993), 219–232.
+[51] Roger P Pawlowski, John N Shadid, Joseph P Simonis, and Homer F Walker. 2006.
+     Globalization techniques for Newton–Krylov methods and applications to the
+     fully coupled solution of the Navier–Stokes equations. SIAM review 48, 4 (2006),
+     700–721.
+[52] Alex Pothen and Sivan Toledo. 2004. Elimination Structures in Scientific Com-
+     puting. (2004).
+[53] Markus Püschel, José M. F. Moura, Jeremy Johnson, David Padua, Manuela Veloso,
+     Bryan Singer, Jianxin Xiong, Franz Franchetti, Aca Gacic, Yevgen Voronenko,
+     Kang Chen, Robert W. Johnson, and Nicholas Rizzolo. 2005. SPIRAL: Code
+     Generation for DSP Transforms. Proceedings of the IEEE, special issue on “Program
+     Generation, Optimization, and Adaptation” 93, 2 (2005), 232– 275.
+[54] Fabien Quilleré, Sanjay Rajopadhye, and Doran Wilde. 2000. Generation of effi-
+     cient nested loops from polyhedra. International Journal of Parallel Programming
+     28, 5 (2000), 469–498.
+[55] Jonathan Ragan-Kelley, Connelly Barnes, Andrew Adams, Sylvain Paris, Frédo
+     Durand, and Saman Amarasinghe. 2013. Halide: a language and compiler for
+     optimizing parallelism, locality, and recomputation in image processing pipelines.
+     ACM SIGPLAN Notices 48, 6 (2013), 519–530.
+[56] Hongbo Rong, Jongsoo Park, Lingxiang Xiang, Todd A Anderson, and Mikhail
+     Smelyanskiy. 2016. Sparso: Context-driven optimizations of sparse linear algebra.
+     In Proceedings of the 2016 International Conference on Parallel Architectures and
+     Compilation. ACM, 247–259.
+[57] Olaf Schenk and Klaus Gärtner. 2004. Solving unsymmetric sparse systems of
+     linear equations with PARDISO. Future Generation Computer Systems 20, 3 (2004),
+     475–487.
+[58] Olaf Schenk, Klaus Gärtner, and Wolfgang Fichtner. 2000. Efficient sparse LU
+     factorization with left-right looking strategy on shared memory multiprocessors.
+     BIT Numerical Mathematics 40, 1 (2000), 158–176.
+[59] Kai Shen, Tao Yang, and Xiangmin Jiao. 2000. S+: Efficient 2D sparse LU factor-
+     ization on parallel machines. SIAM J. Matrix Anal. Appl. 22, 1 (2000), 282–305.
+[60] Andrew H Sherman. 1978. Algorithms for sparse Gaussian elimination with
+     partial pivoting. ACM Transactions on Mathematical Software (TOMS) 4, 4 (1978),
+     330–338.
+[61] Jaewook Shin, Mary W Hall, Jacqueline Chame, Chun Chen, Paul F Fischer, and
+     Paul D Hovland. 2010. Speeding up Nek5000 with autotuning and specialization.
+     In Proceedings of the 24th ACM International Conference on Supercomputing. ACM,
+     253–262.
+[62] Daniele G Spampinato and Markus Püschel. 2014. A basic linear algebra compiler.
+     In Proceedings of Annual IEEE/ACM International Symposium on Code Generation
+     and Optimization. ACM, 23.
+[63] Michelle Mills Strout, Alan LaMielle, Larry Carter, Jeanne Ferrante, Barbara
+     Kreaseck, and Catherine Olschanowsky. 2016. An approach for code generation
+     in the sparse polyhedral framework. Parallel Comput. 53 (2016), 32–57.
+[64] Yuan Tang, Rezaul Alam Chowdhury, Bradley C Kuszmaul, Chi-Keung Luk,
+     and Charles E Leiserson. 2011. The pochoir stencil compiler. In Proceedings
+     of the twenty-third annual ACM symposium on Parallelism in algorithms and
+     architectures. ACM, 117–128.
+[65] Ananta Tiwari, Chun Chen, Jacqueline Chame, Mary Hall, and Jeffrey K
+     Hollingsworth. 2009. A scalable auto-tuning framework for compiler optimiza-
+     tion. In Parallel & Distributed Processing, 2009. IPDPS 2009. IEEE International
+     Symposium on. IEEE, 1–12.
+

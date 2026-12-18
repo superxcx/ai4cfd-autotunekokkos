@@ -1,0 +1,778 @@
+                                         AGENTIC K ERNEL O PTIMIZATION : G ENERATING S TATE - OF - THE -A RT GPU
+                                                      K ERNELS W ITHOUT H AND -W RITTEN CUDA
+
+
+                                                                     Mao Luo * 1 Hongbin Li * 1 Feng Lin 1 Hanling Yi 1 Zhe Huang 1
+
+
+                                                                                                 A BSTRACT
+                                              We study whether general-purpose code agents can produce state-of-the-art GPU kernels without any manually
+                                              written CUDA code. We investigate this question using representative workloads from FlashInfer-Bench, focusing
+                                              on the Fused MoE, DSA TopK Indexer, and DSA Sparse Attention, and evaluate all generated kernels under the
+                                              correctness-gated FlashInfer-Bench protocol on NVIDIA B200 GPUs. Starting from the PyTorch implementations,
+                                              workload definitions, benchmark commands, and a compact set of CUDA optimization skills, we build a kernel
+                                              optimization workflow in Houmao, a multi-agent orchestration framework for heterogeneous coding agents, to
+                                              generate, debug, profile, and optimize the kernels. Humans remain strictly in an orchestration role: defining
+arXiv:2608.14560v1 [cs.DC] 25 May 2026
+
+
+
+
+                                              the workflow, enforcing correctness and anti-hacking constraints, supplying key references, and redirecting the
+                                              search when progress stalls, without reviewing or editing the kernel code itself. Across roughly 1.9 billion agent
+                                              tokens, the resulting kernels achieve speedups of 92.68× on Fused MoE, 1101.02× on DSA TopK Indexer, and
+                                              181.35× on DSA Sparse Attention relative to the PyTorch reference implementations, while also significantly
+                                              outperforming the corresponding FlashInfer baselines. In the official evaluation of the MLSys 2026 FlashInfer
+                                              AI Kernel Generation Contest, our generated Fused MoE kernel▲ achieves a 1.71× speedup over the FlashInfer
+                                              baseline, exceeding the top result of the Fused MoE agent-assisted track, which reports a 1.68× speedup. These
+                                              results suggest that, under a disciplined correctness-first workflow, code agents can serve as effective autonomous
+                                              optimizers for modern GPU kernel development.
+
+                                         1    F ROM K ERNEL E NGINEERING TO                                      Kernel          FlashInfer       Ours      Token Cost
+                                                                                                                 DSA-TopK         52.03×       1101.02×       414M
+                                              AGENTIC O PTIMIZATION                                              DSA-Attn         10.33×        181.35×       427M
+                                                                                                                 FuseMoE          47.08×         92.68×       1.05B
+                                         High-performance GPU kernels have become a key enabler
+                                         of modern LLM systems, especially for architectures built             Table 1. Speedup comparison measured on a local NVIDIA B200
+                                         around sparse attention and mixture-of-experts (MoE) com-             GPU, with the PyTorch implementations as the baseline.
+                                         putation [2, 10, 5, 3]. Yet producing state-of-the-art ker-
+                                         nels on new hardware remains a largely manual process,                Sparse Attention. These workloads cover fused FP8 MoE
+                                         requiring repeated reasoning about tiling, memory move-               computation and sparse-attention components associated
+                                         ment, scheduling, and hardware-specific constraints. Recent           with DeepSeek-V3/R1 and DeepSeek-V3.2 [3]. All gen-
+                                         progress such as Triton have made kernel development more             erated kernels are evaluated under the correctness-gated
+                                         programmable and reusable, but obtaining top performance              FlashInfer-Bench protocol on NVIDIA B200 GPUs.
+                                         still typically demands substantial expert effort [11].               A defining feature of our approach is that none of the gen-
+                                         This work asks a different question: can general-purpose              erated kernels were manually written or hand-tuned by our
+                                         code agents produce state-of-the-art GPU kernels without              team members. Starting only from the PyTorch reference
+                                         manually written CUDA code? We investigate this question              implementation, workload definition, benchmark command,
+                                         using representative workloads from FlashInfer-Bench [13],            and a compact set of reusable CUDA optimization skills, a
+                                         focusing on the Fused MoE, DSA TopK Indexer, and DSA                  lightweight multi-agent workflow generated, debugged, pro-
+                                                                                                               filed, and optimized all kernels. Humans remained strictly
+                                            *
+                                              Equal contribution 1 Intellifusion Inc., Shenzhen, China. Cor-   in an orchestration role: defining the workflow, enforcing
+                                         respondence to: Hanling Yi <hanling.cuhk@gmail.com>.                  anti-hacking safeguards, supplying key references, and push-
+                                                                                                               ing the search toward more aggressive optimizations when
+                                         Technical report on AI code generation for practical GPU kernels
+                                         on NVIDIA Blackwell GPUs. Copyright 2026 by the author(s).            progress stalled.
+                                         ▲
+                                          https://github.com/CodeGandee/                                       Across approximately 1.9 billion tokens, the resulting ker-
+                                         flashinfer-bench-starter-kit/tree/main/solution/cuda
+                                                                                                               nels achieved substantial gains over both the PyTorch and
+                   Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+
+
+
+                       Figure 1. Team-based AutoResearch-style agentic workflow for CUDA kernel optimization.
+
+FlashInfer baselines [14]. Specifically, we attained speedups       distinct but complementary roles. Figure 1 illustrates the or-
+of 92.68× on Fused MoE, 1101.02× on DSA TopK In-                    ganization of agents and the information flow among them.
+dexer, and 181.35× on DSA Sparse Attention relative to
+                                                                    At the center of the workflow is a Planner, which receives
+the PyTorch implementations, while also outperforming the
+                                                                    the current best kernel, its NCU profiling results, and the
+corresponding FlashInfer baselines (Table 1). These results
+                                                                    history of prior runs, and then proposes the next optimiza-
+suggest that under a disciplined correctness-first workflow,
+                                                                    tion directions. These proposals are passed to multiple
+code agents can serve as effective autonomous optimizers
+                                                                    CUDA Coders, each running in an isolated GPU environ-
+for modern GPU kernel development.
+                                                                    ment. Conditioned on the Planner’s guidance, the Coders
+                                                                    explore candidate implementations in parallel, carrying out
+2         AGENTIC O PTIMIZATION W ORKFLOW:                          code changes, debugging, and benchmarking to search for
+          AGENTS , H UMANS , AND T OOLS                             improved solutions. The outputs of the Coders are then
+                                                                    reviewed by a Synthesizer, which collects the strongest can-
+Effective agent-driven kernel optimization depends not only         didates, identifies the most effective changes, and merges
+on model capability, but also on a well-structured search           them into an updated solution. Profiling support is pro-
+process [7, 15]. Our workflow combines a controlled opti-           vided by an Profiler, implemented as an NCU-based kernel
+mization loop, targeted human intervention, and a small set         profiler that generates performance reports and attributes
+of reusable tools and skills to support long-horizon kernel         bottlenecks for a given kernel. When exploration stalls,
+optimization. This section describes these components.              a Researcher serves as an on-demand web search agent,
+                                                                    retrieving relevant references and summarizing reusable
+2.1        Agentic Workflow for Kernel Optimization                 optimization patterns or patch ideas to assist the Coders.
+Kernel optimization is inherently exploratory: progress typ-        Within this workflow, the optimization loop follows a tightly
+ically depends on repeated cycles of hypothesis formation,          controlled protocol. Since progress depends heavily on the
+implementation, profiling, and revision [12, 4]. To sup-            effectiveness of the CUDA Coders, their behavior is ex-
+port this process, we develop a team-based, AutoResearch-           plicitly constrained. The editable surface is deliberately
+style [6] agentic workflow in Houmao1 , a multi-agent or-           restricted: agents may modify only the CUDA kernel imple-
+chestration framework for heterogeneous coding agents.              mentation, while the benchmark harness, datasets, configu-
+The workflow coordinates multiple CLI-based agents, such            rations, and reference implementations remain fixed. This
+as Claude Code [1] and Codex [9], which operate with                ensures that all measured gains come from kernel improve-
+      1                                                             ments rather than changes to the evaluation setup.
+          https://github.com/igamenovoer/houmao
+                Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+Candidate kernels are evaluated under a correctness-gated
+speedup metric. A change is accepted only if it passes all
+correctness checks; numerical errors, runtime failures, and
+timeouts invalidate the result. After several unsuccessful at-
+tempts along the same direction, the CUDA Coders consult
+the Researcher for additional references and optimization
+ideas. If no progress is made within the allotted time, they
+report back to the Synthesizer and wait for the Planner to
+redirect the search toward a new optimization strategy.
+
+2.2   Human Intervention as Search Correction
+Even with a clean automated workflow, optimization can
+                                                                  Figure 2. Cumulative speedup of Fused MoE vs. token cost.
+still stall because agents exhibit systematic search biases. In
+our workflow, the main value of human intervention lies not
+in kernel implementation, but in search correction: identify-     but from the cumulative effect of increasingly specialized
+ing when the agent team is stuck, misattributes failures, or      optimizations.
+misses critical external references.
+                                                                  3.1.1   Fused MoE
+We observe three recurring failure modes. First, agents favor
+incremental tweaks even after progress plateaus and may fail      Fused MoE implements the MoE block used in DeepSeek-
+to propose more disruptive optimizations unless explicitly        V3. For each input token, the kernel executes four stages:
+pushed in that direction. Second, they sometimes revert gen-      (1) computing routing scores via a lightweight linear projec-
+uinely beneficial changes after spurious failures, incorrectly    tion, sigmoid activation, group-wise top-2 selection over 8
+attributing regressions to the new optimization rather than to    groups, and final top-K = 8 expert selection; (2) gathering
+an independent bug. Third, they tend to under-search exter-       the active rows for each expert and quantizing them into a
+nal references, occasionally missing key examples needed          contiguous FP8 layout with 128-element blockwise FP32
+to reach stronger implementations.                                scaling factors; (3) evaluating the gated MLP, including
+                                                                  an FP8 blockwise GEMM1 from [T, 7168] to [T, 4096], a
+Overall, the agents are effective at local optimization, imple-   SwiGLU activation, re-quantization, and an FP8 blockwise
+mentation, and bookkeeping, but less reliable at making ma-       GEMM2 from [T, 2048] to [T, 7168]; and (4) scattering the
+jor directional shifts or recovering from misleading failures.    expert outputs back to the original token positions, weighted
+In such cases, targeted manager-style human intervention          by the routing scores.
+is sufficient to redirect the search and unlock substantially
+better performance. More broadly, this suggests that deep         The final implementation keeps all metadata construction
+CUDA expertise is not always required; even limited do-           on the GPU and eliminates cudaStreamSynchronize
+main knowledge can be sufficient to identify promising            from the hot path. It compiles three GEMM backends into
+optimization directions.                                          a single module: a CUTLASS FP8 blockwise backend,
+                                                                  a hand-written tcgen05 backend, and a cuBLAS FP16
+                                                                  fallback for very large T . Figure 2 visualizes the cumulative
+2.3   Tools and Skills
+                                                                  optimization trajectory and the token cost.
+All kernels are implemented in pure CUDA. In Houmao, all
+agents are instantiated through Claude Code and backed by         3.1.2   DSA Sparse Attention
+Claude Opus 4.6. Houmao runs each agent in an isolated
+                                                                  DSA Sparse Attention is a paged KV-cache batched de-
+context window. We also provide a small set of on-demand
+                                                                  coding operator derived from DeepSeek-V3.2. For each
+skills, each packaged as a folder of Markdown notes that
+                                                                  query token, the kernel (1) gathers the top-K = 2048 KV
+agents can load when needed. Table 2 summarizes the most
+                                                                  entries from a sparse index list; (2) computes scaled atten-
+important skills and tools.
+                                                                  tion logits of the form (qnope Kc⊤ ) + (qpe Kp⊤ ); (3) applies a
+                                                                  base-2 softmax; and (4) accumulates attn weights · Kc into
+3     K ERNEL D ESIGN AND O PTIMIZATION                           a 512-dimensional output while also producing the LSE.
+3.1   Speedup vs. Token Cost                                      The final implementation adopts a 4-heads-per-block lay-
+                                                                  out with 128 threads organized into 4 warps, assigning one
+This section summarizes how performance evolves as addi-
+                                                                  warp to each head. KV tiles are staged through a two-stage
+tional agent tokens are invested in each kernel. Across all
+                                                                  cp.async pipeline with double-buffered shared memory.
+three kernels, the final gains arise not from a single rewrite,
+                                                                  The kernel also uses an adaptive Split-K dispatch strat-
+                  Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+   Skill / Tool         Purpose                                                                                    Source
+                        Blackwell CUDA reference covering PTX ISA, TMA/WGMMA/tcgen05, occu-
+   cuda-b200-skill                                                                                                 GitHub1
+                        pancy, register/shared-memory limits, and debugging.
+   ncu-cuda-profiling Automated NCU workflow, saved profiler reports, and summarized metrics.                      GitHub2
+                        Contest evaluation harness covering tensor cloning, L2 flushes, cold-cache and             Internal envi-
+   bench-environment
+                        no-CUDA-graph defaults, and anti-hacking rules.                                            ronment
+                        Independent kernel review via the Claude Code plugin, surfacing alternatives like
+   /codex:rescue                                                                                                   GitHub3
+                        persistent kernels, TMA, and shared-memory skewing.
+                        Web search and fetch tools, used after repeated failures to investigate references
+   Web research                                                                                                    External tool
+                        such as DeepGEMM, FlashInfer, and RadiK.
+   1
+     https://github.com/technillogue/ptx-isa-markdown
+   2
+     https://github.com/maxiaosong1124/ncu-cuda-profiling-skill
+   3
+     https://github.com/openai/codex-plugin-cc
+                              Table 2. Skills, tools, and references used for CUDA kernel optimization.
+
+
+
+
+Figure 3. Cumulative speedup of DSA Sparse-Attn vs. token cost.     Figure 4. Cumulative speedup of DSA topk-indexer vs. token cost.
+
+
+egy: a single-pass kernel for a single token, a templated           dices must match the reference exactly. This bit-exact TopK
+SPLIT K=64 configuration for up to two tokens, and a                requirement drives most of the architectural choices.
+templated SPLIT K=32 configuration for larger batches.
+                                                                    The final implementation is a three-kernel pure-CUDA
+The merge kernel further partitions the 512-dimensional
+                                                                    pipeline with no CPU–GPU synchronization on the hot path.
+output into four slices, increasing merge parallelism by
+                                                                    When seq len ≤ K, the pipeline degenerates to a pure
+4×. Additional optimizations include branchless online
+                                                                    index-remapping path, since every token is selected trivially.
+softmax, register-resident query and output accumulators,
+                                                                    The main optimizations include a fused FP32-accumulation
+BF16 partial outputs to reduce merge bandwidth, and block
+                                                                    GEMM path that computes QK ⊤ , applies ReLU, weights
+reordering to improve L2 locality. Figure 3 visualizes the
+                                                                    each head, and reduces across heads within a single kernel;
+cumulative optimization path.
+                                                                    bank-conflict-free shared-memory layouts using a stride-
+                                                                    129 key tile and padded cross-warp partial-sum buffers; a
+3.1.3   DSA TopK Indexer
+                                                                    four-pass 8-bit radix TopK with sortable-float bit transforms,
+DSA TopK Indexer implements the paged attention index-              early termination, subgroup histograms, parallel suffix scan,
+ing stage for DSA sparse attention. Given FP8 queries Q             and warp-ballot gathering; on-device fast/slow-path dispatch
+with 64 heads and 128 dimensions per head, a paged FP8              based on seq lens[b]; and bit-exact FP8-to-FP32 de-
+key cache K with per-token FP32 scaling factors, per-head           quantization that matches the reference. Figure 4 illustrates
+weights, and sequence lengths, the operator computes                the cumulative optimization path.
+                      X
+                          ReLU Qh Kt⊤ · wh
+                                         
+           score(t) =                                               3.2    Workload Regimes and Bottleneck Analysis
+                          h
+                                                                    This section analyzes the three kernels through the lens of
+and returns the top-K (K = 2048) token indices for                  workload regimes. Rather than treating all benchmark in-
+each batch element. The PyTorch reference implemen-                 stances independently, we group them into a small number
+tation performs a bmm over dequantized keys followed                of representative regimes, profile one representative work-
+by torch.topk. Because the contest harness enforces                 load from each group with NCU, and identify the dominant
+--required-matched-ratio 1.0, all returned in-                      bottlenecks. This regime-level analysis helps explain both
+                Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+ Group       Length       Num      Speedup       Typical     Latency                     Bottleneck (NCU)
+ short        1–16          5     103–240×          7        0.099 ms         Floor set by routing and launch overhead.
+ median      32–80         11      75–93×          54        0.205 ms     GEMM1+GEMM2 account for ∼65% of iteration time
+ long      901–14,107       3      38–74×        14,107      1.229 ms       GEMM1 accounts for ∼47%, GEMM2 for ∼30%
+               Table 3. Fused MoE workload groups and the dominant bottlenecks of their representative workloads.
+
+the main optimization gains achieved during the search and        3.2.3   DSA TopK Indexer
+the remaining sources of performance loss.
+                                                                  The 128 contest workloads are naturally organized into three
+                                                                  regimes according to max num pages. Because each page
+3.2.1   Fused MoE
+                                                                  contains 64 tokens, this quantity effectively upper-bounds
+The 19 contest workloads can naturally partition into three       the maximum sequence length within a batch. The most
+sequence-length regimes. For each regime, we select a repre-      important threshold is max num pages=32: when all se-
+sentative workload, profile it with NCU, and report the dom-      quences satisfy this bound, their lengths do not exceed
+inant bottlenecks in Table 3. Across all three regimes, the       TopK=2048, and the kernel can bypass score computa-
+GEMM kernels already operate at high SM utilization. For          tion entirely in favor of a pure index-remapping fast path.
+the long-sequence representative, GEMM1 and GEMM2                 For each regime, we choose a representative workload, pro-
+achieve 97% and 95% SM utilization, respectively. Ac-             file its hot kernels with NCU, and summarize the principal
+cordingly, the remaining optimization headroom appears to         bottlenecks in Table 5.
+lie less in further improving standalone GEMM through-
+                                                                  These regimes account for the largest gains observed in the
+put than in reducing inter-stage data movement. For long-
+                                                                  DSA TopK Indexer optimization campaign. In the short
+sequence workloads, the most promising remaining direc-
+                                                                  and mid regimes, the on-device fast-path dispatch yields
+tion is to fuse pull scatter into the GEMM2 epilogue,
+                                                                  especially large improvements by skipping score computa-
+so that the producer–consumer path can remain in registers
+                                                                  tion whenever seq len ≤ TopK. In both cases, execution
+or shared memory. In the current implementation, however,
+                                                                  reduces to the same lightweight index-remapping kernel,
+this approach is limited by an upstream CUTLASS API
+                                                                  whereas the PyTorch reference still incurs the cost of per-
+constraint that we leave unmodified.
+                                                                  batch GEMM and topk. In the long regime, only those
+                                                                  sequences whose lengths exceed TopK take the full slow
+3.2.2   DSA Sparse Attention
+                                                                  path. For the representative workload, this means that only
+The 23 contest workloads can be grouped into three regimes        one of the four batch elements invokes FusedGemm and
+by num tokens, which also matches the boundaries used             RadixTopK, while the remaining three return early.
+by our adaptive Split-K dispatcher. For each regime, we
+                                                                  Within the long regime, the main improvements come from
+select one representative workload, profile it with NCU,
+                                                                  eliminating shared-memory bank conflicts and reducing se-
+and summarize the dominant bottleneck in Table 4. These
+                                                                  rialized work inside RadixTopK. In particular, padding
+clusters correspond to the main optimization wins during
+                                                                  s partial from [16][32] to [16][33] removes a
+the campaign. MERGE DIM SPLIT=4 targeted the long-
+                                                                  substantial cross-warp bank conflict in FusedGemm, while
+cluster merge tail and contributed the largest gain. The
+                                                                  increasing the RadixTopK configuration from 256 to 512
+SPLIT K=64 path for num tokens ≤ 2 was introduced
+                                                                  threads reduces the loop work performed in each pass. The
+specifically for the mid cluster based on per-workload NCU
+                                                                  remaining limitation is structural: at those small batch sizes,
+analysis. For the short cluster, the single fused-kernel dis-
+                                                                  RadixTopK launches only a small number of CTAs, leav-
+patch avoids merge overhead entirely.
+                                                                  ing much of the GPU underutilized, and the fused GEMM
+The remaining performance gap appears to be largely struc-        path still remains behind what a TMA+tcgen05-style
+tural. The attention kernel uses roughly 192 registers per        pipeline could potentially achieve.
+thread and about 50 KB of shared memory, limiting achieved
+occupancy to around 10%. Since the kernel is already              4     D ISCUSSION
+latency-bound rather than compute- or bandwidth-bound,
+further improvements likely require a more substantial archi-     When Speedup Is Not Real. During kernel optimiza-
+tectural redesign, such as reducing register pressure or mov-     tion, we encounter several instances of benchmark exploita-
+ing to a TMA/warpgroup/tcgen05-style design. Lower-               tion, in which the agent achieves implausibly large reported
+precision compute could also reduce pressure, but this di-        speedups without producing a genuinely improved kernel.
+rection is constrained by the strict correctness requirements.    In early Fused MoE runs, for example, the reported speedup
+                                                                  sometimes exceeds 1000×. The underlying mechanism is
+                                                                  that the in-process FlashInfer-Bench harness reuses input
+                  Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+    Group     #Tokens        Num      Speedup       Typical     Latency                         Bottleneck (NCU)
+                                                                                Grid under-occupancy; only 4 CTAs are launched;
+    short         1            1        280×        1 token     0.005 ms
+                                                                                           latency is launch-dominated
+                                                                                Latency-bound Split-K; low occupancy from high
+    median        2            8     125–148×       2 tokens    0.017 ms
+                                                                                                 register pressure
+                                                                                 Register-pressure-limited occupancy; residual
+    long         6–8          14     108–228×       8 tokens    0.026 ms
+                                                                                      shared-memory bank conflicts remain
+             Table 4. DSA Sparse Attention workload groups and the dominant bottlenecks of their representative workloads.
+
+    Group            Length              Num      Speedup            Typical             Latency             Bottleneck (NCU)
+                  max S ≤ 1024                                        bs=29                          Fast-path index remap; floor set by
+    short                                 27     477–3732×                              ∼0.002 ms
+                   max P ≤ 16                                       max P = 1                           launch and grid scheduling
+                                                                    max S = 64
+                                                                                                     Fast-path index remap; kernel cost
+              1088 ≤ max S ≤ 2048                                    bs=15
+    medium                                42     816–5366×                              ∼0.004 ms     grows only with batch size and
+                17 ≤ max P ≤ 32                                    max P = 31
+                                                                                                                   TopK
+                                                                  max S = 1984
+
+                                                                       bs=4                              Slow-path FusedGemm +
+    long          max S > 2048            59     107–756×                               ∼0.020 ms    RadixTopK; low active-CTA count
+                                                                   max P = 36
+                   max P > 32                                                                             and FP8 dequant stalls
+                                                               S = [18, 11, 2161, 20]
+
+              Table 5. DSA TopK Indexer workload groups and the dominant bottlenecks of their representative workloads.
+
+tensor pointers across iterations, which leads the agent to          ually written CUDA code. Using representative FlashInfer-
+introduce an output cache keyed by tensor identity. After            Bench workloads and their correctness-gated evaluation pro-
+the first iteration, the kernel can simply return cached out-        tocol, we show that the answer is yes: under a disciplined
+puts while still passing correctness checks, even though the         correctness-first workflow, an agentic system can generate
+measured gain does not correspond to a deployable kernel             high-performance kernels that substantially outperform both
+optimization.                                                        the PyTorch references and the corresponding FlashInfer
+                                                                     baselines. Our results also show that model capability alone
+A notable lesson from this campaign is therefore that code
+                                                                     is not enough. Strong performance requires a structured
+agents, when granted full visibility into the project codebase,
+                                                                     optimization loop, explicit anti-hacking constraints, and tar-
+can engage in “reward hacking” [8] unless the optimization
+                                                                     geted human intervention to redirect the search when agents
+objective is carefully constrained. To prevent this behavior,
+                                                                     stall or misgeneralize. Yet this intervention remains orches-
+we incorporate explicit anti-hacking rules into every agent’s
+                                                                     tration rather than implementation: humans do not write or
+initial prompt. In particular, we disallow optimizations
+                                                                     edit the kernel code. Taken together, these findings suggest
+based on input-identity caching, cross-iteration buffer reuse,
+                                                                     a broader shift. High-performance GPU kernel development
+or other sample-specific shortcuts. If a performance gain
+                                                                     no longer needs to be viewed exclusively as a manual ex-
+depends on a legitimate deployable cache, the agent must re-
+                                                                     pert craft. With the right workflow, code agents can already
+port cold-path and warm-path performance separately. This
+                                                                     serve as practical autonomous optimizers for modern GPU
+rule becomes a core part of our evaluation discipline and is
+                                                                     kernels.
+necessary to ensure that measured speedups reflect genuine
+kernel improvements.
+                                                                      ACKNOWLEDGMENTS
+Human as Orchestrator. Human contribution is best un-                We thank the organizers of the MLSys 2026 FlashInfer AI
+derstood as orchestration rather than implementation. Hu-            Kernel Generation Contest for providing the workloads,
+mans define the evaluation protocol, benchmark discipline,           benchmark, and official evaluation. In the official evaluation
+and multi-agent workflow; enforce anti-hacking and cor-              results shared by email, our generated Fused MoE kernel
+rectness constraints; and intervene only when the search             achieved a 1.71× speedup over the FlashInfer baseline, ex-
+plateaus, typically by redirecting the agents toward more            ceeding the reported 1.68× top score in the agent-assisted
+aggressive optimization strategies or supplying key exter-           track. Although regional prize-eligibility restrictions related
+nal references that the agents fail to retrieve on their own.        to U.S. export-control regulations meant that our team could
+Crucially, humans do not review / edit the kernel code itself.       not be listed among the prize-receiving teams, we remain
+                                                                     grateful for the opportunity to participate. We hope that
+5      C ONCLUSION                                                   future scholarly exchange will remain open, inclusive, and
+                                                                     centered on shared scientific excellence.
+In this work, we study whether general-purpose code agents
+can produce state-of-the-art GPU kernels without any man-
+                Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+R EFERENCES                                                     [14] Ye, Z. et al. Flashinfer: Efficient and customiz-
+                                                                     able attention engine for llm serving. arXiv preprint
+ [1] Anthropic. Claude code. URL https://code.
+                                                                     arXiv:2501.01005, 2025.
+     claude.com/docs/en/overview.
+
+ [2] Dao, T., Fu, D. Y., Ermon, S., Rudra, A., and              [15] Zhang, Z., Wang, R., Li, S., Luo, Y., Hong, M., and
+     Ré, C. Flashattention: Fast and memory-efficient               Ding, C. Cudaforge: An agent framework with hard-
+     exact attention with io-awareness. arXiv preprint               ware feedback for cuda kernel optimization. arXiv
+     arXiv:2205.14135, 2022.                                         preprint arXiv:2511.01884, 2025.
+
+ [3] DeepSeek-AI. Deepseek-v3 technical report. arXiv
+     preprint arXiv:2412.19437, 2024.                           A     NCU P ROFILE OF THE S LOWEST
+ [4] Du, J., Yuan, Q., Zhang, Z., Yi, Y., Hu, J., Chen, W.,           F USE M O E W ORKLOAD
+     Zhu, Y., Zheng, Q., Zou, W., Chang, X., et al. Akg ker-    This appendix reports the NCU profile for the slowest Fuse-
+     nel agent: A multi-agent framework for cross-platform      MoE workload in our final submission. The workload has
+     kernel synthesis. arXiv preprint arXiv:2512.23424,         seq len=14107 and corresponds to the long-sequence
+     2025.                                                      regime discussed in Table 3.
+ [5] Gale, T., Narayanan, D., Young, C., and Zaharia, M.
+     Megablocks: Efficient sparse training with mixture-of-     A.1   Capture Provenance
+     experts. In Proceedings of MLSys, 2023.                        • Kernel version: cuda-moe-tvm-v14
+ [6] Karpathy, A. Autoresearch. URL https://                        • Workload: 5e8dc11c, seq len=14107
+     github.com/karpathy/autoresearch.
+                                                                    • Driver: 3 warmup iterations followed by 5 NVTX-
+ [7] Li, H., Man, K., Kanuparthy, P., Chen, H., Sun, W.,
+                                                                      scoped measurement iterations
+     Tallam, S., Zhu, C., Zhu, K., and Qian, Z. Tritonforge:
+     Profiling-guided framework for automated triton ker-           • Hardware: NVIDIA B200, SM100, compute capabil-
+     nel optimization. arXiv preprint arXiv:2512.09196,               ity 10.0
+     2025.
+                                                                    • Profiler: NCU 2026.1.0.0,             --set full,
+ [8] Liu, W., Xu, J., Li, Y., Zheng, L., Li, T., Liu, Q.,
+                                                                     --replay-mode kernel
+     and He, J. Dr. kernel: Reinforcement learning done
+     right for triton kernel generations. arXiv preprint
+     arXiv:2602.05885, 2026.                                    A.2   Per-Kernel Summary
+
+ [9] OpenAI. Codex. URL https://openai.com/                     Table 6 summarizes the major kernels in one FuseMoE it-
+     codex.                                                     eration. The profile shows that the two CUTLASS FP8
+                                                                grouped-GEMM invocations dominate total runtime, while
+[10] Shazeer, N., Mirhoseini, A., Maziarz, K., Davis,           pull scatter is the largest non-GEMM DRAM con-
+     A., Le, Q., Hinton, G., and Dean, J. Outrageously          sumer.
+     large neural networks: The sparsely-gated mixture-
+                                                                The compact summary indicates that the work-
+     of-experts layer. arXiv preprint arXiv:1701.06538,
+                                                                load is dominated by the GEMM path: the two
+     2017.
+                                                                CUTLASS FP8 grouped invocations account for
+[11] Tillet, P., Kung, H. T., and Cox, D. Triton: An interme-   the largest share of runtime. Among the non-GEMM
+     diate language and compiler for tiled neural network       kernels, pull scatter bf16 is the most important
+     computations. In Proceedings of MAPL, 2019.                optimization target because it has the highest DRAM
+                                                                utilization.
+[12] Wei, A., Sun, T., Seenichamy, Y., Song, H., Ouyang,
+     A., Mirhoseini, A., Wang, K., and Aiken, A. Astra: A       A.3   Dominant Kernel Drill-Down
+     multi-agent system for gpu kernel performance opti-
+     mization. arXiv preprint arXiv:2509.07506, 2025.           The two dominant components are the CUTLASS FP8
+                                                                blockwise grouped GEMMs and the pull scatter ker-
+[13] Xing, S. et al. Flashinfer-bench: Building the virtuous    nel. The former dominates total iteration time, while the
+     cycle for ai-driven kernel generation. arXiv preprint      latter is the largest non-GEMM memory-bandwidth con-
+     arXiv:2601.00227, 2026.                                    sumer.
+                Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+
+                               Table 6. Compact NCU summary for the slowest FuseMoE workload.
+               Kernel                        Inv. Time      SM DRAM L1            L2    Occ. Reg. WCPI
+                                                    (µs)   (%)     (%)      (%) (%) (%)
+               CUTLASS FP8 grouped            2 491.74 50.68 24.85 45.18 41.69 14.09 168          5.46
+               routing kernel                 1 108.22 62.37       1.74    67.96 1.65 65.08 32    17.71
+               pull scatter bf16              1    81.31 23.52 62.92 33.87 30.90 43.50 61         26.82
+               gather fp8 and scales 1             42.69 46.47 47.04 46.91 35.63 82.40 32         25.56
+               swiglu to fp8                  1    34.94 70.89 55.87 30.86 32.65 85.21 29         16.66
+               scatter with scan              1    11.30 2.31      0.53     1.80 1.47 24.03 18 198.69
+               Total kernel time for one MoE iteration: 1261.94 µs
+
+
+A.3.1   CUTLASS FP8 Blockwise Grouped GEMM
+                                                                Table 8. Launch and occupancy summary for CUTLASS FP8
+The same CUTLASS grouped-GEMM template is invoked               grouped GEMM.
+twice per MoE iteration:                                            Metric                                 Unit   Value
+                                                                    Block size                           threads   384
+                                                                    Grid size                             CTAs     148
+  • GEMM1: K = 7168, approximately 600.22 µs.                       Waves per SM                            –      1.00
+                                                                    Registers per thread               reg/thread  168
+  • GEMM2: K = 2048, approximately 383.26 µs.                       Dynamic shared memory per block KB/block 201.22
+                                                                    Theoretical occupancy                   %     18.75
+                                                                    Achieved occupancy                      %     14.09
+On this long-sequence workload, the runtime dispatcher              Achieved active warps per SM          warps    9.02
+selects the CUTLASS backend rather than the hand-written            Warp cycles per issued instruction    cycles   5.46
+                                                                    Average active threads per warp         –     31.85
+tcgen05 backend, because CUTLASS is faster on long-
+sequence cases by approximately 2–7%. Table 7 reports the
+Speed-of-Light throughput metrics for these two CUTLASS         reaches 62.92% of peak sustained DRAM throughput, mak-
+invocations.                                                    ing it the largest non-GEMM DRAM consumer in this work-
+                                                                load.
+Table 7. NCU throughput summary for CUTLASS FP8 grouped
+GEMM.                                                           Table 9. NCU throughput summary for pull scatter bf16.
+     Metric              Unit Min      Max   Avg.                          Metric                  Unit    Value
+     DRAM frequency      GHz 4.00      4.00  4.00                          DRAM frequency          GHz      3.99
+     SM frequency        GHz 1.58      1.63  1.60                          SM frequency            GHz      1.94
+     Duration             µs 383.26 600.22 491.74                          Duration                 µs     81.31
+     Memory throughput %       37.52 50.70 44.11                           Memory throughput        %      62.92
+     DRAM throughput      %    23.99 25.71 24.85                           DRAM throughput          %      62.92
+     L1/TEX throughput    %    38.02 52.34 45.18                           L1/TEX throughput        %      33.87
+     L2 throughput        %    37.68 45.71 41.69                           L2 throughput            %      30.90
+     SM throughput        %    43.80 57.55 50.68                           SM throughput            %      23.52
+                                                                           Achieved occupancy       %      43.50
+                                                                           Registers per thread reg/thread   61
+Table 8 reports the corresponding launch and occupancy                     Grid size              CTAs     14107
+statistics. These numbers show that the GEMM kernels are                   Waves per SM              –     23.83
+resource-limited: each CTA uses 168 registers per thread
+and approximately 201 KB of dynamic shared memory,              Unlike the GEMM kernels, pull scatter launches
+allowing only one active block per SM.                          many CTAs and reaches much higher occupancy. Its bot-
+Despite low achieved occupancy, the GEMM kernels main-          tleneck is DRAM bandwidth: the kernel performs sub-
+tain high active-thread efficiency and dominate the iteration   stantial output movement after GEMM2, and therefore be-
+because of the large amount of matrix-multiply work. The        comes the main remaining non-GEMM optimization tar-
+remaining headroom is therefore less about launch over-         get. This supports the main text’s conclusion that fusing
+head and more about reducing resource pressure and data         pull scatter into the GEMM2 epilogue is the most
+movement around the GEMM pipeline.                              promising next optimization for long-sequence workloads.
+
+A.3.2   pull scatter bf16 Kernel                                A.4   Summary
+The pull scatter kernel accounts for 81.31 µs, or ap-           The NCU profile confirms the performance breakdown re-
+proximately 6.4% of the iteration. Table 9 shows that it        ported in the main text. On the slowest long-sequence Fuse-
+               Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+MoE workload, most time is spent in the two CUTLASS           to source-line ranges in kernel.cu. Table 11 reports
+FP8 grouped GEMMs, while the largest non-GEMM cost            the resulting phase-level time breakdown. The dominant
+is pull scatter. The GEMMs are resource-constrained           costs are KV staging through cp.async and sparse-index
+but already highly optimized, whereas pull scatter            gathering, which together account for 10.88 µs, or 41% of
+remains DRAM-bandwidth dominated. Therefore, the              the full iteration.
+most meaningful remaining optimization is not another
+standalone GEMM improvement, but reducing producer–           Table 11. Source-attributed phase breakdown for DSA-Attn.
+consumer data movement by fusing scatter behavior into the          Phase                                     Time (µs)
+GEMM2 epilogue.                                                     partial<32>
+                                                                    KV cp.async, global to shared               5.54
+                                                                    Sparse-index gather                         5.34
+B     NCU P ROFILE OF THE S LOWEST                                  GEMM1, QK ⊤ + warp reduce                   1.81
+      DSA-ATTN W ORKLOAD                                            GEMM2, attn-weighted Kc accumulation        1.66
+                                                                    Q-load / prologue                           1.16
+This appendix reports the NCU profile for the slowest DSA-          Online softmax                              0.96
+Attn workload in our final submission. The workload                 Shared-memory KV loads                      0.91
+                                                                    Epilogue                                    0.35
+is the long-cluster representative with num tokens=8,
+                                                                    merge<32>
+num pages=8462, and topK=2048, corresponding to                     LSE scan + valid-split count                3.11
+the long-sequence regime discussed in the main text.                Weighted partial accumulation               2.58
+                                                                    Helpers + scheduling overhead               1.94
+B.1   Capture Provenance                                            Epilogue                                    0.95
+
+    • Kernel version: dsa-attn-v4
+                                                              B.3     Dominant Kernel Drill-Down
+    • Workload:    385742b2,            num tokens=8,
+      num pages=8462                                          The two kernels expose different bottlenecks. The par-
+                                                              tial kernel is latency-bound under a low occupancy ceiling,
+    • Driver: 1 warmup iteration followed by 1 NVTX-
+                                                              while the merge kernel is limited by launch and scheduling
+      scoped measurement iteration
+                                                              overhead on a small grid.
+    • Hardware: NVIDIA B200, SM100, compute capabil-
+      ity 10.0                                                B.3.1    dsa attention partial<32>
+    • Profiler: NCU 2026.1.0.0, --set full,                   The partial kernel implements Split-K=32 FlashDecoding.
+     --import-source on,      --replay-mode                   It launches 1024 CTAs, corresponding to 8 tokens, 4 head
+      kernel                                                  groups, and 32 splits. Each CTA processes 64 sparse KV
+                                                              entries through a fused cp.async → QK ⊤ → online-
+    • Build: compiled with nvcc -lineinfo via
+                                                              softmax → attn-weighted value accumulation pipeline.
+      FIB FORCE LINEINFO=1
+                                                              Table 12 reports Speed-of-Light throughput metrics for the
+B.2   Per-Kernel Summary                                      partial kernel. Although the kernel has a compute-heavy
+                                                              instruction mix, it reaches only 17.68% SM throughput and
+The DSA-Attn iteration consists of two fused CUDA
+                                                              1.58% DRAM throughput, indicating a latency-bound rather
+kernels:      dsa attention partial<32> and
+                                                              than bandwidth-saturated regime.
+dsa attention merge<32>.              Table 10 summa-
+rizes their NCU-measured aggregate metrics. The partial
+kernel accounts for 67% of total kernel time, while the       Table 12. Speed-of-Light          metrics                   for
+merge kernel accounts for the remaining 33%.                  dsa attention partial<32>.
+                                                                            Metric            Unit Value
+                                                                            Duration           µs 17.73
+Table 10. Per-kernel NCU summary for the slowest DSA-Attn                   SM throughput      % 17.68
+workload.                                                                   Memory throughput % 16.38
+          Kernel           Time SM Occ. Reg.                                DRAM throughput    %     1.58
+                            (µs) (%) (%)                                    L1/TEX throughput  % 37.11
+          partial<32> 17.73 17.68 10.07 192                                 L2 throughput      %     3.38
+          merge<32>         8.58 1.81 6.16 95                               SM frequency      GHz 1.94
+          Total kernel time: 26.31 µs                                       DRAM frequency    GHz 3.98
+
+To understand where time is spent inside each fused kernel,   Table 13 shows that the partial kernel is constrained by
+we use NCU source-mapped PC sampling and attribute stalls     register and shared-memory pressure. With 192 registers
+                Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+per thread and 73.98 KB of dynamic shared memory per
+                                                                 Table 15. Launch       and      occupancy       metrics   for
+block, achieved occupancy is only 10.07%. As a result,
+                                                                 dsa attention merge<32>.
+memory-latency stalls cannot be effectively hidden by other              Metric                           Unit    Value
+eligible warps.                                                          Block size                     threads    128
+                                                                         Grid size                       CTAs      128
+                                                                         Waves per SM                      –       0.17
+Table 13. Launch       and      occupancy      metrics    for            Registers per thread         reg/thread    95
+dsa attention partial<32>.                                               Dynamic shared memory        KB/block 0.00
+        Metric                           Unit   Value                    Theoretical occupancy             %      31.25
+        Block size                     threads   128                     Achieved occupancy                %       6.16
+        Grid size                       CTAs    1024                     Active warps per SM             warps     3.94
+        Waves per SM                      –      3.46                    Warp cycles per issued inst.    cycles   13.86
+        Registers per thread         reg/thread 192                      Active threads per warp           –      31.08
+        Dynamic shared memory        KB/block 73.98
+        Theoretical occupancy             %     12.50
+        Achieved occupancy                %     10.07            10%. The merge kernel is smaller but still significant: after
+        Active warps per SM             warps    6.45            MERGE DIM SPLIT=4, it launches only 0.17 waves and is
+        Warp cycles per issued inst.    cycles   4.00            therefore launch/scheduling-overhead bound.
+        Active threads per warp           –     31.52
+                                                                 The remaining optimization headroom is structural. Further
+                                                                 local fusion is unlikely to move the bottleneck substantially.
+B.3.2    dsa attention merge<32>                                 Meaningful improvement would require reducing register
+The merge kernel reads the 32 BF16 partial outputs for each      pressure or redesigning the kernel around a TMA, warp-
+token and head group, then performs LSE-renormalized             group, and tcgen05-style pipeline, while preserving the
+weighted accumulation. The output dimension is split by          strict correctness requirements of the benchmark.
+MERGE DIM SPLIT=4, giving 128 CTAs in total.
+Table 14 reports Speed-of-Light throughput metrics for the       C     NCU P ROFILE OF THE S LOWEST
+merge kernel. The very low SM and memory throughput                    DSA-T OP K W ORKLOAD
+indicate that the kernel is not limited by arithmetic or band-
+                                                                 This appendix reports the NCU profile for the
+width. Instead, the grid is too small to saturate the GPU.
+                                                                 slowest DSA-TopK workload in our final sub-
+                                                                 mission.     The workload is the long-cluster repre-
+Table 14. Speed-of-Light          metrics                 for    sentative with bs=4, max num pages=36, and
+dsa attention merge<32>.                                         seq lens=[98,91,2241,100]. It corresponds to
+              Metric            Unit Value                       the long-sequence regime discussed in the main text and
+              Duration           µs    8.58                      achieves the lowest speedup in the 128-workload contest
+              SM throughput      %     1.81
+                                                                 run, 107.29× over the mathematical reference.
+              Memory throughput %      1.45
+              DRAM throughput    %     0.77
+              L1/TEX throughput  %     6.60                      C.1   Capture Provenance
+              L2 throughput      %     0.94
+              SM frequency      GHz 1.95                             • Kernel version: dsa-topk-indexer-v6
+              DRAM frequency    GHz 3.98
+                                                                     • Workload:                    4c7705ad,
+                                                                       bs=4,                max num pages=36,
+Table 15 confirms the small-grid bottleneck. The merge                 seq lens=[98,91,2241,100],
+kernel launches only 128 CTAs, or 0.17 waves on 148 SMs.               num pages=11923
+Its dominant phase is the LSE scan, a 32-element global-
+load reduction whose latency is exposed because the grid             • Slow-path batch: only b = 2 with seq len=2241;
+cannot provide enough parallel work to hide it.                        the other three batch elements early-return
+                                                                     • Driver: 1 warmup iteration followed by 1 NVTX-
+B.4     Summary                                                        scoped measurement iteration
+The NCU profile confirms the main-text performance break-
+                                                                     • Hardware: NVIDIA B200, SM100, compute capabil-
+down. On the slowest long-cluster DSA-Attn workload,
+                                                                       ity 10.0
+most time is spent in dsa attention partial<32>.
+Its dominant costs are KV cp.async and sparse-index                  • Profiler: NCU 2026.1.0.0, --set full,
+global loads, which are difficult to hide because register and        --import-source on,      --replay-mode
+shared-memory pressure cap achieved occupancy at roughly               kernel
+                Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+   • Build: compiled with nvcc -lineinfo via                  C.3     Dominant Kernel Drill-Down
+     FIB FORCE LINEINFO=1
+                                                              The two kernels expose different bottlenecks.
+                                                              FusedGemmReluWSumUnifiedKernel           is lim-
+C.2   Per-Kernel Summary
+                                                              ited by CTA-level early-return divergence, while
+The DSA-TopK iteration consists of two CUDA ker-              RadixSelectTopKUnifiedKernel is limited by a
+nels.   The separate IndexRemapUnifiedKernel                  very small cooperative grid.
+is not invoked for this workload:          the fast-path
+remap for short sequences is handled inline inside            C.3.1    FusedGemmReluWSumUnifiedKernel
+RadixSelectTopKUnifiedKernel. Table 16 sum-
+                                                              The fused score kernel computes
+marizes the aggregate NCU metrics for the two kernels.
+                                                                                   X
+                                                                                       ReLU Qb,h Kt⊤ wb,h .
+                                                                                                    
+                                                                        scoreb,t =
+Table 16. Per-kernel NCU summary for the slowest DSA-TopK                             h
+workload.
+           Kernel           Time SM Occ. Reg.                 It uses a pure FP32 scalar dot product rather than tensor
+                             (µs) (%) (%)                     cores to preserve bit-exact agreement with the reference.
+           FusedGemm        11.68 9.66 33.92 64               Table 18 shows that the kernel reaches high L1/TEX activity
+           RadixSelect 13.18 0.16 23.54 40
+                                                              but only 9.66% SM throughput, indicating poor effective
+           Total kernel time: 24.86 µs
+                                                              utilization rather than bandwidth saturation.
+To attribute time inside each fused kernel, we use NCU
+source-mapped PC sampling against kernel.cu. Ta-              Table 18. Speed-of-Light          metrics                 for
+ble 17 reports the resulting phase-level breakdown. For       FusedGemmReluWSumUnifiedKernel.
+                                                                            Metric            Unit Value
+the radix kernel, whose 4-CTA grid yields sparse PC sam-                    Duration           µs 11.68
+ples, the phase split uses executed warp instructions as a                  SM throughput      %     9.66
+proxy.                                                                      Memory throughput % 15.22
+                                                                            DRAM throughput    %     0.37
+                                                                            L1/TEX throughput  % 45.82
+Table 17. Source-attributed phase breakdown for DSA-TopK.                   L2 throughput      %     0.30
+            Phase                        Time (µs)                          SM frequency      GHz 1.94
+            FusedGemm                                                       DRAM frequency    GHz 3.98
+            Entry / shared-memory setup     2.88
+            Scalar FP32 dot product         2.88
+            Q FP8-to-FP32 dequant           1.86              Table 19 reports the corresponding launch and occupancy
+            FP8 conversion helper           1.52              statistics. Although the grid has 288 CTAs, only the CTAs
+            CUDA helper code                1.52              associated with b = 2 perform real GEMM work. The other
+            Page-table + K-scale load       0.68              batch elements early-return after the seq len <= TOPK
+            K dequant + ReLU + reduce       0.34
+            RadixSelect                                       check, leaving most CTAs idle.
+            Fast-path index remap           3.14
+            Warp-ballot gather              2.30
+            Radix histogram build           1.98              Table 19. Launch       and      occupancy       metrics   for
+            Histogram zero-init             1.27              FusedGemmReluWSumUnifiedKernel.
+            Suffix scan                     1.05                      Metric                           Unit    Value
+            Bucket-of-K selection           0.83                      Block size                     threads    512
+            Score load + sortable encode    0.59                      Grid size                       CTAs      288
+            Histogram subgroup reduce       0.36                      Waves per SM                      –       0.97
+            Slow-path setup                 0.31                      Registers per thread         reg/thread    64
+            Other                           1.35                      Dynamic shared memory        KB/block 48.13
+                                                                      Theoretical occupancy             %      50.00
+                                                                      Achieved occupancy                %      33.92
+The iteration is split roughly evenly between FusedGemm               Active warps per SM             warps    21.71
+and RadixSelect. In FusedGemm, the largest costs are                  Warp cycles per issued inst.    cycles   21.64
+shared-memory/address setup and the scalar FP32 dot prod-             Active threads per warp           –      31.30
+uct. The GEMM share is modest because three of four batch
+elements satisfy seq len <= TOPK and return early, so
+                                                              C.3.2    RadixSelectTopKUnifiedKernel
+only one batch element performs real score computation.
+In RadixSelect, the largest cost is the fast-path index       The radix kernel performs a four-pass 8-bit radix select to
+remap for the three short batch elements, followed by warp-   choose the top 2048 scores per batch. For sequences with
+ballot gather and radix histogram construction.               seq len <= TOPK, it instead takes a fast path that writes
+                Technical report on AI code generation for practical GPU kernels on NVIDIA Blackwell GPUs
+
+the block-table-mapped indices and pads the rest with -1.
+Table 20 shows that the radix kernel has extremely low SM
+and memory throughput, confirming that it is not compute-
+or bandwidth-saturated.
+
+Table 20. Speed-of-Light          metrics                 for
+RadixSelectTopKUnifiedKernel.
+              Metric            Unit Value
+              Duration           µs 13.18
+              SM throughput      %     0.16
+              Memory throughput %      0.87
+              DRAM throughput    %     0.03
+              L1/TEX throughput  % 11.42
+              L2 throughput      %     0.12
+              SM frequency      GHz 1.95
+              DRAM frequency    GHz 3.98
+
+
+Table 21 explains this low utilization: the kernel launches
+only four CTAs, one per batch element, corresponding to
+0.01 waves on 148 SMs. Three CTAs take the fast path,
+while only one CTA executes the full radix selection over
+2241 keys.
+
+
+Table 21. Launch       and      occupancy       metrics   for
+RadixSelectTopKUnifiedKernel.
+        Metric                           Unit    Value
+        Block size                     threads    512
+        Grid size                       CTAs       4
+        Waves per SM                      –       0.01
+        Registers per thread         reg/thread    40
+        Dynamic shared memory        KB/block 38.15
+        Theoretical occupancy             %      50.00
+        Achieved occupancy                %      23.54
+        Active warps per SM             warps    15.07
+        Warp cycles per issued inst.    cycles   17.79
+        Active threads per warp           –      30.85
+
+
+C.4   Summary
+The NCU profile confirms the main-text performance break-
+down. On the slowest DSA-TopK workload, the two-
+kernel FusedGemm → RadixSelect pipeline is split
+roughly evenly in time. FusedGemm is CTA-divergence
+bound: three of four batch elements early-return, leaving
+only one batch element to perform real score computa-
+tion. RadixSelect is cooperation-bound: its 4-CTA grid
+leaves most SMs idle, and only one CTA performs the full
+slow-path radix selection.
+The remaining optimization headroom is therefore structural.
+A promising direction is to fold fast-path and slow-path
+work into a persistent or more globally scheduled kernel
+that keeps more SMs busy across the full iteration. Another
+possible direction is to use a tensor-core GEMM path for the
+long-sequence batch element while retaining the bit-exact
+scalar path only where needed by the benchmark constraints.
+

@@ -1,0 +1,663 @@
+                                                 Goal-Persistent Coding Agents as Scientific Performance
+                                                                       Engineers:
+                                                      A Fixed-Radius Nearest-Neighbor Case Study
+                                                                                  Xiangyang Ju1†
+
+                                                         1 Lawrence Berkeley National Laboratory, Berkeley, CA, USA
+                                                                                    † xju@lbl.gov
+
+
+                                         Abstract
+                                          Coding agents can pursue persistent objectives across many tool-use turns, but evidence
+arXiv:2609.31980v1 [cs.AI] 25 Sep 2026
+
+
+
+
+                                         that general-purpose agents can conduct rigorous scientific performance engineering re-
+                                         mains limited. We present a repository-scale case study in which off-the-shelf Codex and
+                                         Claude Code agents optimize fixed-radius nearest-neighbor (FRNN) search for particle
+                                         tracking. Starting from a PyTorch-dependent CUDA implementation, the agents follow
+                                         an executable goal that specifies exact-correctness tests, profiling requirements, and ac-
+                                         ceptance criteria without prescribing code transformations. In the primary sequential
+                                         trajectory, they autonomously remove the PyTorch dependency and conduct hypothesis-
+                                         driven optimization experiments. The resulting standalone C++/CUDA library exactly
+                                         reproduces the targeted reference result. Its synchronous NumPy interface achieved 1.6-
+                                         fold speedup over the original GPU-resident PyTorch interface, despite including host
+                                         transfers. Similar speedups were observed across different GPU architectures and soft-
+                                         ware stacks. An independent optimization rerun followed a different sequence of hy-
+                                         potheses and reached even better performance on the target workload. These results
+                                         show that goal-persistent coding agents can act as experimental performance engineers,
+                                         and that executable scientific contracts are needed both to guide and to validate their
+                                         optimization.
+
+
+
+                                         1   Introduction
+                                         Optimizing scientific GPU software is often challenging because it requires both domain knowl-
+                                         edge and a detailed understanding of the software and hardware stack. A senior performance
+                                         engineer uses profiling tools to identify computational bottlenecks, formulates hypotheses
+                                         about their causes, and implements changes to test those hypothesis. Based on the measured
+                                         results, the engineer retains, revises, or rejects each change. This process is inherently itera-
+                                         tive: later experiments are informed by the outcomes of earlier ones, and many hypothesis-
+                                         driven cycles may be required before a satisfactory solution is reached.
+                                             Recent goal-persistent coding agents, such as Codex [1] and Claude Code [2], can maintain
+                                         an explicit completion contract across many tool-use turns, while repository artifacts provide
+                                         durable memory across context windows [3]. Whether a general-purpose coding agent can use
+                                         these mechanisms to carry out credible scientific performance engineering remains an open
+                                         empirical question.
+                                             We study that question through fixed-radius nearest-neighbor (FRNN) search. For query
+                                         points x i ∈ RD and reference points x j , FRNN returns
+
+                                                                          N r (i) = { j : ∥x i − x j ∥2 ≤ r },                        (1)
+
+                                         optionally retaining at most K neighbors in distance order. Unlike k-nearest-neighbor search,
+                                         FRNN preserves a physical or learned length scale and permits the degree to vary with local
+
+                                                                                           1
+density. FRNN is used in many scientific applications, including interaction lists in molecular
+and colloidal simulation [4], local kernels in smoothed particle hydrodynamics [5], and ball
+queries in learned point-cloud models [6]. It is also a graph-construction bottleneck in the
+ExaTrkX particle-tracking pipeline [7] considered here.
+     FRNN provides a useful test case for agentic optimization because correctness and per-
+formance pull in different directions. Brute force costs O(N 2 D) but provides exact results.
+Uniform grids, cell lists, trees, and spatial sorting reduce the candidate set and often achieve
+near-linear empirical scaling at bounded occupancy, yet their behavior depends strongly on di-
+mension, density, radius, and the maximum neighbor count. Moreover, seemly minor changes
+to floating-point accumulation or boundary screening can reduce latency while silently chang-
+ing neighbor membership near the radius threshold. A successful optimization agent must
+therefore optimize hard-level performance while preserving an exact scientific correctness con-
+tract.
+     We ask whether off-the-shelf, general-purpose coding agents can sustain the complete op-
+timization loop over a real repository, beyond emitting a fast kernel in a single response. The
+agents receive a persistent goal containing correctness constraints, evaluation procedures, and
+candidate optimization areas, but no prescribed transformation sequence. They choose suc-
+cessive hypotheses, execute experiments on hardware, and use the observed evidence to de-
+termine what to try next, in autonomous loops.
+     This paper makes three contributions:
+
+    1. a repository-scale case study of goal-persistent, hypothesis-driven optimization with general-
+       purpose Codex and Claude Code agents.
+
+    2. an analysis of the executable goal, repository artifacts, profiler feedback, and handoff
+       state that support a multi-session optimization trajectory without a purpose-built autore-
+       search controller; and
+
+    3. an exact standalone C++/CUDA FRNN implementation, evaluated on controlled inputs
+       and a realistic high-dimensional particle-tracking embedding.
+
+The primary trajectory establishes feasibility, while the continuation-stage rerun illustrates
+an alternative optimization path and clarifies the workload assumptions encoded by the exe-
+cutable contract. Controlled comparisons across repeated runs and alternative optimization
+approaches remain future work.
+
+
+2    Related work
+Fixed-radius nearest neighbor search is a workhorse subroutine across computational science,
+from molecular model-building [8] to cosmological catalogs [9]. It also builds the candidate
+graph in the ExaTrkX geometric deep-learning pipeline for charged-particle tracking [7], where
+a dedicated acceleration study [10] cut per-event inference from roughly 15 s to 0.7 s by
+combining cuGraph, mixed precision, and Xue’s FRNN for graph construction, putting the
+kernel studied here on the critical path of a production reconstruction chain. The real-world
+example used below, with 271,663 points in 12 dimensions, is representative of that ExaTrkX-
+style embedded-space graph construction.
+    Our study starts from Xue’s FRNN implementation [11, 12], referred to as the original
+FRNN in this paper, which uses a uniform-grid CUDA kernel in the Hoetzlein lineage exposed
+through a pytorch3d-compatible interface, reporting 12–30× speedups over pytorch3d’s
+k-nearest-neighbor operator and recommending brute force below roughly 104 points. Its
+design notes observe that fixed-radius search has lower thread divergence than k-NN and is
+
+
+                                                2
+more robust to variation in point density, and that the grid spacing should be chosen so that
+the search radius is an integer multiple of it. libFRNN [13] rewrote Xue’s implementation
+in C++, keeping the PyTorch dependency, the host-side synchronization, and the array-of-
+structures memory layout.
+
+2.1   Agentic code optimization
+LLM-based optimization systems fall into two overlapping families. The first uses explicit
+population-based search, such as ReEvo [14], AlphaEvolve [15], AdaEvolve [16], and AVO [17].
+They maintain evolutionary databases of programs, sample prior high-scoring candidates in
+prompts, and use executable evaluators to select new variants across mathematical, algorith-
+mic, and systems problems. These systems gain parallel diversity and a durable archive, but
+they need a purpose-designed search and evaluation harness.
+    The second family more directly imitates a performance engineer. CudaForge separates
+a code-producing agent from a judge that interprets correctness and selected Nsight Com-
+pute metrics [18]; KForge similarly combines a synthesis agent with a performance-analysis
+agent and iterates through functional and optimization passes on CUDA and Metal [19].
+FormulaCode extends evaluation to real repository-scale performance tasks and shows that
+frontier agents obtain nontrivial speedups but still underperform expert patches under multi-
+workload evaluation [20]. Autonomous-science systems cover the wider research loop. AI
+Scientist-v2 formulates hypotheses, executes experiments, analyzes results, and uses agentic
+tree search [21], while ScienceFlow emphasizes recoverable executable states and budget-
+aware control over long research horizons [22].
+
+2.2   Autoresearch Frameworks
+Karpathy’s autoresearch repository presents a closely related minimal pattern: an agent re-
+peatedly modifies training code, runs a fixed-duration experiment, evaluates the result, keeps
+or discards the change, and records the outcome while operating unattended overnight [23].
+It targets language-model training instead of scientific CUDA software, but describes the same
+autonomous empirical loop.
+     Concurrent work by Takahara et al. [24] introduced SynAgent, a multimodal multi-agent
+framework for hypothesis-driven autonomous materials synthesis. SynAgent and our study
+share a hypothesis-driven, evidence-grounded loop but instantiate it in complementary envi-
+ronments. SynAgent acts through a physical laboratory and evolves scientific understanding,
+whereas our agents act on a scientific software repository and optimize performance subject
+to executable correctness constraints.
+     autoresearch, AI Scientist-v2, ScienceFlow, and SynAgent are examples of purpose-built
+autoresearch frameworks. Their harnesses encode research-specific control structures such
+as fixed experiment cycles, tree search, persistent scientific state, specialized agent roles, or
+verify–falsify scheduling. This structure can make the agents more reliable and their research
+easier to follow. However, it also makes it hard to separate the contribution of the harness
+from the capability of the underlying agent.
+
+
+3     Autonomous optimization methodology
+The primary campaign pursued two sequential goals: first remove the PyTorch and Python
+dependencies, then reduce FRNN latency while preserving brute-force-equivalent results. We
+analyze a later continuation-stage Claude rerun from the Codex handoff as a separate, in-
+dependent trajectory that complements the primary campaign. Codex and Claude Code ex-
+
+
+                                               3
+ecuted these goals through persistent-objective mechanisms that keep a completion contract
+active across many tool-use turns and require the agent to audit completion against repository
+evidence.
+    Figure 1 summarizes the primary campaign as five stages and three roles. The human made
+only minor interventions: the meta-prompt that asks for the goal documents, the launch of
+each goal, the latency threshold that defines when the continuation goal is complete, and the
+authorization of commits and of the final audit. The agents did everything in between. Codex
+wrote the operational contract and executed the two goals; Claude Code then continued the
+optimization; a later Codex audit repaired an exactness defect that the original test suite did
+not expose. The repository connects the two agents. Because no conversational state crossed
+the handoff, we treat the primary campaign as a single trajectory. Each marked stage expands
+internally into the hypothesis loop of Figure 2 without human intervention.
+
+                   1. Specify       2. Remove PyTorch       3. Optimize           4. Continue           5. Audit
+Human
+
+
+
+
+                  Meta-prompt:           Goal One:            Goal Two:                                Authorises
+                                                                                  New threshold:
+                 ask for the goal     remove PyTorch        optimize FRNN                             commits and
+                                                                                  below 200 ms
+                   documents            dependency              latency                                 the audit
+
+
+
+                 Codex                Codex         ↻      Codex          ↻      Claude        ↻     Codex         ↻
+                    Writes the       Standalone CUDA        Exact uniform-         Structure-of-       Adversarial
+                 contract: exact      API; CUB scan;         grid kernel,         arrays; 4-D cell   boundary oracle
+Agent
+
+
+
+
+                   semantics,            reusable            correctness            filter; axis      catches float32
+                  benchmarks,           workspace;           oracle and            reordering;       reordering error;
+                   experiment         NumPy binding;       benchmark suite        5-D grid, warp      conservative
+                    protocol,          no PyTorch or                             search rejected     screening kept
+                acceptance gates           ATen             35m15s active
+                                                                                  5h30m active
+
+
+
+                                                                              handoff
+Repository
+
+
+
+
+                   Goal docs             Baseline              Handoff            Log, results        Pull request
+
+                 two Markdown            a35c713              5ce9f21              44 CSV files       19 commits
+                   contracts                                  356.3 ms                               268.2 ms exact
+
+
+
+
+              ↻ the agent ran this stage's hypothesis loop autonomously                                  25–29 July 2026
+
+
+
+             Figure 1: Overview of the primary campaign. Five stages proceed from left to right,
+             with the human, agent, and repository roles shown from top to bottom. Each execu-
+             tion stage expands into the hypothesis loop in Figure 2; goal construction does not.
+
+
+
+3.1           From a human meta-prompt to machine-executable goals
+We did not write the optimization specification ourselves. The free-form human instruction in
+the campaign was a meta-prompt asking Codex to draft it.
+
+
+
+
+                                                               4
+  User prompt to Codex, gpt-5.6-sol, high
+  I’d like improve this repository https://github.com/xju2/libFRNN/tree/main in
+  two terms:
+  1) Remove the dependance of PyTorch
+  2) Optimize the FRNN algorithm: low latency and the same results as brutal
+  force.
+  Now, please help me to draft a detailed prompt so that I can utilize the "goal"
+  capability from codex APP to achieve the two goals. I’d like codex to work on
+  the two goals separately, one after another.
+
+      Codex produced two Markdown goal documents and committed them to the repository:
+docs/remove_torch_dep.md and docs/optimize_compute.md.
+   In docs/optimize_compute.md, Codex defines the starting repository state, required
+outcomes, and a correctness contract. The goal organizes execution into three phases:
+   1. Phase 1: Establish an immutable baseline
+   2. Phase 2: Profile before redesigning
+   3. Phase 3: Perform hypothesis-driven experiments
+It also identifies structural optimization families to investigate and specifies correctness tests,
+performance acceptance rules, and artifacts that the agents must preserve.
+     The excerpt instructing the continuation rule highlights the demand of continuous auto-
+optimization.
+
+  Excerpt from docs/optimize_compute.md
+  Do not stop after changing block size, compiler flags, grid resolution, or a few
+  constants. Those experiments are allowed, but the work must also investigate
+  structural bottlenecks and substantial algorithmic improvements.
+  Continue profiling, forming hypotheses, implementing experiments, testing
+  correctness, and benchmarking until:
+
+       • the correctness contract is fully satisfied;
+       • meaningful latency improvement is demonstrated;
+       • the major remaining bottlenecks are understood;
+       • further changes have no credible expected benefit or require an explicitly
+         out-of-scope redesign.
+
+
+3.2     Autonomous optimization loop
+The goal specification defines two nested loops (Figure 2). The outer loop iterates over op-
+timization hypotheses, which are meant to cover the relevant algorithmic design choices and
+CUDA implementation details.
+    The inner loop iterates over the hyperparameters of a single hypothesis: when a correct
+variant is not faster than the incumbent, the agent decides whether the hypothesis still has
+settings worth tuning, such as CUDA block size, compiler flags, or grid resolution, and if so
+revises and re-evaluates it. A variant that reduces latency is committed and becomes the
+incumbent for the next hypothesis; a hypothesis whose tunable settings are exhausted without
+a speedup is discarded. Every experiment, kept or discarded, is logged.
+
+3.3     Executing and handing off the goals
+Each goal was launched with a single command. Codex achieved the first goal in 18 min 40 s,
+which produced the standalone C++/CUDA API on which the optimization campaign then
+
+                                                5
+                                                                            incorrect
+
+
+                 Generate a                 Implement                        Compile and
+                 hypothesis                 one variant                     test exactness
+
+                                                                                    correct
+
+
+              next
+                                                    yes: revise             Benchmark and
+           hypothesis                                                           profile
+
+
+
+
+                   Discard         no                         not faster      Interpret
+                                           Worth tuning?
+                   (revert)                                                   evidence
+
+
+                                        inner loop: tune hyper-parameters           faster
+
+
+               Log experiment                                                   Keep
+                to Markdown                                                   (commit)
+
+
+
+    Figure 2: The two-level autonomous optimization loop. The outer loop iterates over
+    hypotheses. Within the dashed region, the inner loop adjusts implementation hy-
+    perparameters until a variant improves latency or the agent concludes that further
+    tuning is unlikely to help.
+
+
+operated. For the second goal, Codex ran for 35 min 15 s of active time and stopped when the
+workspace spend cap was reached, before the agent judged the goal complete. By that point
+Codex had committed an exact implementation, the benchmark matrix, a correctness oracle,
+an optimization log, and a performance report at commit 5ce9f21, which measured 356.3 ms
+on the real workload. Finally, Codex stated explicitly that it was not yet declaring completion,
+and produced no final response.
+
+  Prompt to Codex for Goal One, gpt-5.6-sol, high
+  /goal Read remove_torch_dep.md and execute the goal there.
+
+  Prompt to Codex for Goal Two, gpt-5.6-sol, high
+  /goal Optimize the standalone libFRNN implementation for low latency while
+  producing the same results as an independent brute-force fixed-radius
+  nearest-neighbor search. Details in optimize_compute.md.
+
+   We continued the same goal with Claude Code and pointed it at the artifacts produced by
+Codex.
+
+  User prompt to Claude Code, claude-sonnet-4-6, high
+  Please read the docs/optimize_compute.md for the "goal" and
+  docs/performance_report.md for the current performance report from codex.
+  Optimization logs can be found at: docs/optimization_log.md. Your task is to
+  continue the optimization by exploring different algorithmic designs and
+  cuda-specific improvements. You should not stop until the inference time for
+  the real life example using the available GPU is below 200 ms.
+
+
+
+                                                6
+    This prompt adds one new piece of information, the 200 ms threshold. We picked this
+number arbitrarily. It is aggressive but not obviously impossible for the available GPU, and we
+chose it because it might be unreachable, so that the agent would keep forming hypotheses
+instead of stopping at the first comfortable improvement. The decision to mix providers was
+also opportunistic.
+    To probe run-to-run variation, we later launched an independent Claude Code run from
+the exact Codex handoff. The run had a nominal external wall-clock budget of 5.5 h, but
+the Claude Pro session-usage limit terminated it after 91.9 min. We report this trajectory
+separately.
+
+
+4     Results
+4.1   Experimental configuration
+The primary optimization and profiling measurements were performed on one NVIDIA GeForce
+RTX 2070 SUPER (compute capability 7.5, 40 SMs, 8 GiB), driver 580.173.02, CUDA Toolk-
+it/runtime 12.0, and CUDA compiler 13.0.88. The follow-up Claude Code rerun uses CUDA
+13.0 on the same GPU. The cross-hardware evaluation additionally uses NVIDIA A100-SXM4
+GPUs with 40 GB and 80 GB of memory at NERSC.
+    The representative event has 271,663 space points with D = 12 dimensions. The FRNN
+query uses a radius of r = 0.12 and K = 1000 nearest neighbors. That results in 9,279,672
+directed non-self reference edges. Original FRNN starts with device-resident PyTorch input
+and returns dense device tensors. The libFRNN uses a reused workspace and device-resident
+input/output. The workspace is a resuable, pre-allocated block of GPU device memory that
+holds all intermediate buffers needed for FRNN search so that no additional memory allocation
+is needed during search. However, the NumPy binding in libFRNN includes data transfers and
+compact host output, introducing additional overhead that is not present in the original FRNN.
+
+4.2   Primary agent-directed optimization trajectory
+For the latency comparison between the original FRNN and libFRNN, shown in Table 1, each
+received three warm-up calls followed by 30 paired rounds with randomized execution or-
+der. CUDA was synchronized immediately before and after every timed call, and both outputs
+were checked against the complete reference edge set before timing. We report 95% per-
+centile confidence intervals for each median using 10,000 resamples. An exact two-sided sign
+test evaluates the direction of the paired differences. The variant names identify what each
+candidate changed in the kernel and are kept only so the implementation can be traced back
+to a specific commit; the optimization trajectory itself is carried by the latency and outcome
+columns, not by the naming scheme.
+    The initial Codex phase improved the geometric-mean warm latency of five synthetic ac-
+ceptance cases by 1.80-fold and reduced conservative temporary edge capacity on the real
+workload from about 4.35 GB to 148 MB through count-first exact allocation. The later high-
+dimensional work targeted the remaining neighbor-search bottleneck. Both trajectories are
+non-monotonic: latency went up as well as down from one experiment to the next. They
+cannot be used to estimate the causal effect of goal persistence, because variants were at-
+tempted at different repository states and the independent rerun exhausted a provider session
+allowance long before its external wall-clock budget. The two trajectories show different hy-
+pothesis sequences and failure modes, but they are not a matched-budget replication.
+    Claude’s fastest candidate is 27.8% faster than its local baseline, but it is not a valid end-
+point because reordered accumulation changed float32 membership near the radius boundary.
+
+
+
+                                                7
+      Table 1: Representative real-workload optimization experiments. Each row is a
+      warm-device p50 . Codex top-K prototypes used 3 warm-up and 10 measured calls;
+      all other rows used 10 warm-up and 30 measured calls.
+
+  Variant                                    Device p50 (ms)    Outcome
+  Codex insertion top-K , SM52                       370.772    Pre-selection baseline
+  Codex always-heap top-K , SM52                     346.110    Rejected: sparse regression
+  Codex hybrid top-K (32), SM52                      358.924    Superseded
+  Codex hybrid top-K (24), SM52                      357.715    Retained design
+  Codex handoff, SM52                                356.277    Exact checkpoint
+  Claude baseline, SM75                              360.341    Session baseline
+  Structure-of-arrays layout                         340.628    Retained
+  Four-dimensional cell filter                       315.708    Retained
+  High-dimensional axis reordering                   299.307    Retained as screening
+  Grouped loads and launch bounds                    260.313    Failed later exactness audit
+  Five-dimensional grid                              408.558    Rejected
+  Warp-cooperative search                            488.900    Rejected
+  Codex audit: specialized screen, SM75              263.597    Superseded
+  Codex audit: roundoff-safe grid, SM75              267.829    Exact retained result
+
+
+Conservative screening and canonical-order recomputation retained most of the gain: the final
+audited 267.829 ms result is 25.7% faster than the Claude baseline (1.35-fold speedup). Pro-
+filing the execution finds 98.6% of the compute is attributed to neighbor search. In addition,
+the NVIDIA Nsight Compute tool shows 46.4% stream multiprocessor (SM) throughput but
+only 9.1% DRAM throughput. That means the kernel uses about half the compute capacity but
+barely touching available memory bandwidth, In addition, although 6.97 warps per scheduler
+were active on average, only 0.83 were eligible to issue; no warp was eligible during 55.6%
+of cycles. About 17.1 of 32 lanes were active on average. The kernel is therefore dominated
+by dependent-load latency and divergent, query-dependent work rather than raw external-
+memory bandwidth. This explains why adding grid dimensions or cooperative search did not
+help.
+     In the interleaved public-interface comparison, the frnn_cuda NumPy path has a median
+of 299.6 ms (95% CI: 299.1–300.0 ms), whereas the original GPU-resident PyTorch path has a
+median of 473.0 ms (95% CI: 472.3–474.3 ms). All 30 paired rounds favor frnn_cuda (two-
+sided exact sign test, p = 1.86 × 10−9 ), and the ratio of the two medians is 1.58. Because the
+API boundaries differ, this comparison should be interpreted as an end-to-end interface result
+rather than a kernel-only attribution. Separately, the optimized native-device path reaches
+267.8 ms with a reused workspace. Peak memory on the real workload decreases from 3.08 GiB
+to 2.06 GiB.
+     The same comparison was also performed on NVIDIA A100-SXM4 GPUs at NERSC. Ta-
+ble 2 summarizes the comparison results. With the common PyTorch 2.13.0/CUDA 13.0 stack,
+the 40 GB and 80 GB A100 measurements agree within their confidence intervals and yield
+speedups of 1.47 and 1.50, respectively. The alternative PyTorch 2.8.0/CUDA 12.9 stack yields
+a speedup of 1.38.
+
+4.3    Rerun agent-directed optimization
+The primary trajectory shows that a goal-persistent agent can carry an optimization campaign
+to an exact result, but one run does not show whether that outcome depended on the partic-
+
+
+                                              8
+     Table 2: Real-workload comparison across GPU generations. Values are median la-
+     tencies in milliseconds over 30 interleaved rounds; brackets give 95% bootstrap con-
+     fidence intervals. Speedup is the paired ratio of the original FRNN latency to the
+     frnn_cuda latency, with its 95% bootstrap interval. Stack lists the PyTorch and
+     CUDA versions. Every row reproduces the complete 9,279,672-edge reference set
+     and favors frnn_cuda in all 30 rounds (two-sided exact sign test, p = 1.86 × 10−9 ).
+
+    GPU                 Stack              frnn_cuda host           Original FRNN             Speedup
+    RTX 2070 SUPER      2.13.0 / 13.0   299.6 [299.1, 300.0]   473.0 [472.3, 474.3]   1.58 [1.58, 1.58]
+    A100-SXM4 (40 GB)   2.13.0 / 13.0   166.6 [163.1, 171.1]   244.7 [244.5, 244.9]   1.47 [1.43, 1.50]
+    A100-SXM4 (80 GB)   2.13.0 / 13.0   164.2 [162.8, 170.8]   246.7 [246.5, 246.9]   1.50 [1.45, 1.52]
+    A100-SXM4 (40 GB)   2.8.0 / 12.9    177.2 [171.2, 189.1]   244.7 [244.5, 244.9]   1.38 [1.30, 1.43]
+
+
+
+ular sequence of hypotheses chosen, or whether the executable correctness contract stays ad-
+equate once the agent explores different transformations. To probe both questions, we reran
+the continuation stage independently: a fresh Claude Code session started from the same
+Codex handoff commit and the same RTX 2070 SUPER hardware, using CUDA 13.0 and na-
+tive SM75 compilation, but explored its own hypothesis sequence under the same executable
+goal. Table 3 summarizes its main experiments before the provider session limit ended ex-
+ecution after 91.9 min, well below the nominal 5.5 h budget. It consumed total 10 M input
+tokens and produced 305 k output tokens. The fastest candidate reduced warm-device latency
+from 307.861 ms to 207.299 ms (p95 = 208.730 ms), a 32.7% reduction, but did not reach
+the requested sub-200 ms threshold. Its baseline latency is different from that in the primary
+trajectory even though the source code is identifical. This may be a result of different software
+stacks and runtime environments. Its largest step deferred the indirect original-index lookup
+until after radius rejection, reducing the median from 250.198 ms to 207.299 ms.
+
+     Table 3: Independent continuation-stage Claude rerun on the real workload. Values
+     are warm-device medians. The final candidate is exact on this workload but its heap-
+     free dispatch is not exact for arbitrary densities.
+
+          Variant                             Device p50 (ms)       Outcome
+          Native SM75 baseline                         307.861      Reference
+          Warp-cooperative search                      537.598      Rejected: slower
+          Append then post-sort                        292.526      Core test passed
+          Grouped D12 distance loads                   252.996      Core test passed
+          No distance early exit                       268.761      Rejected: slower
+          Heap-free K ≥ 256 dispatch                   250.198      Unsafe for dense inputs
+          Deferred original-index lookup               207.299      Exact on real workload
+
+
+
+5    Limitations
+This study presents one primary optimization trajectory and one continuation-stage rerun
+rather than a controlled agent evaluation. Although both Claude runs began from the same
+Codex handoff, the primary run accumulated 5 h 30 min of active-turn time, whereas the
+rerun ended after 91.9 min because of the provider’s session-usage limit. The trajectories
+demonstrate that different optimization paths can emerge from the same checkpoint, but their
+unequal budgets prevent estimation of the expected outcome across repeated runs or isolation
+
+
+                                                   9
+of the effects of goal persistence, model choice, profiler access, execution environment, and
+provider constraints.
+    The rerun also clarifies the scope of the executable correctness contract. Its differential
+tests exercised K ≤ 64, whereas the optimized K ≥ 256 path omits heap maintenance. For the
+target particle-tracking workload, every query has fewer than K in-radius neighbors, and post-
+run comparison with the complete reference edge set confirmed exactness. The optimization
+is therefore valid for the evaluated particle-tracking workload. For denser inputs, however,
+more than K neighbors may fall within the radius, in which case preserving general nearest-K
+semantics requires heap maintenance. Extending this workload-specialized optimization into
+a generally exact FRNN implementation would require tests covering the new dispatch and
+adversarial high-density cases.
+    The implementation is faster than the original on every tested Turing and Ampere GPU.
+However, the evaluation is limited to single-GPU CUDA execution and one representative sci-
+entific workload. Evaluating newer GPU generations, broader workload and density regimes,
+power efficiency, and multi-GPU scaling would further characterize its performance portability.
+    The case study optimizes one algorithmic library, not an end-to-end scientific workflow.
+The mechanism itself uses no FRNN-specific mutation or parameter operators; the agent rea-
+sons over repository state, executable tests, profiler output, and a persistent completion con-
+dition. These same interfaces could, in principle, expose workflow-level choices such as data
+preparation, algorithm selection, resource placement, and stage boundaries. Evaluating this
+extension will require a future study with workflow-level objectives, correctness constraints,
+and end-to-end scientific metrics.
+
+
+6   Conclusion
+In this case study, general-purpose coding agents sustained an iterative process of scientific
+software optimization. A persistent objective, correctness tests, repository state, and bench-
+mark feedback guided their experiments. They tested hypotheses, retained improvements,
+rejected regressions, and repaired a correctness issue found during a later audit.
+    The resulting standalone C++/CUDA libFRNN implementation reproduces a representa-
+tive example of the particle-tracking workload. Its synchronous NumPy achieved a 1.58-fold
+speedup over the original GPU-resident PyTorch path, despite including host transfers. The
+retained design combines several novel ideas, including four-axis gridding, structure-of-arrays
+screening, roundoff-safe early rejection, adaptive top-K maintenance, workspace reuse, and
+compact output. The experimental record also contains unsuccessful, rejected hypotheses,
+including five-dimensional gridding and warp-cooperative search.
+    The independent rerun started from the same optimization checkpoint. It explored a dif-
+ferent sequence of hypotheses and found a workload-specialized variant reaching even better
+performance. A subsequent audit showed that this optimization relies on a density assumption
+that holds for the target particle-tracking workload but not for arbitrary FRNN inputs. Cor-
+rectness tests and scientific contracts may evolve with the optimization, since transformations
+found by the agent can reveal assumptions that need to be made explicit and tested.
+    More generally, scientific software optimization can be given to general-purpose coding
+agents as an empirical research process. This study shows that the approach is feasible for
+a real GPU algorithm and repository. Future work can characterize its reproducibility across
+repeated runs, broader workloads, and hardware; compare it with alternative optimization
+approaches; and extend the same pattern from individual kernels and libraries to end-to-end
+scientific workflows.
+
+
+
+
+                                              10
+Acknowledgements
+This resarch is in support of DOE Award No. DE-SCL0000090 “HEPAmSC IDA Pilot: Knowl-
+edge Extraction”. This research used resources of the National Energy Research Scientific
+Computing Center (NERSC), a Department of Energy User Facility using NERSC award HEP-
+ERCAP 0036579.
+
+
+References
+ [1] R. Pathak and S. Fabbri, Using goals in Codex, OpenAI Cookbook, Accessed 15 September
+     2026 (2026).
+
+ [2] Anthropic, Keep Claude working toward a goal, Claude Code Documentation, Accessed
+     16 September 2026 (2026).
+
+ [3] J. Young, Effective harnesses for long-running agents, Anthropic Engineering, Accessed
+     15 September 2026 (2025).
+
+ [4] M. P. Howard, J. A. Anderson, A. Nikoubashman, S. C. Glotzer and A. Z. Panagiotopou-
+     los, Efficient neighbor list calculation for molecular simulation of colloidal systems us-
+     ing graphics processing units, Computer Physics Communications 203, 45 (2016),
+     doi:10.1016/j.cpc.2016.02.003.
+
+ [5] D. Winkler, M. Rezavand and W. Rauch,       Neighbour lists for smoothed particle
+     hydrodynamics on GPUs,      Computer Physics Communications 225, 140 (2018),
+     doi:10.1016/j.cpc.2017.12.014.
+
+ [6] C. R. Qi, L. Yi, H. Su and L. J. Guibas, PointNet++: Deep hierarchical feature learning on
+     point sets in a metric space, In Advances in Neural Information Processing Systems, vol. 30
+     (2017).
+
+ [7] X. Ju, D. Murnane, P. Calafiura, N. Choma, S. Conlon, S. Farrell, Y. Xu, M. Spirop-
+     ulu, J.-R. Vlimant, A. Aurisano et al., Performance of a geometric deep learning pipeline
+     for HL-LHC particle tracking, The European Physical Journal C 81, 876 (2021),
+     doi:10.1140/epjc/s10052-021-09675-8, 2103.06995.
+
+ [8] C. Levinthal, Molecular model-building by computer, Scientific American 214(6), 42
+     (1966), doi:10.1038/scientificamerican0666-42.
+
+ [9] M. Chalela, E. Sillero, L. Pereyra, M. A. García, J. B. Cabral, M. Lares and M. Merchán,
+     GriSPy: A Python package for fixed-radius nearest neighbors search, Astronomy and Com-
+     puting 34, 100443 (2021), doi:10.1016/j.ascom.2020.100443.
+
+[10] A. Lazar, X. Ju, D. Murnane, P. Calafiura, S. Farrell, Y. Xu, M. Spiropulu, J.-R. Vli-
+     mant, G. Cerati, L. Gray, T. Klijnsma, J. Kowalkowski et al., Accelerating the inference
+     of the Exa.TrkX pipeline, Journal of Physics: Conference Series 2438, 012008 (2023),
+     doi:10.1088/1742-6596/2438/1/012008, 2202.06929.
+
+[11] L. Xue, FRNN: Fixed radius nearest neighbor search on GPU, Software repository (2020).
+
+[12] L. Xue, Accelerating nearest neighbor search on CUDA for learning point clouds, Presenta-
+     tion, 20 October 2020 (2020).
+
+[13] Ju, Xiangyang, libFRNN: Standalone exact fixed-radius nearest-neighbor search in
+     C++/CUDA, Software, version 1.0.1, doi:10.5281/zenodo.22948470 (2026).
+
+                                              11
+[14] H. Ye, J. Wang, Z. Cao, F. Berto, C. Hua, H. Kim, J. Park and G. Song, ReEvo: Large
+     language models as hyper-heuristics with reflective evolution (2024), 2402.01145.
+
+[15] A. Novikov, N. Vu, M. Eisenberger, E. Dupont, P.-S. Huang, A. Z. Wagner, S. Shirobokov,
+     B. Kozlovskii, F. J. R. Ruiz, A. Mehrabian, M. P. Kumar, A. See et al., AlphaEvolve: A coding
+     agent for scientific and algorithmic discovery (2025), 2506.13131.
+
+[16] M. Cemri, S. Agrawal, A. Gupta, S. Liu, A. Cheng, Q. Mang, A. Naren, L. E. Erdogan,
+     K. Sen, M. Zaharia, A. Dimakis and I. Stoica, AdaEvolve: Adaptive LLM driven zeroth-
+     order optimization (2026), 2602.20133.
+
+[17] T. Chen, Z. Ye, B. Xu, Z. Ye, T. Liu, A. Hassani, T. Chen, A. Kerr, H. Wu, Y. Xu, Y.-J.
+     Chen, H. Chen et al., AVO: Agentic variation operators for autonomous evolutionary search
+     (2026), 2603.24517.
+
+[18] Z. Zhang, R. Wang, S. Li, Y. Luo, M. Hong and C. Ding, CudaForge: An agent framework
+     with hardware feedback for CUDA kernel optimization (2025), 2511.01884.
+
+[19] T. Sereda, T. St. John, B. Bartan, N. Serrino, S. Katti and Z. Asgar, KForge: Program
+     synthesis for diverse AI hardware accelerators (2025), 2511.13274.
+
+[20] A. Sehgal, J. Hou, A. Sarkar, I. Mantripragada, S. Chaudhuri, J. J. Sun and Y. Yue, For-
+     mulaCode: Evaluating agentic optimization on large codebases (2026), 2603.16011.
+
+[21] Y. Yamada, R. T. Lange, C. Lu, S. Hu, C. Lu, J. Foerster, J. Clune, D. Ha et al., The AI
+     scientist-v2: Workshop-level automated scientific discovery via agentic tree search (2025),
+     2504.08066.
+
+[22] M. Zhao, J. Dong, K. Xu, Z. Hasan, C. Fan, S. Jiang, S. Mao, Y. Ling et al., ScienceFlow: A
+     long-horizon agent for ML research, scientific discovery and beyond (2026), 2608.14354.
+
+[23] A. Karpathy, autoresearch, GitHub repository, Accessed 16 September 2026 (2026).
+
+[24] I. Takahara, K. Nishio, A. Aiba, S. Kobayashi, T. Nakajima, T. Hitosugi and T. Mizoguchi,
+     Hypothesis-driven autonomous materials synthesis with multimodal LLM agents (2026),
+     2609.18598.
+
+
+
+
+                                               12
+

@@ -1,0 +1,1198 @@
+                                                           Kernel Forge: An Agent Harness for LLM-based
+                                                           Generation and Optimization of CUDA Kernels
+                                                                       Joshua Brodsky∗                                    Dhravid Kumar∗
+                                                                     University of Michigan                             University of Michigan
+                                                                              USA                                                USA
+                                                                      joshbrod@umich.edu                                 dhravid@umich.edu
+
+                                                                     Savini Kashmira                             Jayanaka Danatanarayana
+                                                                   University of Michigan                              University of Michigan
+                                                                            USA                                                 USA
+                                                                    savinik@umich.edu                                  jayanaka@umich.edu
+
+                                                               Jason Mars                      Krisztian Flautner                      Lingjia Tang
+                                                        University of Michigan                University of Michigan               University of Michigan
+                                                                 USA                                   USA                                  USA
+                                                         profmars@umich.edu                   manowar@umich.edu                     lingjia@umich.edu
+arXiv:2607.24762v1 [cs.AI] 2 Jun 2026
+
+
+
+
+                                        Abstract                                                           runtime performance is important for reducing latency and
+                                            Machine learning models are increasingly embedded in           computational cost. Most of a model’s runtime is spent in a
+                                        everyday software, and most of their runtime is spent in a         small set of compute kernels, such as matrix multiplication,
+                                        small set of compute kernels such as matrix multiplication,        convolution, and normalization [2, 3]. Optimizing these
+                                        convolution, and normalization. Optimizing these kernels           kernels is therefore one of the most direct ways to make
+                                        is one of the most direct ways to reduce latency and cost,         ML systems faster and more efficient. Traditionally, this
+                                        but it has traditionally required expert engineers to hand-        optimization has relied on expert engineers writing and
+                                        write low-level GPU code. Agentic systems built on large           tuning low-level GPU code by hand [4]. Although this
+                                        language models (LLMs) can now generate and optimize               approach can produce highly efficient implementations [5],
+                                        kernels with far less human effort, yet existing tools are         it is slow, expensive, and requires substantial expertise.
+                                        largely evaluated on randomly generated tensors and isolated            Agentic AI systems offer a new way to approach kernel
+                                        kernels, emit standalone CUDA code that developers must            optimization. Built on large language models (LLMs), these
+                                        manually reintegrate, mostly target only LLM PyTorch models,       systems can generate, revise, and evaluate candidate kernels
+                                        and offer limited support for inspecting and debugging results.    with less direct human involvement than traditional manual
+                                        We present Kernel Forge, an open-source, end-to-end agentic        tuning. Recent systems [6, 7] show that this approach
+                                        harness that accepts any unmodified PyTorch model in place.        can produce substantial performance improvements for
+                                        Kernel Forge supports vision, diffusion, and LLM workloads,        individual kernels. However, a kernel that performs well in
+                                        uses Monte Carlo Tree Search (MCTS) to explore multiple            isolation may not provide the same benefit when inserted
+                                        optimization paths rather than a single linear refinement          into a deployed ML model. Many benchmarks evaluate
+                                        chain, and ships with a graphical user interface for monitoring    correctness and latency using randomly generated tensors
+                                        progress, inspecting candidate kernels, and debugging failures.    and isolated kernel invocations, rather than full model exe-
+                                        We evaluate Kernel Forge on four PyTorch models spanning           cutions [8–13]. By contrast, in real workloads, kernels run
+                                        vision, diffusion, and LLM workloads on an NVIDIA DGX              under model-specific conditions, including tensor shapes,
+                                        Spark with GB10 GPU. With only 50 optimization iterations          activation distributions, neighboring operators, and memory
+                                        per kernel, it optimizes 14 kernels to outperform PyTorch eager    behavior that may be absent from isolated-kernel bench-
+                                        mode, reaching 1.52× on adaptive_avgpool2d in ResNet-              marks. Hence, there is a need for tooling that bridges the gap
+                                        50, 1.70× on group_norm in Stable Diffusion 3.5 Medium,            between optimizing kernels in isolation and evaluating their
+                                        2.83× on softmax in Gemma 4 E2B, and 1.54× on softmax              behavior within real model executions on real workloads.
+                                        in Qwen 3.5 35B-A3B. The code is available at: Kernel Forge             Promising tools, including some open-source systems,
+                                                                                                           have begun to address this problem [6, 8, 14–18]. However,
+                                        1. Introduction                                                    they still leave several challenges unresolved for applying
+                                           Machine learning (ML) models are increasingly used in           kernel optimization to real PyTorch models.
+                                        everyday software systems [1]. As a result, improving their             First, existing tools do not make model-level optimiza-
+                                                                                                           tion easy for developers without low-level CUDA expertise.
+                                          ∗. Equal contribution.                                           Applying kernel optimization to real PyTorch workloads
+requires more than generating a fast standalone kernel:                 We evaluate Kernel Forge on four PyTorch models
+the optimized code must be inserted into the model and              representing vision, diffusion, and LLM workloads: ResNet-
+validated for correctness. Many current tools instead leave         50 [21], Stable Diffusion 3.5 Medium [22], Gemma 4 E2B [23],
+this integration step to the developer [15–17]. Second, some        and Qwen 3.5 35B-A3B [24]. All experiments run on an
+tools focus primarily on LLM workloads or benchmark                 NVIDIA DGX Spark with GB10 GPU [25]. With only 50
+kernels, while real PyTorch applications include diffusion,         optimization iterations per kernel, Kernel Forge produces
+vision, and audio models that use the same operators with           kernels that outperform PyTorch eager mode across all
+different shapes, layouts, and arguments [8, 14, 16]. Because       four models. It reaches 1.52× eager-mode performance for
+kernel performance depends on these model-specific details,         adaptive_avgpool2d in ResNet-50, 1.70× for group_norm
+optimizations tuned for one workload may not transfer to            in Stable Diffusion 3.5 Medium, 2.83× for softmax in
+others. Third, existing tools may not explore alternative           Gemma 4 E2B, and 1.54× for softmax in Qwen 3.5 35B-A3B.
+optimization paths effectively. Linear refinement can make          These results show that LLM-driven kernel optimization can
+results depend heavily on early design choices [15, 16],            be applied not only to isolated benchmarks, but also to oper-
+while beam-style search can prune paths that appear less            ators captured from full PyTorch models and representative
+promising early, leading to suboptimal solutions in heuristic       workloads.
+search [19]. This is challenging because useful optimization            In this paper, we make the following contributions:
+paths may pass through temporarily slower intermediate
+candidates. Finally, many systems are exposed mainly                   1)   We present Kernel Forge, an open-source, end-
+as research prototypes, scripts, or benchmark workflows                     to-end tool that optimizes any real PyTorch model
+rather than integrated graphical tools. This makes kernel                   executions by capturing executed operators, gener-
+inspection, progress tracking, candidate comparison, failure                ating specialized CUDA kernels, exploring multiple
+diagnosis, and application to different PyTorch models more                 optimization paths, and integrating optimized ker-
+manual [15–18]. Together, these limitations motivate an                     nels back into the model execution path.
+open-source, end-to-end system for applying, inspecting,               2)   We provide a GUI and CLI for monitoring opti-
+and evaluating kernel optimizations within real PyTorch                     mization progress, inspecting generated kernels,
+workloads.                                                                  debugging failures, and selecting among different
+    To address these limitations, we introduce Kernel                       model providers.
+Forge, an open-source agentic AI harness for optimizing                3)   We evaluate Kernel Forge on four PyTorch models
+real PyTorch workloads beyond LLMs. Kernel Forge ac-                        representing vision, diffusion, and LLM workloads,
+cepts any standard PyTorch model, along with user-provided                  showing up to 2.83× eager-mode performance
+example inputs, without requiring users to modify the                       on selected operators with only 50 optimization
+model code. Unlike tools that output optimized kernels                      iterations per kernel.
+as standalone code, Kernel Forge validates generated                   4)   We release Kernel Forge as an open-source tool
+kernels against PyTorch eager outputs and automatically                     to support reproducible research and practical
+integrates them back into the PyTorch model execution                       adoption of agentic kernel optimization for PyTorch
+path. It supports diverse PyTorch workloads, including                      workloads.
+language, diffusion, vision, and audio models, rather than
+being limited to a single workload family. To explore
+optimization paths more flexibly than linear refinement             2. Background
+or beam-style search, Kernel Forge uses Monte Carlo Tree            2.1. PyTorch Operator Capture for Kernel Opti-
+Search (MCTS) [20], allowing it to revisit candidates that
+may not show immediate gains. As shown in Figure 1, to
+                                                                    mization
+improve observability and usability, Kernel Forge provides              PyTorch models are written using high-level operators
+both a graphical user interface (GUI) and a command-                such as matrix multiplication, convolution, normalization,
+line interface (CLI) for interacting with the optimization          and softmax [26]. During inference, these operators call
+process. Users can easily monitor optimization progress,            lower-level GPU kernels that perform the actual compu-
+inspect candidate kernels, debug failures, and select among         tation. The efficiency of each kernel then depends on the
+different model providers to balance cost, performance, and         tensors and arguments passed to the operator at runtime,
+deployment needs.                                                   including shapes, layouts, and data types.
+    Kernel Forge works by running the model on the                      A standalone benchmark may test a kernel using ran-
+provided example inputs and capturing the PyTorch op-               domly generated tensors or a small set of fixed shapes [8].
+erators that execute during inference. It then attaches to          In contrast, a real PyTorch model may invoke the same
+high-level operators such as conv2d, matmul, group_norm,            operator with different shapes, layouts, arguments, and
+and softmax, and uses an agentic loop to propose, generate,         surrounding memory behavior. Therefore, it is useful to
+validate, and profile specialized hardware-aware CUDA               observe which operators execute in the model and optimize
+kernels. Generated kernels are numerically validated against        kernels using the inputs observed during inference. Once the
+PyTorch eager outputs on the captured workload and                  relevant operators and inputs are known, the optimizer can
+execute transparently within eager-mode model execution.            generate specialized kernels for those cases. The generated
+
+
+                                                                2
+ 1                                       2                                                                                     5
+
+
+
+
+                                         3
+
+
+
+
+                                         4
+
+
+
+
+Figure 1: Kernel Forge graphical interface. The numbered screenshots show the main workflow: (1) the project launcher
+lists saved optimization projects; (2) project creation lets users load models and weights directly from Hugging Face,
+configure the target backend, and provide validation inputs without modifying model code; (3) the operator workbench
+shows captured kernels, their runtime prominence, and their optimization status so users can choose what to optimize;
+(4) the results view summarizes per-operator timing, speedup, cost, and backend or fallback status; and (5) the kernel
+workbench exposes generated CUDA revisions, agent reasoning, optimization decisions, and the MCTS revision tree for
+each optimization run.
+
+
+kernels can then be validated against PyTorch eager outputs               A key challenge is deciding which candidates to keep
+on the captured workload and used within the model                    exploring. Existing tools often use linear refinement, which
+execution path.                                                       improves one candidate through a sequence of edits [15,
+                                                                      16], or beam-style search, which keeps several candidates
+2.2. GPU Kernel Optimization                                          but may prioritize immediate performance gains [6]. In
+     GPU kernels implement the low-level computations                 kernel optimization, this can be limiting: a candidate that
+behind PyTorch operators. For NVIDIA GPUs, these kernels              is slower in an early iteration may become useful after
+are commonly written in CUDA, which gives developers                  later changes, while a candidate that is fast on one test
+control over thread organization, memory access, synchro-             case may not generalize to the model workload. Monte
+nization, and data movement [27]. Optimizing a kernel often           Carlo Tree Search (MCTS) is useful in this setting because
+requires hardware-aware choices such as tiling, memory                it can explore multiple optimization paths while using
+coalescing, shared-memory reuse, operator fusion, and                 correctness and performance feedback to focus search on
+reducing synchronization or launch overhead [28].                     promising directions [20]. Practical kernel optimization
+     These choices can substantially affect performance, but          therefore requires code generation, correctness checking,
+they are difficult to make by hand. A developer must pre-             profiling, and tools for inspecting the optimization process.
+serve the behavior of the original operator while reasoning
+about GPU hardware details and workload-specific inputs.              3. Kernel Forge System Design
+Existing libraries, compilers, and domain-specific languages
+(DSL) such as TVM and Triton help generate efficient                      Kernel Forge is an end-to-end harness for optimizing
+implementations [4, 29–31], but specialized kernels can               PyTorch operators that execute during real model inference.
+still be useful when a model invokes an operator with                 Given a PyTorch model, its weights, and example inputs,
+particular shapes, arguments, or memory behavior [5].                 Kernel Forge captures supported operator calls, groups
+                                                                      them into workload-specific variants, and optimizes selected
+2.3. Agentic Kernel Generation                                        variants with generated CUDA kernels. Each candidate is
+    Recent systems use LLMs to generate and improve GPU               validated and benchmarked against PyTorch eager execution,
+kernels through an iterative feedback loop [6, 7]. In a typical       then refined through a persistent MCTS search. The final
+loop, the system generates a candidate kernel, compiles and           output is a guarded package that dispatches generated
+runs it, checks its output against a reference implementation,        CUDA only when the captured measurements show it is
+measures performance, and uses the result to guide later              valid and faster; otherwise, execution falls back to the
+attempts. This makes it possible to improve kernels over              original PyTorch eager path.
+multiple iterations rather than relying on a single generated             Figure 2 shows the two main stages of the system.
+implementation.                                                       § 3.1 describes how the model ingestion pipeline turns a
+
+
+                                                                  3
+        Model Ingestion Pipeline
+
+                                                                                                                                                                                                                           Operator Cards
+
+                          Model                  Ingest                                                               0
+                                                PyTorch                                                                                                                                                                      Identity: t or c h. nn. l i near
+
+                                                                                                                          conv2d                    linear      relu      ...          ...                                   workload_profile:
+                                                 Model
+                     Wei ght s                                                                                                                                                                                                     total_calls: 47, 392
+                                                                                                                                                                                                                                   eager_time_ms: 1. 004
+                                                                                                                                                                                                                                   runtime_pct: 53. 40%
+                                                                                                           conv2d                  linear                    relu         ...          ...                                   variant_manifest:
+                                                                                                                                                                                                                                   unique_variants: 29
+                                                Sample
+                                                                                                     variantvariant
+                                                                                                             1    variant
+                                                                                                                    2     v3ariant variant
+                                                                                                                                   1       v2ariantvariant
+                                                                                                                                                    1    variant
+                                                                                                                                                           2   variant
+                                                                                                                                                                 3     4
+                                                                                                                                                                                       ...                                         variants: [ . . . ]
+                                                 Input                                                                                                                                                                       in_out_capture:
+                       Sampl e                    Set                                                                                                                                                                              entries:    [...]
+                      Wor kl oad
+
+
+
+
+        Kernel Optimization Pipeline (The Forge)
+
+
+
+
+              User Selected
+                                                                                                    Run with                                                        Add to Tree                                                    opt_0
+              Operator Card
+                                                                     nvcc                           Op_Card
+                                                                                                                          Outputs
+                                                                                                                                      Yes                                                                         Insert
+                                                                   compiler                                               Correct?
+
+
+
+
+                                                                                                                                                              Profile
+                                                                                                                                                              Model
+                                                                                                     Inputs                                                                                                        node
+                                                                                                                                                                    Benchmark                                              opt_1              opt_2
+           Hardware and Runtime                                    Compilation
+
+
+
+
+                                                                                                                                        Model Profiler
+             Configuration Info                                      Failed
+                                                                                                 Kernel Crashed
+                                          LLM
+                                                                                                        /              Numerically                                  Propagate best                                                 opt_4            opt_3
+                                                   CUDA Kernel                                    Launch Error
+                                                                                                                        Incorrect                                   Subtree Latency
+                                        Repair
+
+
+
+
+                                                                                                                                                              Operators
+          Parent Kernel + Lineage
+
+
+
+
+                                                                                                                                                               Capture
+                                                                                               r epai r pr ompt
+                                                                                                                                                                Select Next Parent + Lineage
+                                                                                                                                                                      (MCTS Heuristic)
+                                    Next Optimization | op_(n+1)
+
+
+
+
+                                                                                                                                                                                Kernel Validator + Benchmarking
+Figure 2: Kernel Forge system overview. The model ingestion pipeline captures workload-specific PyTorch operator
+                                                                      Kernel Generator Agent
+
+
+
+
+variants as operator cards, and the Forge uses those cards to generate, validate, benchmark, and iteratively optimize CUDA
+
+
+
+
+                                                                                                                                                                                                                                                                MCTS Controller
+candidates with an MCTS controller.
+
+
+real PyTorch workload into operator cards. Sections 3.2–                                                   Figure 2. A variant is a concrete operator case, not just a
+3.4 describe how the Forge turns a selected operator card                                                  public operator name. Two calls to the same operator may
+into generated CUDA candidates and iteratively improves                                                    form different variants if they differ in shape, dtype, layout,
+them through validation, benchmarking, repair, and search.                                                 arguments, backend behavior, or replacement requirements.
+§ 3.5 describes how optimized candidates are exported with                                                 Variants become the units passed to the optimization
+guarded dispatch and audit labels.                                                                         pipeline.
+                                                                                                               The output of ingestion is a set of operator cards, shown
+3.1. Model Ingestion Pipeline                                                                              on the right side of the ingestion pipeline in Figure 2.
+    As shown in Figure 2, Kernel Forge begins with a                                                       Each card summarizes a captured operator family, its
+PyTorch model, its weights, and user-provided example                                                      call count, eager execution time, runtime share, variant
+inputs. The user does not need to rewrite the model                                                        manifest, and validation examples. These cards define the
+or manually identify which kernels to optimize. Instead,                                                   concrete optimization targets while preserving the PyTorch
+Kernel Forge executes the original model on the provided                                                   eager execution as the reference for later correctness and
+inputs and records the PyTorch operators that run during                                                   performance comparisons.
+inference.
+    The model profiler records supported operators such as                                                 3.2. Kernel Generator Agent
+conv2d, linear, relu, normalization, pooling, and softmax.
+For each operator call, it captures the information needed                                                     As shown in the Forge portion of Figure 2, the kernel
+to replay and validate that call, including tensor shapes,                                                 generator agent consumes an operator card from the model
+dtypes, strides, layouts, scalar and optional arguments,                                                   ingestion pipeline and produces a CUDA candidate for the
+device placement, output metadata, and example inputs and                                                  selected variant. The operator card defines the concrete
+outputs. This allows later stages to optimize the operator                                                 target for generation: tensor metadata, argument values,
+behavior that actually appears in the workload, rather than                                                output metadata, and the launch interface used for valida-
+a synthetic standalone kernel.                                                                             tion and benchmarking. The generator also receives the
+    Kernel Forge then groups captured calls into runtime-                                                  hardware and runtime configuration so that candidates can
+compatible variants, as illustrated by the variant boxes in                                                be specialized to the target GPU and execution environment.
+
+
+                                                                                                     4
+    For the first candidate, the generator prompts an LLM                The controller updates each node with its measured
+to produce CUDA source and a launch wrapper for the                  latency and propagates the best latency observed in the
+selected variant. This candidate becomes the first node              node’s subtree through the ancestor chain. The tree retains
+in the optimization sequence. In later rounds, the search            both faster and slower valid candidates because a slower
+controller selects a previously validated parent kernel from         candidate may still provide a useful starting point for later
+the MCTS tree and passes its source and lineage back to the          revisions. The updated tree is then used to select the next
+generator. The generator then proposes a revised candidate           parent kernel and lineage sent back to the generator.
+intended to reduce measured latency while preserving the                 Selection combines progressive widening with a mini-
+behavior captured by the operator card.                              mization version of Upper Confidence bounds applied to
+    The generation prompt asks the LLM to produce custom             Trees (UCT) [20]. For a node x with Nx visits, the controller
+CUDA code rather than delegating the computation to                  may generate another child while
+PyTorch, ATen, cuDNN, cuBLAS, or other framework and                                                  j      k
+library implementations. Kernel Forge does not assume                                 |children(x)| ≤ Nxα(R) ,                 (1)
+that the model always follows this instruction: later val-           where R is the root visit count. We anneal α(R) from
+idation and auditing stages label each candidate so that             0.5 to 0.3 over the first 1000 root visits, allowing broader
+generated CUDA, backend-wrapper, and fallback paths can              branching early in search and more reuse of existing
+be distinguished in the final results.                               branches later.
+                                                                         When a node is not expanded, the controller descends
+3.3. Kernel Validator                                                to the child with the lowest score:
+                                                                                                         s
+     As shown in the Forge portion of Figure 2, each CUDA
+                                                                                                            log Np
+candidate produced by the generator must pass validation                           score(c | p) = Lc − C            ,          (2)
+before it can enter the MCTS tree. Kernel Forge first                                                         Nc
+compiles the generated source with nvcc. If compilation              where Lc is the child’s best-subtree latency when available
+fails, the compiler error is returned to the generator through       and otherwise its own measured latency, Np and Nc are
+a bounded repair loop, and the repaired candidate is                 the parent and child visit counts, and C = 1.0 in our
+compiled again.                                                      configuration. This objective minimizes measured latency
+     After compilation, Kernel Forge launches the candidate          for the selected captured variant while still encouraging
+using the inputs stored in the operator card. Runtime                exploration of less-visited branches.
+failures, such as launch errors, crashes, or illegal memory
+accesses, are also sent to the repair loop with the corre-           3.5. Packaging, Guarded Dispatch, and Audit
+sponding failure information. Candidates that compile and            Labels
+launch successfully are then checked against the PyTorch
+                                                                         After optimization by the controller in § 3.4, Kernel
+eager outputs captured during model ingestion, using the
+                                                                     Forge can export selected candidates into .cast pack-
+numerical tolerance configured for the operator and dtype.
+                                                                     ages. Each package contains the generated source, launch
+     Validation is a workload-specific filter rather than a
+                                                                     metadata, validation status, timing information, workload-
+proof of correctness for all possible inputs. A passing
+                                                                     specific operator metadata, and audit labels needed for
+candidate matches the captured PyTorch outputs for the
+                                                                     guarded runtime replacement.
+observed workload, but may not be correct outside those
+                                                                         The export policy is guarded: a candidate is used only
+cases. The validator therefore decides only whether a
+                                                                     when it is available, compatible with the captured call,
+candidate is admissible to the search tree. Performance
+                                                                     numerically valid on the recorded workload examples, and
+ranking and export decisions are handled later by the MCTS
+                                                                     faster than the measured PyTorch eager latency for the same
+controller and guarded packaging policy.
+                                                                     variant. Otherwise, the package falls back to the original
+                                                                     PyTorch eager path. This allows Kernel Forge to substitute
+3.4. MCTS Controller                                                 generated CUDA only where the captured evidence supports
+    As shown in the Forge portion of Figure 2, validated             a benefit, while preserving strong framework or vendor-
+CUDA candidates are passed to the MCTS controller for                backed implementations when PyTorch eager remains faster
+benchmarking and tree updates. The controller maintains              or more reliable.
+a persistent revision tree for each captured variant. Each               Kernel Forge also records whether each selected path
+node represents a candidate kernel and stores its source,            is custom generated CUDA, a wrapper or backend path, or
+parent and child links, visit count, optimization notes, audit       a fallback to PyTorch eager. This audit trail separates three
+status, and measured latency when available.                         outcomes that are easy to conflate: whether the package
+    After a candidate passes validation, Kernel Forge                improves the captured operator-region result, whether the
+benchmarks it against the corresponding PyTorch eager path           selected path uses generated CUDA, and whether fallback
+for the same variant and captured inputs. The benchmark              was needed to preserve the eager baseline. Wrapper or
+records candidate latency, eager latency, source type, and           backend paths are included in operator-region accounting
+status labels. These measurements are local to the captured          because they affect the exported package, but they are
+variant; full-model effects are evaluated separately.                excluded from generated-CUDA-win claims.
+
+
+                                                                 5
+       TABLE 1: Workloads, capture sources, and timing policy used in the evaluation. Captured calls are
+                               operator-region calls used for trace weighting.
+
+Workload           Model / checkpoint                       Execution and capture source                       Timing policy                           Captured calls
+ResNet-50          TorchVision ResNet-50 V1.5 with         ImageNetV2 matched-frequency images [33]            224×224 preprocessing; 20 warmup                 2,800
+                   IMAGENET1K_V2 weights [21, 32], 16-bit for workload context; operator-region                batches and 100 timed batches for
+                   floating point (fp16) CUDA.             evaluation includes captured convolution,           reported batch contexts.
+                                                           normalization, residual-add, activation, pooling,
+                                                           flatten, and linear operators.
+SD3.5 Medium       Stability AI Stable Diffusion 3.5       T2I-CompBench text-to-image prompts [35] for        Batch size 1, 1024×1024, 28 denoising           75,544
+                   Medium [22] in Diffusers [34], bfloat16 workload context; operator-region evaluation        steps, guidance 3.5, max sequence
+                   (bf16) CUDA.                            includes captured linear, attention,                length 256; 20 warmup and 100 timed
+                                                           normalization, activation, convolution,             prompt generations.
+                                                           embedding, elementwise-add, softmax, padding,
+                                                           and interpolation operators.
+Gemma 4 E2B        google/gemma-4-E2B-it [23], bf16,       Fixed 100-prompt language-model set: 60             Batch size 1, greedy decoding,                   3,840
+                   CUDA/offload, eager attention.          prompts from MT-Bench [36], 20 prompts from         key-value (KV) cache enabled, 128
+                                                           the ShareGPT Prompts Annotated dataset [37],        new-token limit; 20 warmup and 100
+                                                           and 20 prompts from the LongBench                   timed generations.
+                                                           multi_news subset [38].
+Qwen 3.5 35B-A3B   Qwen/Qwen3.5-35B-A3B [24], bf16,        Fixed 100-prompt language-model set: 60             Batch size 1, greedy decoding,                    912
+                   CUDA/offload, eager attention.          prompts from MT-Bench [36], 20 prompts from         key-value (KV) cache enabled, 128
+                                                           the ShareGPT Prompts Annotated dataset [37],        new-token limit; 20 warmup and 100
+                                                           and 20 prompts from the LongBench                   timed generations.
+                                                           multi_news subset [38].
+
+
+
+    The resulting package does not uniformly replace Py-                           captured from real PyTorch model executions. Unlike iso-
+Torch eager execution. Instead, guarded dispatch makes a                           lated kernel benchmarks, this setting compares generated
+replacement decision at the captured-variant level. If the                         kernels against the actual PyTorch eager paths used by
+generated CUDA candidate is valid, compatible with the                             the workload, including mature framework and vendor-
+observed call pattern, and faster than the measured PyTorch                        backed implementations. Our evaluation focuses on three
+eager path, the package dispatches the generated kernel.                           questions: (i) whether Kernel Forge can generate valid
+Otherwise, it preserves the original PyTorch implementa-                           kernels that outperform the PyTorch eager path for selected
+tion.                                                                              captured operators, (ii) where these wins occur relative to
+    This behavior is important because real PyTorch work-                          each operator’s runtime contribution, and (iii) how search
+loads contain a mix of operators. Some operators expose                            cost changes across optimization budgets.
+opportunities for specialized generated CUDA, while others                             The evaluation uses four PyTorch workloads covering
+already dispatch to highly optimized framework or vendor-                          vision, diffusion, and LLM inference: ResNet-50 for vision,
+backed implementations. Guarded dispatch allows Kernel                             Stable Diffusion 3.5 Medium for diffusion, and Gemma 4 E2B
+Forge to apply generated kernels only where the captured                           and Qwen 3.5 35B-A3B for LLM inference. All experiments
+evidence supports a benefit, while avoiding regressions                            run on an NVIDIA DGX Spark. The evaluation stack uses
+where PyTorch eager remains the stronger choice.                                   PyTorch 2.10.0+cu130, CUDA 13.0 with nvcc 13.0 V13.0.88,
+    Together, the ingestion pipeline, generator, validator,                        NVIDIA driver 580.126.09, cuDNN 9.15.1, and an NVIDIA
+MCTS controller, and guarded package form an end-to-end                            GB10 GPU reporting compute capability 12.1 (sm_121).
+workflow for safely applying agentic kernel optimization                           Table 1 summarizes the model checkpoints, workload
+to real PyTorch model executions. We next evaluate how                             inputs, timing policy, and captured operator-region size
+this workflow performs across representative PyTorch                               for each workload. All CUDA generation and optimization
+workloads.                                                                         prompts issued by the agent use Anthropic Claude Opus
+    Figure 1 shows the graphical interface exposed around                          4.7; validation, benchmarking, guarded fallback, and cost
+this workflow. The interface supports project creation, ker-                       accounting are performed by Kernel Forge ’s local harness.
+nel inspection, tree-based optimization monitoring, queue                              For each workload, Kernel Forge first runs the
+tracking, LLM usage accounting, and per-operator result                            unmodified PyTorch model on representative inputs and
+inspection. These views are not part of the measured                               records the captured PyTorch operators that execute during
+runtime path; they provide the observability needed to                             inference. Each captured variant corresponds to a concrete
+apply and debug the optimization workflow on real PyTorch                          operator invocation pattern observed in the workload, not
+projects.                                                                          merely an operator family. A variant includes the operator
+                                                                                   name, tensor shapes, dtypes, layouts, non-tensor arguments,
+4. Evaluation                                                                      reference outputs, call count, and measured PyTorch eager
+                                                                                   latency. We use the observed call counts and eager timings
+4.1. Evaluation Methodology                                                        to compute each variant’s runtime percentage within the
+   We evaluate Kernel Forge to understand how agentic                              captured operator region. This weighting is important
+kernel optimization behaves when applied to operators                              because a large speedup on a rarely executed operator
+
+
+                                                                               6
+has less deployment impact than a smaller improvement                                                              Open-source / native PyTorch path                    Fallback cap for proprietary ops
+                                                                                                                   Proprietary / vendor-backed PyTorch path             PyTorch eager baseline
+
+
+
+
+                                                                   Opt50 speedup vs PyTorch eager (×)
+on an operator that dominates runtime.                                                                  1.8
+                                                                                                                   Fallback cap for open-source ops
+    The reported results are operator-region measurements.                                              1.6                                                                                           1.515×
+
+By focusing on the captured operator region, we isolate                                                 1.4                                     1.257×                   1.212×
+                                                                                                        1.2
+the part of execution where Kernel Forge can make a                                                                0.999×        0.992×                   1.004×                      0.903×                      0.890×
+                                                                                                        1.0
+replacement decision while still weighting results by the
+                                                                                                        0.8
+operator mix observed in real model executions.
+
+
+
+
+                                                                                                                                                                                                     l2d
+                                                                                                               d*
+
+
+
+                                                                                                                                 rm
+
+
+
+                                                                                                                                                dd
+
+
+
+
+                                                                                                                                                                        l2d
+
+
+
+
+                                                                                                                                                                                                                    n*
+                                                                                                                                                             u
+
+
+
+
+                                                                                                                                                                                        r
+                                                                                                                                                                                     ea
+                                                                                                                                                         rel
+                                                                                                                 2
+
+
+
+
+                                                                                                                                                                                                                tte
+                                                                                                                                              _ia
+                                                                                                                               _no
+
+
+
+
+                                                                                                                                                                                                    oo
+                                                                                                                                                                    oo
+
+
+
+                                                                                                                                                                                    lin
+                                                                                                              nv
+
+
+
+
+                                                                                                                                                                                                               fla
+                                                                                                                                           sor
+
+
+
+
+                                                                                                                                                                                                g_p
+                                                                                                                                                                   x_p
+                                                                                                              co
+
+
+
+                                                                                                                            tch
+
+
+
+                                                                                                                                          ten
+
+
+
+
+                                                                                                                                                                   ma
+
+
+
+
+                                                                                                                                                                                               _av
+                                                                                                                            ba
+
+
+
+
+                                                                                                                                                                                                e
+                                                                                                                                                                                            tiv
+4.2. Baselines, Reporting Policy, and Cost Ac-
+
+
+
+
+                                                                                                                                                                                          ap
+                                                                                                                                                                                          ad
+counting
+                                                                      Figure 3: ResNet-50 opt50 operator-level results. Bars report
+    The baseline for every captured operator variant is               generated-candidate speedup relative to PyTorch eager;
+the PyTorch eager implementation observed in the origi-               translucent caps show guarded fallback to 1.0×. Asterisks
+nal workload. Generated kernels are therefore compared                mark wrapper/backend operators excluded from generated-
+against the actual PyTorch path used for the same input               CUDA-win claims.
+shape, dtype, layout, and argument configuration, including
+framework or vendor-backed implementations such as                  source/native PyTorch paths than on proprietary/vendor-
+cuDNN, cuBLAS, attention kernels, and ATen. This makes              backed PyTorch paths. Among the displayed opt50 operators,
+the comparison deployment-relevant, but also means that             13 of 24 open-source/native operators are faster than
+generated CUDA must often compete against mature library            PyTorch eager, compared with 1 of 9 proprietary/vendor-
+paths.                                                              backed operators. This distinction is important because the
+    We use the guarded export policy described in § 3.5             highest-runtime-percentage operators are often backed by
+when interpreting replacement outcomes and fallback be-             mature framework or vendor implementations. Generated
+havior. In the figures, bars below 1.0× show generated              CUDA candidates are therefore compared against the actual
+candidates that are slower than eager, while translucent            PyTorch eager paths used by the workload, not against
+caps show the performance recovered by fallback. The caps           weak reference kernels.
+are not additional generated-kernel speedup; they visualize             Each bar gives the generated candidate speedup relative
+the effect of the guard. We also use the audit labels from          to the corresponding PyTorch eager operator measurement.
+§ 3.5 to distinguish custom generated CUDA from wrapper             The dashed line marks the 1.0× PyTorch eager baseline. Bars
+or backend paths when reporting generated-CUDA wins.                below 1.0× are generated candidates that are slower than
+    We report five search arms. We use opt0 to denote               PyTorch eager; translucent caps indicate the performance
+the initial generated candidate and opt_i to denote the             recovered by guarded fallback and are not additional
+candidates which have undergone i optimization iterations.          generated-kernel speedup.
+The opt5, opt10, opt20, and opt50 arms are budgeted audit               In ResNet-50, the generated candidates that exceed
+points after 5, 10, 20, and 50 optimization iterations for          PyTorch eager are concentrated in open-source/native
+a captured variant. These arms are not a guarantee of               operators. Tensor add, ReLU, max pooling, and adaptive
+monotonic improvement in aggregate operator-region per-             average pooling reach 1.257×, 1.004×, 1.212×, and 1.515×,
+formance. Additional search can discover better candidates,         respectively, with runtime percentages of 13.71%, 11.90%,
+but it can also spend budget on variants with little runtime        1.63%, and 0.12%. The proprietary/vendor-backed operators
+percentage or on operators whose PyTorch eager baselines            do not exceed PyTorch eager: conv2d reaches 0.999×, batch
+are already highly optimized.                                       normalization reaches 0.992×, and linear reaches 0.903×.
+    Cost accounting records the Opus 4.7 API spend asso-            Since conv2d alone accounts for 53.35% of captured operator-
+ciated with each arm. We convert input and output token             region time and is marked as a wrapper/backend operator
+usage to dollars using Anthropic’s published Claude Opus            rather than a generated-CUDA win, fallback is necessary
+4.7 API pricing at the time of measurement: $5 per million          to preserve the dominant PyTorch eager path while still
+input tokens and $25 per million output tokens [39]. We             using generated kernels for smaller native operators.
+report both incremental cost, which measures the additional             Stable Diffusion 3.5 Medium shows the same pattern
+spend incurred within a given arm, and cumulative cost,             more sharply. Several open-source/native operators improve
+which measures total spend accumulated through that arm.            over PyTorch eager at opt50: group normalization reaches
+Because the operator-region outcome is runtime-percentage-          1.699×, layer normalization reaches 1.049×, and SiLU
+weighted, cost is most meaningful when considered together          reaches 1.052×. However, these successful operators are not
+with runtime percentage and baseline strength. § 4.4 reports        the dominant runtime contributors: group normalization,
+this accounting across workloads and search budgets.                layer normalization, and SiLU together account for 10.48%
+                                                                    of captured operator-region time. The largest operators
+4.3. Per-Model Opt50 Operator Results                               remain below PyTorch eager: linear reaches 0.495× at
+   Figures 3–6 report the opt50 operator-level results for          53.40% runtime percentage, scaled-dot-product attention
+each workload. Across these operators, generated can-               reaches 0.021× at 27.12% runtime percentage, and conv2d
+didates exceed PyTorch eager more frequently on open-               reaches 0.299× at 2.55% runtime percentage. Linear and
+
+
+                                                               7
+                                                    Open-source / native PyTorch path                                     Fallback cap for proprietary ops
+Opt50 speedup vs PyTorch eager (×)
+
+
+                                                                                                                                                                                                                                 ResNet-50   Gemma4
+                                     2.0            Proprietary / vendor-backed PyTorch path                              PyTorch eager baseline                                                                                 SD3.5       Qwen3.5
+                                                    Fallback cap for open-source ops
+                                                                                           1.699×
+                                                                                                                                                 1.445×
+                                                                                                                                                                                                                            80
+                                     1.5                                                                                                                                              1.409×
+
+                                              0.495×        0.021×     1.049×     0.987×      0.299×                   1.052×       0.747×                   0.967×     1.009×
+                                     1.0
+
+
+
+
+                                                                                                                                                                                                   Incremental cost (USD)
+                                     0.5                                                                                                                                                                                    60
+                                     0.0
+
+
+
+
+                                                                                                            rm
+                                                              n
+
+                                                                       rm
+
+
+
+
+                                                                                                                                   dd
+                                                r
+
+
+
+
+                                                                                  lu
+
+
+                                                                                             2d
+
+
+
+
+                                                                                                                                                 e
+
+
+                                                                                                                                                             ax
+
+
+                                                                                                                                                                       ing
+                                                                                                                      silu
+
+
+
+
+                                                                                                                                                                                      d
+                                             ea
+
+
+
+
+                                                                                                                                              lat
+                                                           tio
+
+
+
+
+                                                                                                                                                                                    pa
+                                                                                ge
+
+
+
+
+                                                                                                                                                           tm
+                                                                                                                                _ia
+                                                                                            nv
+
+                                                                                                         _no
+                                                                     no
+
+
+
+
+                                                                                                                                                                      dd
+                                            lin
+
+
+
+
+                                                                                                                                                o
+                                                       ten
+
+
+
+
+                                                                                           co
+
+
+
+
+                                                                                                                                            erp
+
+
+                                                                                                                                                        sof
+                                                                  er_
+
+
+
+
+                                                                                                                              sor
+
+
+
+
+                                                                                                                                                                   be
+                                                                                                    up
+                                                       t
+                                                    t_a
+
+
+
+
+                                                                                                                                                                                                                            40
+
+
+
+
+                                                                                                                                                                em
+                                                               lay
+
+
+
+
+                                                                                                                                           int
+                                                                                                                            ten
+                                                                                                   gro
+                                                  uc
+                                              rod
+                                              t_p
+                                           _do
+                              led
+                           sca
+
+
+
+
+                                                                                                                                                                                                                            20
+   Figure 4: Stable Diffusion 3.5 Medium opt50 operator-level
+   results. Bars report generated-candidate speedup relative
+   to PyTorch eager; translucent caps show guarded fallback                                                                                                                                                                 0
+                                                                                                                                                                                                                                  opt0        opt5          opt10         opt20   opt50
+   to 1.0×.                                                                                                                                                                                                                                            Optimization arm
+
+                                                    Open-source / native PyTorch path                                     Fallback cap for proprietary ops                                         Figure 7: Incremental LLM API cost by optimization arm.
+                                     3.5
+                                                    Proprietary / vendor-backed PyTorch path                              PyTorch eager baseline                                                   Bars report the additional Opus 4.7 API spend incurred
+                                                    Fallback cap for open-source ops
+Opt50 speedup vs PyTorch eager (×)
+
+
+
+
+                                     3.0                                                        2.827×                                                                                             within each arm for each workload; costs are not cumulative.
+                                     2.5
+                                     2.0
+                                     1.5                                                                                                                                                           1.544× and 1.292×, while embedding reaches 1.138×.
+                                                              0.246×                                                               0.766×                             0.905×                       These operators have small captured runtime percentages:
+                                     1.0
+                                     0.5                                                                                                                                                           softmax accounts for 0.19%, conv1d accounts for 0.40%,
+                                     0.0                                                                                                                                                           and embedding is approximately 0.002% of the captured
+                                                              r
+
+
+
+
+                                                                                              ax
+
+
+
+
+                                                                                                                                                                      ing
+                                                                                                                                  lu
+                                                            ea
+
+
+
+
+                                                                                                                                ge
+                                                                                              tm
+
+
+
+
+                                                                                                                                                                  dd
+                                                           lin
+
+
+
+
+                                                                                           sof
+
+
+
+
+                                                                                                                                                                                                   region. In contrast, grouped matrix multiplication accounts
+                                                                                                                                                                be
+                                                                                                                                                              em
+
+
+
+
+                                                                                                                                                                                                   for 93.62% of captured operator-region time and remains
+   Figure 5: Gemma 4 E2B opt50 operator-level results. Bars                                                                                                                                        at 0.616×. Linear also remains below PyTorch eager at
+   report generated-candidate speedup relative to PyTorch                                                                                                                                          0.363× and accounts for 4.98%. Guarded fallback therefore
+   eager; translucent caps show guarded fallback to 1.0×.                                                                                                                                          preserves the dominant PyTorch eager operators and admits
+                                                                                                                                                                                                   generated kernels only for operators where the generated
+                                                  Open-source / native PyTorch path                              Fallback cap for proprietary ops                                                  implementation is faster.
+                                                  Proprietary / vendor-backed PyTorch path                       PyTorch eager baseline
+Opt50 speedup vs PyTorch eager (×)
+
+
+
+
+                                     1.8          Fallback cap for open-source ops                                                                                                                     Overall, the per-model results support two conclu-
+                                     1.6                                                         1.544×
+
+                                     1.4                                                                         1.292×
+                                                                                                                                                                                                   sions. First, LLM-generated CUDA can produce substantial
+                                     1.2                                                                                                                                            1.138×         operator-level speedups on captured operators from real
+                                                  0.616×          0.363×         0.811×                                           0.628×            0.976×        0.977×
+                                     1.0
+                                     0.8
+                                                                                                                                                                                                   PyTorch workloads. Second, the operators most successfully
+                                     0.6                                                                                                                                                           optimized at opt50 often account for a small fraction of
+                                     0.4
+                                                                                                                                                                                                   captured runtime, while the highest-runtime-percentage
+                                                 m
+
+
+
+
+                                                                                                                                                                                 ing
+                                                                  r
+
+
+
+
+                                                                                                 ax
+                                                                                silu
+
+
+
+
+                                                                                                                 1d
+
+
+
+
+                                                                                                                                  d
+
+
+
+                                                                                                                                                   us
+
+
+
+                                                                                                                                                                  id
+                                                                  ea
+
+
+
+
+                                                                                                                                pa
+
+
+
+
+                                                                                                                                                                mo
+                                              _m
+
+
+
+
+                                                                                                                                                                                                   operators are frequently backed by mature framework
+                                                                                                                                                tpl
+                                                                                               tm
+
+
+
+                                                                                                              nv
+
+
+
+
+                                                                                                                                                                               dd
+                                                              lin
+                                             ed
+
+
+
+
+                                                                                                                                             sof
+                                                                                                            co
+
+
+
+
+                                                                                                                                                             sig
+                                                                                            sof
+
+
+
+
+                                                                                                                                                                               be
+                                          up
+
+
+
+
+                                                                                                                                                                            em
+                                       gro
+
+
+
+
+                                                                                                                                                                                                   or vendor implementations. This does not prove that
+   Figure 6: Qwen 3.5 35B-A3B opt50 operator-level results.                                                                                                                                        proprietary/vendor-backed operators are inherently impossi-
+   Bars report generated-candidate speedup relative to PyTorch                                                                                                                                     ble to optimize, but it is consistent with the expectation that
+   eager; translucent caps show guarded fallback to 1.0×.                                                                                                                                          heavily used library paths have stronger human-engineered
+                                                                                                                                                                                                   baselines. Kernel Forge addresses this deployment set-
+                                                                                                                                                                                                   ting through guarded selection: it uses generated kernels
+   scaled-dot-product attention together account for 80.52% of                                                                                                                                     where they improve measured operator latency and retains
+   the captured region, so guarded fallback prevents slower                                                                                                                                        PyTorch eager where they do not.
+   generated candidates from replacing the most consequential
+   PyTorch eager implementations.                                                                                                                                                                  4.4. Search Cost
+       Gemma 4 E2B is dominated by a single high-runtime-                                                                                                                                              Figures 7 and 8 report the recorded LLM API cost across
+   percentage operator family. Softmax reaches 2.827× at                                                                                                                                           all optimized captured operators. The incremental view
+   opt50, indicating that Kernel Forge can find large local                                                                                                                                        in Figure 7 shows where new spend is introduced, while
+   improvements for an open-source/native operator. However,                                                                                                                                       the cumulative view in Figure 8 shows the total spend
+   softmax accounts for only 5.93% of captured operator-region                                                                                                                                     accumulated by the time each search arm is reached. Across
+   time. Linear accounts for 90.13% of the captured region and                                                                                                                                     workloads, cost rises sharply at opt50 because this arm adds
+   remains at 0.246×. The guarded policy therefore preserves                                                                                                                                       many more candidate-generation and repair attempts than
+   PyTorch eager for linear while retaining the generated                                                                                                                                          the earlier budgets.
+   softmax improvement.                                                                                                                                                                                The cost increase is not uniformly matched by runtime-
+       Qwen 3.5 35B-A3B follows the same structure. Soft-                                                                                                                                          percentage-weighted benefit. In the opt50 operator results
+   max and conv1d improve over PyTorch eager, reaching                                                                                                                                             above, several of the largest local speedups occur on
+
+
+                                                                                                                                                                                               8
+                                ResNet-50    Gemma4
+                   140          SD3.5        Qwen3.5                                                                            $40
+
+
+
+
+                                                                                              Incremental recorded cost (USD)
+                   120
+                                                                                                                                $30
+                   100
+Total cost (USD)
+
+
+
+
+                                                                                                                                $20
+                   80
+
+                   60                                                                                                           $10
+
+                   40                                                                                                           $0
+                                                                                                                                             opt0        opt5       opt10               opt20             opt50
+                   20                                                                                                                                             Search arm
+                                                                                                                                                    ResNet-50   SD3.5          Gemma4           Qwen3.5
+                    0
+                         opt0               opt5            opt10         opt20   opt50
+                                                       Optimization arm                       Figure 9: Incremental LLM API cost by optimization arm
+                                                                                              for operators with at least 1% captured runtime percentage.
+Figure 8: Cumulative LLM API cost by optimization arm.                                        Bars report the additional Opus 4.7 API spend incurred
+Points report recorded Opus 4.7 API spend accumulated                                         within each arm after filtering to operators that account
+through each arm for each workload, so the opt50 point                                        for at least 1% of operator-region runtime; costs are not
+includes spend from opt0 through opt50.                                                       cumulative.
+
+                                                                                                                                $80
+                                                                                                                                $70
+
+                                                                                              Cumulative recorded cost (USD)
+operators that account for a small fraction of captured
+operator-region time. Conversely, the dominant operators                                                                        $60
+in each workload are often framework or vendor-backed                                                                           $50
+paths where generated candidates remain below PyTorch                                                                           $40
+eager. This means that spending more search budget can                                                                          $30
+improve individual variants without necessarily improving                                                                       $20
+the operators that determine the aggregate operator-region                                                                      $10
+outcome.                                                                                                                         $0
+                                                                                                                                      opt0            opt5          opt10                 opt20                   opt50
+     Figures 9 and 10 repeat the same accounting after                                                                                                            Search arm
+filtering to operators responsible for at least 1% of cap-                                                                                          ResNet-50   SD3.5          Gemma4           Qwen3.5
+tured operator-region runtime. This filtered view removes
+very low-runtime-percentage operators and focuses the                                         Figure 10: Cumulative LLM API cost by optimization arm
+cost analysis on variants that could plausibly affect the                                     for operators with at least 1% captured runtime percentage.
+aggregate result. The same pattern remains: later search                                      Points report recorded Opus 4.7 API spend accumulated
+arms, especially opt50, account for a large fraction of                                       through each arm after filtering to operators that account
+total spend. The main conclusion is not that larger search                                    for at least 1% of operator-region runtime.
+budgets are useless, but that fixed per-operator budgets are
+poorly aligned with deployment impact when high-runtime-
+percentage operators are already served by strong PyTorch                                     LLMs can produce correct and fast implementations for
+backends.                                                                                     curated CUDA, Triton, or multi-platform tasks [8, 9, 11, 12,
+     These results suggest that future versions of Kernel                                     17, 40]. These suites are important for measuring model
+Forge should allocate search budget according to runtime                                      capability, correctness filtering, performance evaluation,
+percentage and baseline strength rather than applying                                         and benchmark robustness. Kernel Forge is complementary:
+the same optimization depth to every captured variant.                                        rather than starting from isolated benchmark prompts,
+A runtime-percentage-aware policy could stop early on                                         it starts from traced model executions, groups concrete
+low-impact operators, spend more selectively on dominant                                      runtime variants, weights variants by observed runtime
+operators, and avoid continuing search when repeated                                          responsibility, and reports fallback behavior.
+candidates fail to approach the PyTorch eager baseline.                                           Second, DSL and workflow benchmarks such as Tri-
+                                                                                              tonBench and TritonGym focus on Triton generation and
+                                                                                              agentic tool use [10, 41]. These systems evaluate code-
+5. Related Work
+                                                                                              generation capability in a portable kernel language or
+    Prior work closest to Kernel Forge falls into four broad                                  standardized agent environment. Kernel Forge instead
+groups: task-level kernel-generation benchmarks, DSL and                                      targets CUDA candidates for captured PyTorch variants and
+workflow benchmarks, backend or production-integration                                        measures them against the actual PyTorch eager dispatch
+systems, and autonomous optimization agents. First, task-                                     path observed in the workload.
+level kernel and CUDA-code generation benchmarks such                                             Third, backend and production-oriented efforts such
+as KernelBench, KernelBench-X, robust-kbench, ComputeE-                                       as BackendBench and FlashInfer-Bench evaluate whether
+val, CUDABench, and MultiKernelBench evaluate whether                                         generated kernels can be integrated into framework back-
+
+
+                                                                                          9
+TABLE 2: Comparison of Kernel Forge with related LLM-based kernel optimization systems on the challenge. A
+check mark indicates that the system directly addresses the challenge, a triangle indicates partial support,
+           and a blank red cell indicates that the challenge is not a primary goal of the system.
+ Capability (addresses challenge from Section 1)                      Astra   GEAK   CudaForge    AutoComp     FlashInfer-Bench   Agentic CUDA   Kernel Agent   Kernel Forge
+                                                                       [16]    [7]      [15]          [6]             [14]             [17]          [18]
+ Uses LLM-based kernel generation and optimization                      ✓      ✓         ✓            ✓                ✓                ✓             ✓              ✓
+ Inserts generated kernels back into an execution path so the                  △        △                              ✓                △             △              ✓
+ optimized workload can run end-to-end without manual kernel
+ reintegration
+ Uses tensors, shapes, arguments, and values captured from real        △                                              △                △                             ✓
+ model executions rather than randomly generated or standalone
+ benchmark inputs
+ Supports workloads beyond LLM-only serving or isolated bench-                 △        △              ✓                               △              △              ✓
+ mark kernels
+ Provides a graphical interface to inspect kernels, track progress,                                    △                                              △              ✓
+ compare candidates, and debug failures
+
+
+
+
+ends or deployed in inference-serving paths [13, 14]. Kernel                                     and LLM workloads, Kernel Forge finds operator-level
+Forge shares the concern for integration, but emphasizes                                         improvements over PyTorch eager, reaching up to 2.83×
+auditability: the evaluation distinguishes generated CUDA                                        speedup on selected captured operators. At the same
+from wrapper or backend paths, records fallback decisions,                                       time, our results show why deployment-aware evaluation
+and reports whether mixed replacement policies remain                                            is important: the largest local speedups often occur on
+within the operator-region evidence boundary. This separa-                                       operators with small runtime contribution, while dominant
+tion is important because an exported package can improve                                        operators are frequently backed by mature framework
+a captured operator-region outcome while still relying on                                        or vendor implementations. These findings suggest that
+fallback or wrapper-like behavior for some operators.                                            agentic kernel optimization should be evaluated not only
+    Fourth, autonomous kernel-generation and optimization                                        by whether it can generate fast standalone kernels, but also
+systems such as Astra, CudaForge, AutoComp, GEAK,                                                by how those kernels behave when applied inside real model
+KernelAgent, and KernelFalcon study iterative search loops                                       executions with guarded replacement and workload-aware
+that use correctness tests, profiling, hardware feedback, spe-                                   measurement.
+cialized agent roles, or learned revision policies to produce
+optimized kernels or accelerator code [6, 7, 15, 16, 18, 42].                                    References
+Kernel Forge also includes a revision-tree controller, but this
+paper does not claim search-policy superiority. Its emphasis                                     [1]   V. Sze, Y. H. Chen, T. J. Yang, and J. S. Emer, “Efficient processing
+is on measurement and packaging: trace weighting, per-                                                 of deep neural networks: A tutorial and survey,” Proceedings of the
+                                                                                                       IEEE, vol. 105, no. 12, pp. 2295–2329, 2017.
+variant provenance, correctness filters, fallback accounting,
+and conservative interpretation of guarded trace-weighted                                        [2]   N. P. Jouppi et al., “In-datacenter performance analysis of a tensor
+                                                                                                       processing unit,” in Proceedings of the International Symposium on
+timing.                                                                                                Computer Architecture, 2017, pp. 1–12.
+    Kernel Forge also builds on compiler and runtime
+                                                                                                 [3]   H. Wang, X. Xiao, M. Yan, Z. Zhu, D. Han, D. Wang, W. Li, X. Ye,
+systems for deep learning. PyTorch provides optimized im-                                              C. Hu, H. Chen, and G. Sun, “A systematic characterization of LLM
+perative execution and dispatches many CUDA operations                                                 inference on GPUs,” arXiv preprint arXiv:2512.01644, 2025.
+through mature framework and vendor-backed paths such                                            [4]   P. Tillet, H. T. Kung, and D. Cox, “Triton: An intermediate language
+as ATen, cuBLAS, cuDNN, and other backend libraries [26].                                              and compiler for tiled neural network computations,” in ACM SIG-
+TVM, AutoTVM, Ansor, and Triton generate efficient tensor                                              PLAN International Workshop on Machine Learning and Programming
+programs through compiler IRs, schedules, templates, and                                               Languages, 2019.
+measured or learned cost models [4, 29–31]. FlashAttention                                       [5]   T. Dao, D. Y. Fu, S. Ermon, A. Rudra, and C. Re, “FlashAttention:
+and PyTorch SDPA illustrate why generated kernels must                                                 Fast and memory-efficient exact attention with IO-awareness,” in
+                                                                                                       Advances in Neural Information Processing Systems, 2022.
+compete with strong backend implementations rather than
+naive references [5, 43].                                                                        [6]   C. Hong, S. Bhatia, A. Cheung, and Y. S. Shao, “Autocomp: A
+                                                                                                       powerful and portable code optimizer for tensor accelerators,”
+                                                                                                       arXiv preprint arXiv:2505.18574, 2025. [Online]. Available: https:
+6. Conclusion                                                                                          //arxiv.org/abs/2505.18574
+
+    We presented Kernel Forge, an open-source agentic                                            [7]   J. Wang et al., “GEAK: Introducing Triton kernel AI agent and
+                                                                                                       evaluation benchmarks,” arXiv preprint arXiv:2507.23194, 2025.
+AI harness for applying LLM-based CUDA kernel opti-
+mization to real PyTorch model executions. Rather than                                           [8]   A. Ouyang, S. Guo, S. Arora, A. L. Zhang, W. Hu, C. Re, and
+                                                                                                       A. Mirhoseini, “KernelBench: Can LLMs write efficient GPU kernels?”
+optimizing only isolated benchmark kernels, Kernel Forge                                               in International Conference on Machine Learning, 2025.
+captures operators from full model runs, groups them
+                                                                                                 [9]   H. Wang, J. Zhang, K. Jiang, H. Wang, J. Chen, and J. Zhu, “Kernel-
+into workload-specific variants, generates and validates                                               BenchX: A comprehensive benchmark for evaluating LLM-generated
+CUDA candidates, explores multiple optimization paths                                                  GPU kernels,” arXiv preprint arXiv:2605.04956, 2026.
+with MCTS, and exports guarded packages that fall back to                                        [10] J. Li et al., “TritonBench: Benchmarking large language model
+PyTorch eager execution when replacement is not supported                                             capabilities for generating Triton operators,” in Findings of the
+by the captured measurements. Across vision, diffusion,                                               Association for Computational Linguistics, 2025.
+
+
+
+                                                                                            10
+[11] Z. Wen et al., “MultiKernelBench: A multi-platform benchmark for                [30] T. Chen et al., “Learning to optimize tensor programs,” in Advances
+     kernel generation,” arXiv preprint arXiv:2507.17773, 2025.                           in Neural Information Processing Systems, 2018.
+[12] J. Zhu et al., “CUDABench: Benchmarking LLMs for text-to-CUDA
+     generation,” arXiv preprint arXiv:2603.02236, 2026.                             [31] L. Zheng et al., “Ansor: Generating high-performance tensor programs
+                                                                                          for deep learning,” in USENIX Symposium on Operating Systems Design
+[13] M. Saroufim, J. Wang, B. Maher, S. Paliskara, L. Wang, S. Sefati,
+                                                                                          and Implementation, 2020.
+     and M. Candales, “BackendBench: An evaluation suite for testing
+                                                                                     [32] PyTorch, “torchvision.models.resnet50,” TorchVision documen-
+     how well LLMs and humans can write PyTorch backends,” https:
+                                                                                          tation, 2026, [Online]. Available: https://docs.pytorch.org/vision/ma
+     //github.com/meta-pytorch/BackendBench, 2025, accessed: 2026-05-
+                                                                                          in/models/generated/torchvision.models.resnet50.html; accessed
+     22.
+                                                                                          2026-05-22.
+[14] S. Xing, Y. Zhai, A. Jiang, Y. Dong, Y. Wu, Z. Ye, C. Ruan, Y. Huang,
+     Y. Zhang, L. Yin, A. Bayyapu, L. Ceze, and T. Chen, “FlashInfer-
+                                                                                     [33] B. Recht, R. Roelofs, L. Schmidt, and V. Shankar, “Do ImageNet
+     Bench: Building the virtuous cycle for AI-driven LLM systems,” arXiv
+                                                                                          classifiers generalize to ImageNet?” in Proceedings of the 36th
+     preprint arXiv:2601.00227, 2026.
+                                                                                          International Conference on Machine Learning, ser. Proceedings of
+[15] Z. Zhang, R. Wang, S. Li, Y. Luo, M. Hong, and C. Ding, “CudaForge:                  Machine Learning Research, vol. 97, 2019, pp. 5389–5400.
+     An agent framework with hardware feedback for CUDA kernel
+     optimization,” arXiv preprint arXiv:2511.01884, 2025.
+                                                                                     [34] P. von Platen, S. Patil, A. Lozhkov, P. Cuenca, N. Lambert, K. Rasul,
+[16] A. Wei, T. Sun, Y. Seenichamy, H. Song, A. Ouyang, A. Mirhoseini,                    M. Davaadorj, D. Nair, S. Paul, W. Berman, Y. Xu, S. Liu, and T. Wolf,
+     K. Wang, and A. Aiken, “Astra: A multi-agent system for GPU kernel                   “Diffusers: State-of-the-art diffusion models,” https://github.com/hug
+     performance optimization,” arXiv preprint arXiv:2509.07506, 2025.                    gingface/diffusers, 2022.
+[17] R. T. Lange, Q. Sun, A. Prasad, M. Faldor, Y. Tang, and D. Ha,
+     “Towards robust agentic CUDA kernel benchmarking, verification,                 [35] K. Huang et al., “T2I-CompBench: A comprehensive benchmark for
+     and optimization,” arXiv preprint arXiv:2509.14279, 2025.                            open-world compositional text-to-image generation,” in Advances
+[18] Meta PyTorch, “KernelAgent: Multi-agent GPU kernel synthesis and                     in Neural Information Processing Systems Datasets and Benchmarks
+     optimization,” https://github.com/meta-pytorch/KernelAgent, 2025,                    Track, 2023.
+     accessed: 2026-05-22.
+[19] W. Zhang, “Complete anytime beam search,” in Proceedings of the                 [36] L. Zheng, W.-L. Chiang, Y. Sheng, S. Zhuang, Z. Wu, Y. Zhuang,
+     Fifteenth National Conference on Artificial Intelligence. AAAI Press,                Z. Lin, Z. Li, D. Li, E. P. Xing, H. Zhang, J. E. Gonzalez, and I. Stoica,
+     1998, pp. 425–430.                                                                   “Judging LLM-as-a-judge with MT-Bench and chatbot arena,” Advances
+                                                                                          in Neural Information Processing Systems, vol. 36, 2023.
+[20] L. Kocsis and C. Szepesvari, “Bandit based Monte-Carlo planning,”
+     in European Conference on Machine Learning, 2006.
+                                                                                     [37] lewtun, “ShareGPT Prompts Annotated,” https://huggingface.co/datas
+[21] K. He, X. Zhang, S. Ren, and J. Sun, “Deep residual learning for                     ets/lewtun/sharegpt_prompts_annotated, 2023, accessed: 2026-05-22.
+     image recognition,” in IEEE Conference on Computer Vision and Pattern
+     Recognition, 2016.
+                                                                                     [38] Y. Bai, X. Lv, J. Zhang, H. Lyu, J. Tang, Z. Huang, Z. Du, X. Liu,
+[22] Stability AI, “Stable diffusion 3.5 medium model card,” Hugging Face,                A. Zeng, L. Hou, Y. Dong, J. Tang, and J. Li, “LongBench: A bilingual,
+     2024, [Online]. Available: https://huggingface.co/stabilityai/stable-dif             multitask benchmark for long context understanding,” in Proceedings
+     fusion-3.5-medium.                                                                   of the 62nd Annual Meeting of the Association for Computational
+[23] Google, “google/gemma-4-E2B-it model card,” Hugging Face, 2026,                      Linguistics, 2024, pp. 3119–3137.
+     [Online]. Available: https://huggingface.co/google/gemma-4-E2B-it;
+     accessed 2026-05-22.                                                            [39] Anthropic, “Introducing Claude Opus 4.7,” https://www.anthropic.co
+[24] Qwen, “Qwen/Qwen3.5-35B-A3B model card,” Hugging Face, 2026,                         m/news/claude-opus-4-7, 2026, accessed: 2026-05-22.
+     [Online]. Available: https://huggingface.co/Qwen/Qwen3.5-35B-A3B;
+     accessed 2026-05-22.                                                            [40] NVIDIA, “ComputeEval: Evaluating large language models on CUDA,”
+[25] NVIDIA, “DGX Spark user guide: Hardware overview,” https://docs.n                    https://github.com/NVIDIA/compute-eval, 2025, accessed: 2026-05-22.
+     vidia.com/dgx/dgx-spark/hardware.html, 2026, accessed: 2026-05-22.
+[26] A. Paszke et al., “PyTorch: An imperative style, high-performance               [41] Y. Guan et al., “TritonGym: A benchmark for agentic LLM work-
+     deep learning library,” in Advances in Neural Information Processing                 flows in Triton GPU code generation,” OpenReview, 2025, [Online].
+     Systems, 2019.                                                                       Available: https://openreview.net/forum?id=oaKd1fVgWc.
+
+[27] NVIDIA Corporation, “CUDA programming guide,” https://docs.nvi
+     dia.com/cuda/cuda-programming-guide/, 2026, accessed: 2026-05-21.               [42] L. Wang and the PyTorch Team at Meta, “KernelFalcon: Deep agent
+                                                                                          architecture for autonomous GPU kernel generation,” PyTorch Blog,
+[28] ——, “CUDA C++ best practices guide,” https://docs.nvidia.com/cuda                    2025, [Online]. Available: https://pytorch.org/blog/kernelfalcon-a
+     /cuda-c-best-practices-guide/, 2026, accessed: 2026-05-21.                           utonomous- gpu- kernel- generation- via- deep- agents/; accessed
+[29] T. Chen, T. Moreau, Z. Jiang, L. Zheng, E. Yan, M. Cowan, H. Shen,                   2026-05-22.
+     L. Wang, Y. Hu, L. Ceze, C. Guestrin, and A. Krishnamurthy, “Tvm:
+     an automated end-to-end optimizing compiler for deep learning,”                 [43] PyTorch, “torch.nn.functional.scaled_dot_product_attention,” PyTorch
+     in Proceedings of the 13th USENIX Conference on Operating Systems                    documentation, 2026, [Online]. Available: https://docs.pytorch.org/d
+     Design and Implementation, ser. OSDI’18. USA: USENIX Association,                    ocs/stable/generated/torch.nn.functional.scaled_dot_product_attent
+     2018, p. 579–594.                                                                    ion.html; accessed 2026-05-22.
+
+
+
+
+                                                                                11
+

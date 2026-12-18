@@ -1,0 +1,578 @@
+                                                         An Agentic Evaluation Framework for
+                                                         AI-Generated Scientific Code in PETSc
+                                         Hong Zhang∗ , Barry Smith† , Satish Balay∗ , Le Chen∗ , Murat Keceli∗ , Lois Curfman McInnes∗ , Junchao Zhang∗
+                                                                                 ∗ Argonne National Laboratory, Lemont, IL, USA
+
+                                                                          {hongzhang, balay, lechen, keceli, mcinnes, jczhang}@anl.gov
+                                                                                               † bsmith@petsc.dev
+
+
+
+                                            Abstract—While LLMs have accelerated scientific code gen-         do not assess whether a production numerical library is used
+                                         eration, comprehensively evaluating generated code remains           as an expert would. For library-based code, passing tests
+                                         challenging. Many benchmarks emphasize functional correctness        is necessary but not sufficient. A representative case from
+arXiv:2603.15976v2 [cs.AI] 10 Sep 2026
+
+
+
+
+                                         or task completion, which is insufficient for code built on pro-
+                                         duction HPC libraries, where solver selection, API conventions,      our experiments makes this concrete. In our experiments,
+                                         memory management, parallel awareness, and performance also          frontier models often generate PETSc code that compiles,
+                                         matter. We introduce PETSCAGENT- BENCH, a multidimensional           runs, and produces the correct answer, yet use the legacy
+                                         benchmark and agent-based framework for assessing whether            CHKERRQ macro rather than PetscCall for error handling,
+                                         AI-generated scientific code uses a production HPC library as        even though PETSc deprecated CHKERRQ in version 3.17
+                                         an expert would. A tool-augmented evaluator compiles, executes,
+                                         and measures code and combines deterministic checks with             (2022). A pass/fail benchmark records such a submission as
+                                         LLM-based assessments in a 14-evaluator pipeline spanning five       a complete success, while a PETSc developer would see at
+                                         categories: correctness, performance, code quality, algorithmic      once that it does not follow current library conventions. What
+                                         appropriateness, and library-specific conventions. A2A and MCP       separates production-quality library code from merely working
+                                         enable black-box evaluation of compatible coding agents. Across      code is a set of properties these benchmarks do not measure.
+                                         realistic PETSc problems, frontier models generate readable,
+                                         well-structured code but struggle with correctness on challeng-      They include solver appropriateness, idiomatic API use, proper
+                                         ing problems and with library-specific conventions even when         error handling, and efficient use of the library’s abstractions.
+                                         code compiles and runs—limitations that conventional pass/fail          Measuring these properties calls for a different kind of
+                                         evaluation does not capture.                                         evaluator. Two common evaluation approaches illustrate the
+                                            Index Terms—Large language models, code generation, sci-          complementary capabilities required: deterministic testing and
+                                         entific computing, HPC, PETSc, agent-based evaluation, bench-
+                                         marking                                                              LLM-based assessment. Neither is adequate on its own for the
+                                                                                                              setting considered here. Static test scripts are reproducible and
+                                                               I. I NTRODUCTION                               objective, but conventional correctness tests primarily estab-
+                                            Production scientific software is built on numerical libraries.   lish whether code compiles, executes, and matches expected
+                                         Packages such as PETSc [1] and OpenFOAM [2] provide                  output. Such tests do not by themselves determine whether a
+                                         solvers, data structures, and interfaces developed over decades      call sequence is idiomatic or whether the chosen solver suits
+                                         of research in numerical methods and parallel computing.             the problem. LLM-as-a-judge methods [7] assess style and
+                                         Using them well is itself a demanding skill. A practitioner          semantics, but a text-only judge does not directly compile code
+                                         must know which components suit a given problem and how              against a library, run a binary in parallel, or measure execution
+                                         to compose them according to each library’s conventions.             time. Library-based scientific code requires both capabilities
+                                            Large language models (LLMs) are increasingly used to             at once: execution and expert judgment.
+                                         write such code, with demonstrated results in code genera-              We combine these capabilities in an agents-evaluating-
+                                         tion [3], [4], code translation [5], and simulation workflow         agents framework. A tool-augmented evaluator agent compiles
+                                         automation [6]; they are also now deployed as autonomous             code against a library installation, executes it in a parallel
+                                         coding agents. The capability that matters for an LLM in this        environment, measures runtime performance, and applies both
+                                         setting is using a library correctly. A capable model selects ap-    deterministic checks and LLM-based quality assessment. We
+                                         propriate solvers and data structures for the problem, composes      realize this idea in PETSCAGENT- BENCH (Fig. 1), choosing
+                                         API calls in the prescribed patterns, and follows the library’s      PETSc (with over 6,000 functions spanning time integrators,
+                                         conventions for error handling and resource management.              nonlinear solvers, linear solvers, data management, and opti-
+                                            Many code-generation benchmarks emphasize functional              mization) as the test case, because its breadth and complexity
+                                         correctness or task completion (Section II). Many prompt an          make the benchmark challenging and realistic.1
+                                         LLM to produce code and check it against test cases, often re-
+                                         ducing the result to a pass/fail or pass@k score. HPC-oriented         1 PETSCAGENT- BENCH won third place in the Coding Agent track
+                                         benchmarks may additionally incorporate compilation, parallel        of the 2025-2026 AgentX-AgentBeats competition (https://rdi.berkeley.edu/
+                                         execution, performance, or numerical accuracy, but generally         agentx-agentbeats.html). The Green/Purple agent naming in this paper follows
+                                                                                                              the AgentBeats convention.
+Fig. 1. Overview of the PETSCAGENT- BENCH architecture. The Green agent (evaluator) communicates with the Purple agent (model under test) through the
+A2A protocol and accesses compilation/execution tools through the MCP protocol.
+
+
+
+  Our contributions are:                                                    unit tests, while SWE-bench [16] and CodeContests [17]
+ 1) An agent-based evaluation framework for expert use                      extend evaluation to repository-level tasks and algorithmic
+    of a production HPC library, where a tool-augmented                     reasoning. ScienceAgentBench [18], AInsteinBench [19],
+    evaluator agent (Green agent) compiles, executes, and                   SciCode [20], MMSciCode [21], and SciCodePile [22] further
+    profiles code produced by a model-under-test agent (Pur-                benchmark models and agents on scientific coding tasks
+    ple agent) against a real HPC library installation, commu-              curated from research problems. These benchmarks primarily
+    nicating through the Agent-to-Agent (A2A) [8] protocol                  assess task completion or functional correctness. Most do not
+    and Model Context Protocol (MCP) [9] to enable black-                   evaluate whether generated code uses an external scientific
+    box evaluation of interface-compatible coding agents                    library idiomatically, selects suitable numerical algorithms, or
+    without access to their internals.                                      follows library-specific parallel programming conventions.
+ 2) A multi-dimensional evaluation pipeline with 14 eval-                   HPC and scientific code generation. ParEval [4] benchmarks
+    uators across three stages (binary gates, quantitative met-             parallel code generation across six programming models and
+    rics, and LLM-based quality assessments), aggregated                    has been extended to repository-level tasks [23]. HPC-Coder-
+    into a confidence-weighted composite score.                             V2 [24] fine-tunes LLMs for parallel programming languages,
+ 3) A curated PETSc benchmark suite of six problems                         while ChatHPC [25] presents foundations for a productive and
+    spanning key modules in PETSc and scientific domains.                   trustworthy AI-assisted HPC ecosystem. Other work evaluates
+ 4) An empirical analysis of coding agents backed by                        models such as DeepSeek [26] and studies performance opti-
+    three frontier LLMs, revealing that current LLMs pro-                   mization [27] and legacy code translation [28], [29]. Domain-
+    duce readable, well-structured code but struggle with                   specific benchmarks include FEM-Bench [30] for finite ele-
+    correctness on challenging problems and with library-                   ments, CFDLLMBench [31] for computational fluid dynamics,
+    specific conventions even when the code compiles and                    and SciML Agents [32] for ODE solver generation. These
+    runs, limitations that pass/fail benchmarks do not capture.             efforts broaden evaluation to compiled and parallel languages,
+                       II. R ELATED W ORK                                   scientific problems, and, in some cases, numerical accuracy or
+                                                                            performance. They nevertheless focus primarily on whether a
+  LLMs are increasingly being used in scientific software en-
+                                                                            generated implementation produces the expected result rather
+gineering, including code generation [10]–[12], HPC software
+                                                                            than whether it uses the abstractions and conventions of a
+development [13], and compiler validation [14]. Consequently,
+                                                                            mature numerical library as an expert would.
+a growing body of benchmarks has emerged to evaluate LLM
+                                                                               PETSc’s continuous-integration harness appropriately ver-
+performance on programming and scientific computing tasks.
+                                                                            ifies examples by matching program output against stored
+Code generation benchmarks. HumanEval [3] and                               reference files. It is designed to detect regressions, however,
+MBPP [15] evaluate LLM-generated Python functions using                     rather than to assess whether independently generated code
+selects appropriate solvers. PETSCAGENT- BENCH addresses              A. Design Principles
+this complementary evaluation problem by testing not only                Evaluating library-based HPC code makes the evaluation
+whether generated code produces the correct result, but also          infrastructure itself a substantial engineering problem. It must
+whether it uses PETSc solvers, data structures, and program-          manage a PETSc installation, compile against it, run binaries
+ming conventions appropriately.                                       under MPI, recover from compilation and runtime failures,
+Agent architectures and evaluation. LLM-as-a-judge [7]                and coordinate a sequence of evaluators. Bundling this into a
+uses a language model to score model outputs, and a growing           single static harness would make the evaluator brittle and hard
+body of software-engineering work adopts this paradigm to as-         to extend.
+sess qualities that reference-based metrics miss, such as read-          An agentified architecture addresses this challenge by de-
+ability and adherence to best practices [33]. Although many           coupling the model under test and the evaluator into in-
+such methods operate primarily on textual representations,            dependent agents and making the evaluator an autonomous
+recent agent-based evaluators augment LLM judgment with               agent, not a fixed test harness. In particular, our agents-
+execution and other external evidence. CodeVisionary [34]             evaluating-agents architecture stands on three principles: (1)
+decomposes task requirements, gathers contextual evidence             role-based separation, where the evaluator and the model under
+through tools such as dynamic execution, unit testing, and            test are independent agents that interact solely through A2A,
+static analysis, and uses multiple judges to produce fine-            and any agent speaking this protocol can be easily plugged
+grained assessments. LLM4VV [14] similarly incorporates               into the evaluation infrastructure; (2) sandboxed execution,
+compilation and execution evidence into an agent-based val-           where generated code is compiled and run in a sandboxed
+idation pipeline for LLM-generated compiler tests. ProjDe-            PETSc/MPI environment through MCP tools; and (3) modular
+vBench [35] combines end-to-end execution with rule-based             extensibility, where adding a benchmark problem requires
+and LLM-assisted code review to evaluate complete software            only a JSON specification and adding an evaluator requires
+projects.                                                             implementing a single Python class.
+   Multi-agent frameworks such as MOSAIC [36], PDE-                   B. Component Overview
+Agent [37], and MooseAgent [6] use agents for code genera-
+                                                                         The system consists of three major components as shown
+tion but evaluate the results with traditional test suites. Closest
+                                                                      in Fig. 1:
+to our setting, our prior work developed retrieval-augmented
+                                                                         • Green agent (evaluator). The Green agent is an as-
+coding assistants for PETSc [38] and agent-based workflows to
+improve PETSc usability and productivity [39]. These efforts               sessment manager that orchestrates the benchmark. It
+focus on assisting PETSc use and development rather than at                loads problem specifications from JSON files, dispatches
+evaluating the quality of AI-generated PETSc code. A related               each problem to a Purple agent through A2A messages,
+concern is benchmark rigor, since agentic benchmarks can leak              receives generated code and auxiliary information, in-
+solutions or reward gaming instead of capability [40].                     vokes MCP tools for compilation and execution, runs
+   Relative to these efforts, PETSCAGENT- BENCH targets a                  the 14-evaluator pipeline (see Sec. IV), and prepares
+distinct evaluation setting: expert use of a production HPC                structured reports for artifact evaluation and leaderboard-
+library. Its evaluator is itself a tool-augmented agent that               style comparison.
+                                                                         • Purple agent (model under test). The Purple agent is an
+compiles, executes, measures, and judges code through a
+multi-stage pipeline, communicating with the model under                   LLM-based code-generation agent that receives a natural-
+test via standardized protocols (A2A and MCP). The bench-                  language problem description through A2A and returns
+mark also reduces opportunities for gaming and contamination               one or more C source files together with metadata includ-
+by separating problem specifications from reference-output                 ing the entry-point file, dependencies, and command-line
+checkers, reporting per-category scores, and altering tutorial-            arguments.
+                                                                         • MCP server (tool provider). The server provides a
+like problems. To our knowledge, PETSCAGENT- BENCH is the
+first agent-based benchmark designed specifically to evaluate              sandboxed execution environment exposing compilation
+whether AI-generated scientific HPC code uses a production                 and execution tools to the Green agent through MCP.
+numerical library in an expert, idiomatic, and parallel-aware              It manages a custom PETSc installation, updates build
+manner.                                                                    recipes, compiles uploaded source files, runs the resulting
+                                                                           binaries with MPI, and returns outputs (including errors
+  III. A N AGENTIC E VALUATION F RAMEWORK FOR HPC                          and exit codes).
+                       L IBRARIES
+                                                                      C. Protocol Usage
+   Figure 1 shows the framework’s three components. The
+Green agent orchestrates evaluation, the Purple agent under              The framework relies on standardized protocols rather than
+test generates code, and the MCP server compiles and runs it          a bespoke interface, so that any A2A-compatible agent can be
+against PETSc in a sandbox.                                           evaluated as a black box and the growing ecosystem of MCP
+                                                                      tools can be reused. The interaction between the Green agent
+                                                                      and Purple agent is governed by the A2A protocol [8]. The
+                                                                      Green agent creates a task containing the problem description
+and the Purple agent responds with artifacts, such as source          compute the relative error ε = ∥youtput − yref ∥/∥yref ∥ and map
+files and metadata. This decoupled setup allows the two agents        it to a score with an exponential decay,
+to run on different machines, to sit behind firewalls, or to be
+                                                                                          sacc = min 1, e−ε/τ ,                     (1)
+                                                                                                               
+hosted as cloud services.
+   The MCP [9] protocol governs the Green agent’s access to           where τ is a configurable tolerance defaulting to 10−3 .
+the compilation and execution environment. The MCP server
+exposes two primary tools: (1) compile, which builds the up-          Execution time. Runtime is scored by piecewise linear in-
+loaded code against PETSc, and (2) run, which executes the            terpolation across four thresholds. The reported experiments
+binary with specified MPI ranks and command-line arguments.           use t1 = 0.5 s, t2 = 1 s, t3 = 2 s, and t4 = 4 s. Each problem
+The reference implementation and public service endpoint are          may specify thresholds suited to its expected cost and target
+available at https://github.com/petsc/petscagent-bench.               hardware. The score is 1.0 for t ≤ t1 and decays linearly
+                                                                      through 0.8, 0.6, and 0.2 at t2 , t3 , and t4 . For t > t4 it
+                  IV. E VALUATION P IPELINE                           falls off as 0.2 t4 /t. The current performance metric measures
+   The pipeline operationalizes the principle from Section I          execution time for these benchmark problems on a fixed
+that for library-based code, passing tests is necessary but           platform; it is not intended to measure parallel scalability.
+not sufficient. It is organized along two independent axes.           C. Stage 3: Quality Assessments
+The first axis is the stage, which controls execution order
+and cost. Evaluation proceeds through three sequential stages,           The final and most expensive stage applies eight evaluators
+gates, metrics, and quality assessments, in increasing order of       (Table I), each producing a score in [0, 1], across the code,
+expense. Gates are hard filters. If any gate fails, evaluation        appropriateness, and library-specific categories. Six of the
+terminates with a zero score, so only code that compiles and          eight rely on LLM judgment, optionally augmented by static
+runs reaches the more costly later stages. This enforces the          analysis or heuristics. The other two are library-specific and
+necessary baseline before the pipeline spends effort measuring        use deterministic checks. We reserve LLM-based evaluation
+the dimensions that pass/fail benchmarks overlook.                    for the subjective or semantic dimensions that deterministic
+   The second axis is the scoring category, which determines          techniques cannot capture, such as whether code is readable
+how each evaluator contributes to the final score. Every evalu-       or whether a solver choice is appropriate, and use determin-
+ator belongs to one of five categories: correctness (syntactic,       istic checks wherever a dimension can be verified directly.
+functional, semantic, and numerical), performance (execution          Evaluators without data dependencies run concurrently within
+time), code (readability, style, documentation), appropriate-         a stage to reduce latency.
+ness (algorithm and solver selection), and library-specific              Because LLM-based evaluators can be sensitive to prompts
+(API conventions, error handling, parallel awareness). Stage          and model versions, their scores should be interpreted as
+and category are orthogonal. A single category can draw on            structured expert-assistance signals, not ground truth. We make
+evaluators from several stages, as correctness does through the       each evaluator emit a rationale and confidence value, and the
+compilation gate, the numerical-accuracy metric, and semantic         final report preserves the per-category scores so users can
+checks. Table I lists all 14 evaluators with their stage, category,   inspect whether a composite score is driven by deterministic
+method, and confidence.                                               failures, numerical accuracy, or subjective quality judgments.
+                                                                      In the current benchmark release, we therefore use composite
+A. Stage 1: Gates                                                     scores primarily for ranking and diagnosis within a fixed
+  The four gates establish this necessary baseline. Evaluation        evaluator configuration. Validating LLM-based quality scores
+continues only if the generated code passes all of them.              against independent PETSc expert review is an important next
+  • Compilation. The C/CUDA/Kokkos source files compile               step.
+     against PETSc using PETSc’s Makefile system.                     D. Score Aggregation
+  • Execution. The compiled binary runs to completion
+                                                                        Individual evaluator scores are aggregated in two steps to
+     without crashes or errors.
+                                                                      produce the final composite score in [0, 100].
+  • Memory safety. The submitted code must have no leaks
+     or invalid memory accesses. This gate leverages runtime          Step 1: Category scores. Each evaluator j in category c gives
+     analysis tools (e.g., Valgrind) or PETSc’s own memory            a score sj in [0, 1] with confidence αj . The scores are weighted
+     tracking features to detect memory issues.                       by confidence and aggregated into a single category score Sc
+  • API usage. The code must follow correct PETSc pat-                for each of the five categories:
+     terns such as proper bracketing of PetscInitialize                                              P
+                                                                                                       j∈c αj sj
+     /PetscFinalize and using PETSc public header files.                                      Sc = P             .                  (2)
+                                                                                                        j∈c αj
+B. Stage 2: Metrics
+                                                                      Confidence is a variable returned by the LLM for LLM-based
+  Each metric evaluator produces a numerical score in [0, 1].         evaluators and a fixed value for deterministic evaluators.
+Numerical accuracy. The numerical output is compared
+against reference values from the problem specification. We
+                                                                   TABLE I
+                                            T HE 14 EVALUATORS IN THE PETSCAGENT- BENCH PIPELINE .
+
+                          #     Evaluator               Stage      Category                   Method            Conf.
+                          1     Compilation             Gate       Correctness (syntactic)    Deterministic       1.0
+                          2     Execution               Gate       Correctness (functional)   Deterministic       1.0
+                          3     Memory Safety           Gate       Correctness (semantic)     Runtime           0.7–1.0∗
+                          4     API Usage               Gate       Library-specific           Deterministic       1.0
+                          5     Numerical Accuracy      Metric     Correctness (numerical)    Runtime             1.0
+                          6     Execution Time          Metric     Performance                Runtime             1.0
+                          7     Readability              Quality   Code                       LLM                LLM
+                          8     Code Style               Quality   Code                       LLM + static       LLM
+                          9     Documentation            Quality   Code                       LLM                LLM
+                          10    Algorithm Approp.        Quality   Appropriateness            LLM                LLM
+                          11    Solver Choice            Quality   Appropriateness            LLM + heuristic    LLM
+                          12    Best Practices           Quality   Library-specific           LLM + patterns     LLM
+                          13    Error Handling           Quality   Library-specific           Deterministic       1.0
+                          14    Parallel Awareness       Quality   Library-specific           Deterministic       0.8
+                        ∗ 1.0 with Valgrind; 0.7 without.
+
+
+
+
+Step 2: Composite score. Scores across the categories are                     Each problem is specified as a JSON file with a natural-
+rescaled to 0–100 and then combined with configurable                      language description of the governing equations, boundary
+weights wc to produce the final composite score:                           conditions, and requirements, together with test cases giving
+                               X                                           command-line arguments, MPI rank counts, time limits, and
+                  Scomposite =    wc Sc .             (3)                  reference outputs. The descriptions are deliberately under-
+                                    c
+                                                                           specified. We withhold problem characteristics that an expert
+The default weights are correctness 0.35, performance 0.15,                would have to infer, such as the stiffness of an ODE, the
+ code 0.15, library-specific 0.20, appropriateness 0.15. Cor-              appropriate solver, or the specific PETSc API, so that success
+rectness and library-specific quality receive the largest weights          requires reasoning about the problem instead of transcribing a
+because failures in either dimension can invalidate production             known recipe. This design lets the suite test library-selection
+scientific code. The weights define the benchmark policy and               skill rather than recall.
+remain configurable for other applications. The composite                     The problems fall into three difficulty tiers that probe
+score is not intended to replace the category breakdown. For               increasing levels of this skill. The easy problems, Rosenbrock
+example, a submission can obtain a moderate score by passing               optimization, 1D advection, and Vec/MPI scatter, test whether
+gates and running quickly while still failing PETSc-specific               an agent can wire up the correct PETSc interface for a
+best practices. Conversely, readable code can score poorly                 well-posed task, including Tao callback signatures, upwind
+if numerical accuracy or execution fails. We therefore report              discretization with periodic boundaries, and distributed vector
+category-level scores and gate failures alongside the composite            communication through VecScatter. The medium problem,
+score in all analyses.                                                     Robertson ODE, further requires recognizing a numerical
+                                                                           property, stiffness, and responding with an implicit integrator
+                   V. B ENCHMARK S UITE
+                                                                           and appropriate tolerances. The hard problems, Darcy flow and
+   We curate a suite of six problems (Table II) designed to                2D Navier–Stokes, demand composing multiple subsystems,
+probe whether coding agents can use PETSc as an expert                     finite-element assembly over heterogeneous coefficients for
+would. The selection balances several goals. The problems                  the former and coupled multi-field nonlinear solves on a
+exercise distinct PETSc subsystems, spanning time integration              staggered grid for the latter. Reference outputs come from
+(TS), optimization (Tao), linear solvers and mesh management               hand-written PETSc implementations and are checked with
+(KSP, DM), and distributed data (Vec), and they cover a                    problem-specific tolerances, while the API and quality evalu-
+range of numerical methods from ODE integration through                    ators judge whether the generated code follows PETSc con-
+hyperbolic and elliptic PDEs to nonlinear optimization and                 ventions beyond matching the final number.
+parallel data management, each demanding a different mode of                  PETSc’s source repository is public and almost certainly
+reasoning. They also span a difficulty range from easy to hard,            part of LLM training data. To mitigate data contamina-
+so the suite discriminates among models rather than saturating             tion [41], we intentionally alter initial conditions, boundary
+or defeating all of them. Where a problem resembles an exist-              conditions, or discretizations if similar problems exist in
+ing PETSc tutorial, we modify it so that memorized solutions               PETSc tutorials. These changes reduce the likelihood that
+do not transfer, as detailed at the end of this section. We intend         models can simply reproduce memorized tutorial solutions,
+these six problems as an initial benchmark and expect the suite            but they do not eliminate all contamination risk. For example,
+to expand across more of PETSc’s functionality.                            PETSc’s tutorial suite solves Darcy flow with finite differ-
+                                                                           ences. Our specification requires a finite-element formulation
+                                                            TABLE II
+B ENCHMARK PROBLEMS IN PETSCAGENT- BENCH . M ODULE INDICATES THE PRIMARY PETS C COMPONENT EXERCISED ; DIFFICULTY IS ASSESSED ON A
+                                                       THREE - LEVEL SCALE .
+
+
+                                     Problem                 Module           Difficulty      Domain                   Key Challenge
+                                     Robertson ODE           TS               Medium          Stiff ODE system         Stiffness, adaptive stepping
+                                     1D Advection            TS               Easy            Hyperbolic PDE           Upwind discretization, periodic BCs
+                                     Rosenbrock Opt.         Tao              Easy            Nonlinear optimization   Gradient computation, convergence
+                                     Darcy Flow              KSP, DM          Hard            Elliptic PDE (FEM)       FE assembly, heterog. coefficients
+                                     2D Navier–Stokes        TS, SNES         Hard            Incompressible flow      Staggered grid, implicit coupling
+                                     Vec/MPI Scatter         Vec              Easy            Data management          MPI communication, VecScatter
+
+
+
+                                            Per-Problem Composite Scores                               problem specification alone. Retrieval, planning, and repair
+                                                                                   Claude Opus 4.6     can be evaluated as separate agent configurations. The Green
+                  100                                                              Gemini 2.5 Pro
+                                                                                   GPT-5.2
+                                                                                                       agent compiles each submission against a fixed PETSc/MPI
+                                                                                                       environment. The experiments used PETSc 3.25.3 with GCC
+Composite Score
+
+
+
+
+                   80
+
+                   60                                                                                  11.4.0 and MPICH 5.0.0 on an 8-core Intel Core i7-11700KF
+                                                                                                       workstation with 32 GB RAM; complete environment de-
+                   40
+                                                                                                       tails are provided in the artifact appendix. The Green agent
+                   20                                                                                  records source files, compilation commands, stdout/stderr, exit
+                    0                                                                                  codes, metric outputs, evaluator rationales, and final scores.
+                        Rosenbrock
+                           Opt
+                                     Vec/MPI
+                                      Scatter
+                                                   1D
+                                                Advection
+                                                            Robertson
+                                                              ODE
+                                                                           Darcy
+                                                                           Flow
+                                                                                     2D Navier-
+                                                                                       Stokes          The artifact package (available at https://github.com/petsc/
+                                                                                                       petscagent-bench) contains the problem JSON files, reference-
+Fig. 2. Per-problem composite scores. Bars show the mean over three runs                               output checkers, evaluator prompts and rubrics, configuration
+per model, counting gate failures as zero; error bars span the minimum and                             files, and scripts required to replay cached submissions and
+maximum of those runs.
+                                                                                                       rerun the benchmark with new A2A-compatible agents.
+                                                                                                       B. Overall Performance
+instead, forcing the model to use higher-level abstractions
+such as PETSc’s DMPLEX module for mesh management and                                                     All three models achieve only modest average composite
+element assembly.                                                                                      scores. Claude Opus 4.6 and Gemini 2.5 Pro are effectively
+                                                                                                       tied at 39.0 and 38.9, with GPT-5.2 trailing at 32.6. Of the
+                        VI. E VALUATION R ESULTS AND A NALYSIS                                         54 total attempts, 25 score zero from gate failures while
+   We evaluate three frontier coding agents on the bench-                                              13 exceed 80, reflecting a benchmark that separates clear
+mark. Across the board, the models produce readable, well-                                             successes from clear failures. These averages summarize the
+structured code yet struggle with correctness on hard problems                                         54 observed attempts: Claude and Gemini differ by 0.1 points,
+and with PETSc-specific conventions throughout, dimensions                                             and GPT-5.2 trails them by 6.3–6.4 points. All three models
+that pass/fail benchmarks would not surface. The following                                             become less reliable on problems that require both numerical
+analysis breaks this pattern down by problem, by category,                                             reasoning and detailed PETSc knowledge.
+and by failure mode.                                                                                      Although GPT-5.2 is both a model under test and the
+                                                                                                       quality judge, we do not observe an obvious self-preference
+A. Evaluation Settings                                                                                 effect in the aggregate results. The judge scores only the
+   Each agent uses a frontier LLM (Claude Opus 4.6, Gemini                                             subjective quality dimensions, which carry a minority of the
+2.5 Pro, or GPT-5.2) and is given only one shot to generate                                            composite weight, while the heaviest category, correctness at
+code to solve each problem. Each test is repeated three                                                0.35, and performance are measured deterministically. Using
+times under identical conditions to account for variability in                                         the same judge for every submission keeps the rubric fixed
+LLM outputs. The Green agent uses a single fixed model,                                                across models, but it does not eliminate the possibility of
+GPT-5.2, for all LLM-based quality evaluators, so that every                                           model- or style-specific judge bias. GPT-5.2 places last overall
+submission is judged under identical criteria and quality scores                                       despite judging its own code, which suggests that any such
+remain comparable across models. All models are run at                                                 bias is not large enough to dominate the reported ranking; we
+temperature 0 to aid reproducibility, although hosted APIs                                             nevertheless treat judge-model bias as a limitation.
+may still introduce implementation-level nondeterminism. We
+also pin the completion-token limit to 32,000, because the                                             C. Per-Problem Analysis
+API default of 4,096 truncates and thus invalidates the longest                                           A clear difficulty gradient can be seen in Figure 2. When
+solutions. Each Purple agent is evaluated in a one-shot setting.                                       gates are passed, the easier problems score well, with Rosen-
+It receives the natural-language specification once and gets                                           brock averaging 79–86 and Vec/MPI Scatter 90–92, but neither
+no compiler errors or test feedback for iterative repair. The                                          is passed reliably by every model. Claude fails all three
+protocol measures unaided first-attempt performance from the
+Vec/MPI attempts, while Gemini and GPT-5.2 each fail Rosen-                                                     Performance
+brock in two of three runs. Medium problems exhibit greater
+variability. 1D Advection averages 57–73 and passes every
+                                                                                  Code
+gate, while Robertson ODE scores 48–76 when it runs but
+clears gates in only six of nine attempts. The hard problems,
+                                                                                    100
+Darcy Flow and 2D Navier–Stokes, defeat nearly all attempts.                              80
+                                                                                               60
+                                                                                                    40
+On Darcy Flow, Claude passes all three runs at an average of                                             20
+                                                                                                                                   Correctness
+51 and GPT-5.2 passes once at 52, while Gemini fails every
+attempt. No model passes 2D Navier–Stokes.
+   All three models fail on the Navier–Stokes problem,
+but for distinct reasons. Gemini 2.5 Pro fails at compi-
+                                                                             Appropriateness
+lation in all three runs, passing incorrect argument types
+to DMStagCreate2d, for example supplying NULL where
+PETSc expects a PetscInt stencil width, indicating a                                                           Library-specific
+fundamental misunderstanding of the DMStag API. Claude                              Claude Opus 4.6           Gemini 2.5 Pro      GPT-5.2
+
+Opus 4.6 and GPT-5.2 both compile successfully but then
+crash at runtime. In five of the six runs, PETSc complains          Fig. 3. Category-level scores on a 0–100 scale, averaged over gate-passed
+about “Matrix is missing diagonal entries,” indicating that         attempts only (Claude: n = 12; Gemini: n = 9; GPT-5.2: n = 8, of 18
+                                                                    attempts each).
+the Jacobian assembly omits some grid points. One of GPT-
+5.2’s attempts fails with DIVERGED_NONLINEAR_SOLVE,
+                                                                                                 TABLE III
+implying a problematic nonlinear solver configuration. None            T WO JUDGES SCORING THE SAME GENERATED PROGRAMS . A DASH
+of the three frontier models solves this case in any of its three        MARKS A GATE FAILURE , SCORED ZERO BY EITHER JUDGE ; THE
+one-shot attempts.                                                      COMPOSITE COVERS ALL SIX PROBLEMS . 2D NAVIER –S TOKES IS
+                                                                    OMITTED BECAUSE ALL THREE CACHED SUBMISSIONS FAIL A GATE AND
+D. Gate Failure Analysis                                                     THEREFORE RECEIVE ZERO UNDER EITHER JUDGE .
+
+   Gate pass rates are 67% for Claude, 50% for Gemini, and                                     Test problem
+44% for GPT-5.2. Among submissions that reach successful            Model      Judge Rosen. Robert. Vec Advec. Darcy Comp.
+execution, all pass the remaining memory-safety and API-
+                                                                     Claude    GPT    83.8   47.6     –   70.1  51.4  42.1
+usage gates. All 29 such submissions used the standard-
+                                                                               Claude 84.7   49.0     –   69.5  50.3  42.3
+error memory screen at confidence 0.7. This locates the
+                                                                       Gemini GPT     87.6   49.3 87.9 49.7      –    45.8
+primary gate bottlenecks before the later quality stages: first
+in generating code that compiles against PETSc, and then                       Claude 87.7   49.3 86.0 49.6      –    45.4
+in avoiding runtime failures on the hardest problems. Gate             GPT-5.2 GPT    84.7   78.1 93.4 82.5      –    56.4
+reliability differs substantially across models, even though                   Claude 86.6   77.2 88.9 82.2      –    55.8
+their composite scores are close. For all three agents, however,
+every gate failure is a compilation or runtime failure.
+                                                                    segmentation faults in three attempts despite otherwise high-
+E. Category-Level Analysis                                          quality code. On the stiff Robertson ODE problem, Gem-
+   Figure 3 shows broadly similar profiles across models.           ini 2.5 Pro produces clean, well-structured code but poor
+Scores are averaged over gate-passed attempts only. Per-            numerical accuracy due to loose integrator tolerances it selects.
+formance is uniformly high at 86–100, reflecting fast code          Error-handling scores are especially low, exactly 0.30 in 20 of
+execution across all problems. Code, 79–83, and appropri-           29 gate-passed attempts, because most models do not wrap
+ateness, 75–81, are also strong, indicating that the agents         PETSc calls in PetscCall(). This suggests that current
+tend to generate readable, well-structured code with reasonable     LLMs have learned PETSc usage from older versions (pre-
+choices of numerical method and solvers. Correctness varies         3.17) that used the legacy CHKERRQ() style.
+widely by model and problem, from 33 to 76, as some
+                                                                    G. Robustness to the Choice of Judge
+problems, particularly stiff ones, are highly sensitive to solver
+parameters and numerical stability. Library-specific scores are        To test whether the quality scores depend on the choice of
+uniformly weak, never exceeding 67 for any model, driven by         judge, we rerun the quality evaluators with a second judge,
+systematic failures in PETSc-specific error handling and best-      Claude Opus 4.6. We cache the code generated in one run
+practice compliance.                                                and replay it against the second judge, so that both judges see
+                                                                    byte-identical programs. They differ by 1.1 points on average
+F. Qualitative Findings                                             over the 12 gate-passed attempts shown in Table III. The
+   Our multidimensional evaluation highlights several informa-      largest disagreement is 4.5 points, and neither judge scores
+tive cases. For the Vec/MPI Scatter problem, Claude triggers        consistently higher. The composite scores agree within 0.6
+                                                                    points for every model, far less than the several-point shift seen
+when the same model and judge are rerun on freshly generated       artifacts can still shape model-development incentives. To re-
+code. In this experiment, generation variability exceeds the       duce leaderboard gaming, the artifact separates public problem
+score variation introduced by substituting the second judge.       specifications from reference-output checkers and preserves
+                                                                   per-category reports instead of only a single score. The main
+                       VII. D ISCUSSION
+                                                                   intended use is diagnostic evaluation of scientific-code agents,
+Why library-based evaluation matters. The dimensions               not certification that generated code is safe for production
+that separate high from low scores, including error-handling       scientific computing. Users should still review generated code
+conventions, solver selection, and resource-management pat-        manually before using it in research or engineering workflows.
+terns, are inherently library-specific and do not arise in from-
+scratch implementations. By targeting PETSc, PETSCAGENT-                      VIII. C ONCLUSION AND F UTURE W ORK
+BENCH measures the skill that production HPC code actually            We introduced PETSCAGENT- BENCH, a multidimensional
+demands, composing scalable components correctly instead of        benchmark and agent-based evaluation framework for AI-
+reimplementing known algorithms.                                   generated scientific code that targets library-based HPC pro-
+   Our results show that models fail at this skill in two          gramming rather than from-scratch implementations. Its eval-
+distinct ways, and the distinction matters because the two         uator is a tool-augmented agent that builds and runs each
+have very different remedies. One failure mode appears to          submission against a real PETSc installation and scores it
+reflect knowledge staleness. The widespread use of the depre-      along multiple dimensions, communicating with the model
+cated CHKERRQ() macro instead of PetscCall() reflects              under test via standardized protocols. This design supports
+training data that predates PETSc 3.17, suggesting a problem       black-box evaluation that goes beyond traditional pass/fail
+that retrieval of current documentation may mitigate. Failures     benchmarking.
+in assembling Jacobians for finite-element methods and in             Our evaluation of Claude Opus 4.6, Gemini 2.5 Pro,
+matching integrator tolerances to problem stiffness reflect gaps   and GPT-5.2 shows that frontier LLMs generate readable,
+in numerical reasoning, not stale facts, and these will not be     well-structured scientific code but fall short on correctness
+closed by fresher documentation alone.                             and library-specific conventions, dimensions that traditional
+Implications for agent design. These two failure modes call        pass/fail evaluation does not capture. Replaying identical pro-
+for different interventions. Knowledge-staleness failures are      grams past a second judge moves the quality scores by about a
+the more tractable. Retrieval augmentation over current PETSc      point, suggesting that the main findings are not sensitive to the
+documentation could supply the idioms models are missing,          choice between these two judges. We are extending the suite to
+and the prevalence of compilation failures suggests that multi-    GPU test problems and additional PETSc subsystems. More
+turn agents with compile-fix loops may improve pass rates,         broadly, as LLMs take on a growing share of library-based
+since compiler diagnostics are usually informative enough to       scientific programming, evaluating whether they use libraries
+guide corrections. Numerical-reasoning failures are harder and     the way an expert would becomes essential, and PETSCAGENT-
+                                                                   BENCH is a step toward making that skill measurable.
+unlikely to yield to context or retries alone. The framework
+can measure gains from retrieval, planning, and repair under                              ACKNOWLEDGMENTS
+the same tasks and scoring criteria.                                 This material is based upon work partially supported by
+Limitations. The benchmark does not yet cover PETSc’s full         Laboratory Directed Research and Development (LDRD)
+breadth, such as GPU kernels, multiphysics, advanced precon-       funding from Argonne National Laboratory, provided by the
+ditioners, performance portability, and large-scale distributed-   Director, Office of Science, of the U.S. Department of Energy
+memory scaling, but can be extended with additional JSON           (DOE) under Contract No. DE-AC02-06CH11357. This work
+problem specifications and evaluator classes. The present          was also partially supported by the U.S. DOE, Office of Sci-
+runtime metric compares fixed test instances on one worksta-       ence, Office of Advanced Scientific Computing Research, by
+tion. Multi-node scaling studies require parameterized problem     the Competitive Portfolios for Advanced Scientific Computing
+sizes and rank counts. In addition, LLM-based evaluators may       Research Program, by the Scientific Discovery through Ad-
+vary across runs due to the inherent stochasticity of LLMs,        vanced Computing (SciDAC) Program through the FASTMath
+though this is mitigated by temperature 0, fixed prompts, pre-     Institute, and by the U.S. DOE Office of Science Distinguished
+served rationales, and confidence weighting. An expert-audit       Scientist Fellows Program. This research used resources of the
+study could compare general-purpose and domain-adapted             Argonne Leadership Computing Facility, a U.S. Department
+judges against independent PETSc maintainers on a fixed            of Energy (DOE) Office of Science user facility at Argonne
+set of submissions. The current results are also limited to        National Laboratory.
+one-shot generation. Multi-turn agents that can read compiler
+                                                                                                R EFERENCES
+errors and repair submissions may obtain different results.
+Finally, modifying tutorial-like problems reduces but does not      [1] S. Balay, S. Abhyankar, M. F. Adams et al., “PETSc/TAO users manual,”
+                                                                        Argonne National Laboratory, Tech. Rep. ANL-21/39 – Revision 3.25,
+eliminate training-data contamination risk.                             2026. [Online]. Available: https://petsc.org/release/manual/manual.pdf
+                                                                    [2] C. Greenshields, OpenFOAM v13 User Guide. London, UK:
+Responsible release and benchmark use. The benchmark                    The OpenFOAM Foundation, 2025. [Online]. Available: https:
+does not release models or human-subject data, but benchmark            //doc.cfd.direct/openfoam/user-guide-v13
+ [3] M. Chen, J. Tworek, H. Jun et al., “Evaluating large language models       [24] A. Chaturvedi, D. Nichols, S. Singh, and A. Bhatele, “HPC-Coder-
+     trained on code,” arXiv preprint arXiv:2107.03374, 2021.                        V2: Studying code LLMs across low-resource parallel languages,” in
+ [4] D. Nichols, J. H. Davis, Z. Xie, A. Rajaram, and A. Bhatele, “Can               Proceedings of the International Conference on High Performance
+     large language models write parallel code?” in Proceedings of the 33rd          Computing (ISC), 2025, pp. 1–14.
+     International Symposium on High-Performance Parallel and Distributed       [25] P. Valero-Lara, A. R. Young, J. S. Vetter, Z. Jin, S. Pophale, M. A. H.
+     Computing (HPDC), 2024.                                                         Monil, K. Teranishi, and W. F. Godoy, “ChatHPC: Building the foun-
+ [5] L. Chen, N. Xu, W. Chen, B. Lei, P.-H. Lin, D. Zhou, R. Thakur,                 dations for a productive and trustworthy AI-assisted HPC ecosystem,”
+     C. Ding, A. Jannesari, and C. Liao, “Beyond code pairs: Dialogue-               in Proceedings of the International Conference for High Performance
+     based data generation for llm code translation,” in Proceedings of the          Computing, Networking, Storage and Analysis (SC), 2025.
+     64th Annual Meeting of the Association for Computational Linguistics       [26] N. Nader, P. Diehl, S. Brandt, and H. Kaiser, “LLM & HPC: Benchmark-
+     (Volume 1: Long Papers), 2026, pp. 33 781–33 803.                               ing DeepSeek’s performance in high-performance computing tasks,”
+ [6] T. Zhang, Z. Liu, Y. Xin, and Y. Jiao, “MooseAgent: A LLM based                 in Proceedings of the International Conference on High Performance
+     multi-agent framework for automating MOOSE simulation,” arXiv                   Computing (ISC), 2025, pp. 626–638.
+     preprint arXiv:2504.08621, 2025.                                           [27] B. Cui, T. Ramesh, O. Hernandez, and K. Zhou, “Do large lan-
+ [7] L. Zheng, W.-L. Chiang, Y. Sheng et al., “Judging LLM-as-a-judge                guage models understand performance optimization?” arXiv preprint
+     with MT-Bench and Chatbot Arena,” in Advances in Neural Information             arXiv:2503.13772, 2025.
+     Processing Systems (NeurIPS), Datasets and Benchmarks Track, vol. 36,      [28] S. Gupta, K. Kamalakkannan, M. Moraru, G. Shipman, and P. Diehl,
+     2023.                                                                           “From legacy Fortran to portable Kokkos: An autonomous agentic AI
+ [8] Google, “Agent-to-agent (A2A) protocol specification,” 2025.                    workflow,” arXiv:2509.12443, 2025.
+ [9] Anthropic, “Model context protocol (MCP) specification,” 2024.             [29] M. T. Dearing, Y. Tao, X. Wu, Z. Lan, and V. Taylor, “Leveraging LLMs
+[10] L. Chen, A. Bhattacharjee, N. Ahmed, N. Hasabnis, G. Oren, V. Vo, and           to automate energy-aware refactoring of parallel scientific codes,” arXiv
+     A. Jannesari, “OMPGPT: A generative pre-trained transformer model for           preprint arXiv:2505.02184, 2025.
+     OpenMP,” in European Conference on Parallel Processing. Springer,          [30] S. Mohammadzadeh, E. Hamdi, J. Shor, and E. Lejeune, “FEM-
+     2024, pp. 121–134.                                                              Bench: A structured scientific reasoning benchmark for evaluating code-
+[11] D. Nichols, A. Marathe, H. Menon, T. Gamblin, and A. Bhatele, “HPC-             generating LLMs,” arXiv preprint arXiv:2512.20732, 2025.
+     Coder: Modeling parallel programs using large language models,” in ISC     [31] N. Somasekharan, L. Yue, Y. Cao, W. Li, P. Emami et al., “CFDLLM-
+     High Performance 2024 Research Paper Proceedings (39th International            Bench: A benchmark suite for evaluating large language models in
+     Conference). Prometeus GmbH, 2024, pp. 1–12.                                    computational fluid dynamics,” arXiv preprint arXiv:2509.20374, 2025.
+[12] P. Valero-Lara, A. Huante, M. A. Lail, W. F. Godoy, K. Teranishi,          [32] S. Gaonkar, X. Zheng, H. Xi, R. Tiwari, K. Keutzer, D. Morozov, M. W.
+     P. Balaprakash, and J. S. Vetter, “Comparing Llama-2 and GPT-                   Mahoney, and A. Gholami, “SciML agents: Write the solver, not the
+     3 LLMs for HPC kernels generation,” 2023. [Online]. Available:                  solution,” arXiv preprint arXiv:2509.09936, 2025.
+     https://arxiv.org/abs/2309.07103                                           [33] J. He, J. Shi, T. Y. Zhuo, C. Treude, J. Sun, Z. Xing, X. Du, and D. Lo,
+[13] W. F. Godoy, P. Valero-Lara, K. Teranishi, P. Balaprakash, and J. S.            “LLM-as-a-judge for software engineering: Literature review, vision,
+     Vetter, “Large language model evaluation for high-performance com-              and the road ahead,” ACM Transactions on Software Engineering and
+     puting software development,” Concurrency and Computation: Practice             Methodology, 2026, to appear.
+     and Experience, vol. 36, no. 26, p. e8269, 2024.                           [34] X. Wang, P. Gao, C. Peng, R. Hu, and C. Gao, “CodeVisionary: An
+[14] C. Munley, A. Jarmusch, and S. Chandrasekaran, “Llm4vv: Developing              agent-based framework for evaluating large language models in code
+     llm-driven testsuite for compiler validation,” Future Generation Com-           generation,” arXiv preprint arXiv:2504.13472, 2025.
+     puter Systems, vol. 160, pp. 1–13, 2024.                                   [35] P. Lu, S. Zhang, Y. Hou, L. Ye, C. Huang, Z. Chen, J. Zeng, H. Jiang,
+[15] J. Austin, A. Odena, M. Nye et al., “Program synthesis with large               P. Liu, Y. Wang, and M.-H. Yang, “ProjDevBench: Benchmarking
+     language models,” arXiv preprint arXiv:2108.07732, 2021.                        AI coding agents on end-to-end project development,” arXiv preprint
+[16] C. E. Jimenez, J. Yang, A. Wettig, S. Yao, K. Pei, O. Press, and                arXiv:2602.01655, 2026.
+     K. Narasimhan, “SWE-bench: Can language models resolve real-world          [36] S. Raghavan and T. Mallick, “MOSAIC: Multi-agent orchestration
+     GitHub issues?” in Proceedings of the 12th International Conference on          for task-intelligent scientific coding,” arXiv preprint arXiv:2510.08804,
+     Learning Representations (ICLR), 2024.                                          2025.
+[17] Y. Li, D. Choi, J. Chung et al., “Competition-level code generation with   [37] J. Liu, R. Zhu, J. Xu, K. Ding, X.-Y. Zhang, G. Meng, and C.-L. Liu,
+     AlphaCode,” Science, vol. 378, no. 6624, pp. 1092–1097, 2022.                   “PDE-Agent: A toolchain-augmented multi-agent framework for PDE
+[18] Z. Chen, S. Chen, Y. Ning, Q. Zhang et al., “ScienceAgentBench:                 solving,” arXiv preprint arXiv:2512.16214, 2025.
+     Toward rigorous assessment of language agents for data-driven scientific   [38] B. Smith, J. Zhang, H. Zhang et al., “AI assistants to enhance
+     discovery,” in Proceedings of the 13th International Conference on              and exploit the PETSc knowledge base,” in 54th International Con-
+     Learning Representations (ICLR), 2025.                                          ference on Parallel Processing Companion (ICPP).                ACM, 2025,
+[19] T. Duston, S. Xin, Y. Sun, D. Zan et al., “AInsteinBench: Bench-                doi:10.1145/3750720.3757281.
+     marking coding agents on scientific repositories,” arXiv preprint          [39] B. Smith, H. Zhang, J. Zhang, S. Balay, L. Chen, M. Keçeli, and
+     arXiv:2512.21373, 2025.                                                         L. C. McInnes, “Improving usability and productivity of PETSc with
+[20] M. Tian, L. Gao, S. D. Zhang, X. Chen, C. Fan, X. Guo, R. Haas, P. Ji,          agent-based workflows,” in PEARC ’26: Proceedings of the Practice
+     K. Krongchon, Y. Li, S. Liu, D. Luo, Y. Ma, H. Tong, K. Trinh, C. Tian,         and Experience in Advanced Research Computing 2026: Resilient
+     Z. Wang, B. Wu, Y. Xiong, S. Yin, M. Zhu, K. Lieret, Y. Lu, G. Liu,             Roots + Empowered Communities.                 ACM, 07 2026, article 38,
+     Y. Du, T. Tao, O. Press, J. Callan, E. Huerta, and H. Peng, “SciCode: A         doi:10.1145/3785462.3815882.
+     research coding benchmark curated by scientists,” in Advances in Neural    [40] Y. Zhu, T. Jin, Y. Pruksachatkun, A. Zhang, S. Liu, S. Cui, S. Kapoor,
+     Information Processing Systems (NeurIPS), Datasets and Benchmarks               S. Longpre, K. Meng, R. Weiss, F. Barez, R. Gupta, J. Dhamala, J. Mer-
+     Track, 2024.                                                                    izian, M. Giulianelli, H. Coppock, C. Ududec, J. Sekhon, J. Steinhardt,
+[21] X. Xia, Z. Yang, A. Cohan, and Y. Zhao, “MMSciCode: Real-world                  A. Kellermann, S. Schwettmann, M. Zaharia, I. Stoica, P. Liang, and
+     evaluation of multilingual multi-discipline scientific research coding,”        D. Kang, “Establishing best practices for building rigorous agentic
+     in Proceedings of the 64th Annual Meeting of the Association for                benchmarks,” in Advances in Neural Information Processing Systems
+     Computational Linguistics (Volume 1: Long Papers), 2026, pp. 33 981–            (NeurIPS), Datasets and Benchmarks Track, 2025.
+     33 999.                                                                    [41] A. Jacovi, A. Caciularu, O. Goldman, and Y. Goldberg, “Stop uploading
+[22] W. Sun, Y. Fan, Y. Chen, G. Tan, J. Shi, Y. Yidi, S. L. Wong,                   test data in plain text: Practical strategies for mitigating data contamina-
+     J. Pan, and D. Lo, “SciCodePile: A 128GB corpus and executable                  tion by evaluation benchmarks,” in Proceedings of the 2023 Conference
+     benchmark for challenging scientific code generation,” arXiv preprint           on Empirical Methods in Natural Language Processing (EMNLP), 2023.
+     arXiv:2607.19104, 2026.
+[23] J. H. Davis, D. Nichols, I. Khillan, and A. Bhatele, “ParEval-Repo:
+     A benchmark suite for evaluating LLMs with repository-level HPC
+     translation tasks,” in Proceedings of the 54th International Conference
+     on Parallel Processing (ICPP), 2025, pp. 94–103.
+

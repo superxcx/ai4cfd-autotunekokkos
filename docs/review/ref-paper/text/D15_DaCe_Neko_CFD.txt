@@ -1,0 +1,956 @@
+                                         Portable High-Performance Kernel Generation for
+                                         a Computational Fluid Dynamics Code with DaCe
+
+                                          Måns I. Andersson1,3[0000−0002−6384−2630] , Martin Karp1[0000−0003−3374−8093] ,
+                                         Niclas Jansson2[0000−0002−5020−1631] , and Stefano Markidis1[0000−0003−0639−0639]
+                                                                 1
+                                                                   KTH Royal Institute of Technology
+                                                           2
+                                                               PDC Centre for High Performance Computing
+arXiv:2506.20994v1 [cs.DC] 26 Jun 2025
+
+
+
+
+                                                                         3
+                                                                            mansande@kth.se
+
+
+
+                                               Abstract. With the emergence of new high-performance computing
+                                               (HPC) accelerators, such as Nvidia and AMD GPUs, efficiently targeting
+                                               diverse hardware architectures has become a major challenge for HPC
+                                               application developers. The increasing hardware diversity in HPC systems
+                                               often necessitates the development of architecture-specific code, hindering
+                                               the sustainability of large-scale scientific applications. In this work, we
+                                               leverage DaCe, a data-centric parallel programming framework, to auto-
+                                               mate the generation of high-performance kernels. DaCe enables automatic
+                                               code generation for multicore processors and various accelerators, reduc-
+                                               ing the burden on developers who would otherwise need to rewrite code
+                                               for each new architecture. Our study demonstrates DaCe’s capabilities by
+                                               applying its automatic code generation to a critical computational kernel
+                                               used in Computational Fluid Dynamics (CFD). Specifically, we focus on
+                                               Neko, a Fortran-based solver that employs the spectral-element method,
+                                               which relies on small tensor operations. We detail the formulation of this
+                                               computational kernel using DaCe’s Stateful Dataflow Multigraph (SDFG)
+                                               representation and discuss how this approach facilitates high-performance
+                                               code generation. Additionally, we outline the workflow for seamlessly inte-
+                                               grating DaCe’s generated code into the Neko solver. Our results highlight
+                                               the portability and performance of the generated code across multiple
+                                               platforms, including Nvidia GH200, Nvidia A100, and AMD MI250X
+                                               GPUs, with competitive performance results. By demonstrating the po-
+                                               tential of automatic code generation, we emphasize the feasibility of using
+                                               portable solutions to ensure the long-term sustainability of large-scale
+                                               scientific applications.
+
+                                               Keywords: Performance portability productivity · Spectral Element
+                                               Method · Computational Fluid Dynamics.
+
+
+                                         1   Introduction
+                                         In the current high-performance computing landscape, the increased usage of
+                                         accelerators, most importantly Graphics Processing Units (GPUs), has become a
+                                         defining feature of modern supercomputers. The Roadrunner supercomputer at
+                                         Los Alamos National Laboratory marked a significant milestone as the first system
+2        M. I. Andersson et al.
+
+to shatter the petaflop performance barrier. Powered by 6,480 AMD Opteron
+dual-core processors and 12,960 IBM PowerXCell 8i accelerators, the Roadrunner
+supercomputer led to a new era in computational characterized by heterogeneous
+computing capabilities. With the advent of GPUs, Nvidia’s CUDA programming
+framework emerged as a critical tool for optimizing scientific applications, yielding
+performance improvements. Today, we reach exascale capabilities with the Frontier
+supercomputer, featuring AMD MI250x GPUs. Yet, this transition has introduced
+a fresh challenge in the form of ROCm HIP, another programming interface
+required to harness the full power of these accelerators. Concurrently, other
+supercomputers have embraced Field-Programmable Gate Arrays (FPGAs), each
+demanding a distinct interface. Consequently, software developers grapple with
+the continuous need to adapt and rewrite code to suit the latest computing
+devices and their associated programming interfaces.
+    Addressing this challenge of new accelerators to be supported and exploited
+but HPC applications necessitates selecting and using efficient programming
+systems or approaches that allow the application developer to avoid rewriting the
+application. One possibility is to use compiler directives or code annotations that
+signal parallelization or porting requirements for accelerators. In this paradigm,
+the compiler generates the necessary code transformations. OpenMP represents
+an example of this approach. However, it comes with a significant performance
+limitation – the compiler’s inability to optimize specific code segments due to
+its lack of algorithmic insight. This limitation serves as a driving force for the
+development and adoption of MLIR.
+    An alternative strategy we employ in this research involves constructing a
+single-source, object-oriented framework for scientific applications. This frame-
+work encompasses a common interface for computational kernels that are amenable
+to diverse implementations targeting various hardware architectures, referred to
+as ’backends.’ TensorFlow, a prominent exemplar of this approach, accommo-
+dates multiple backends tailored to specific accelerators. Our study extends this
+paradigm to the domain of Computational Fluid Dynamics, focusing on the Neko
+CFD code as an illustrative example [8–10, 12]. The drawback of this approach is
+that the programmer needs to write the code using multiple programming models
+and languages. The approach we use in this work is DaCe, a data-centric pro-
+gramming framework [5] that allows us first to express an algorithm as an SDFG,
+allowing us to decouple the algorithm formulation and performance optimization
+and porting to different architectures and second to generate automatically code
+for each system. The main objective of this work is to enable automatic efficient
+HPC code generation for a large-scale computational fluid dynamics code, Neko,
+and evaluate the effectiveness of this approach. The major contributions of this
+work are the following:
+
+    – We express and formulate the main Neko computational kernel, the matrix
+      evaluation, as a DaCe SDFG and generate optimized code for different
+      accelerator systems.
+    – We design and develop a workflow to integrate DaCe code into the Neko
+      CFD solver.
+                                                Portable High-Performance CFD with DaCe                                            3
+
+ – We evaluate the performance of the DaCe-generated code on different accel-
+   erated systems, including an Nvidia GH200, Nvidia A100, and AMD MI250x
+   GPU systems and we compare them with the hand-crafted Neko kernels.
+
+
+2     Background
+
+In this section, we discuss the background material and previous related put in
+context our work on using automatic code generation and integrating into a large
+fluid dynamics code, called Neko.
+
+
+                                             Python                                                          sdfg
+                                                             Back-end transform
+                                                                                              ax_6.sdfg.gz          ax_7.sdfg.gz
+
+         Restricted Python   @dace.program       to_sdfg()                SDFG
+
+
+                                                                                              ax_8.sdfg.gz      ax_lx.sdfg.gz
+                                                                 User Opt.
+                                 JIT                                         Automatic Opt.
+
+
+
+
+Fig. 1. The SDFG for the Ax kernel (ax.sdfg) is generated from a restricted Python
+formulation. In general, the SDFGs can be generated and compiled Just-in-Time. But
+in this case, we generate the SDFG apply optimization transforms, and store the
+transformed SDFGs in a compressed format.
+
+
+    The Data-Centric Programming Framework, DaCe [5] is used to generate
+optimized code to be integrated into the CFD code. DaCe programming framework
+is actively developed at ETH Zürich and has been used in several applications [2,
+3,14]. The most famous application wholly developed in DaCe is the OMEN code
+for material science studies. The OMEN code was awarded the prestigious Gordon
+Bell Award for enabling full-machine Summit simulations. The DaCe framework
+is based on an Intermediate Representation (IR) called SDFG which is designed
+to express data flow and portability of parallelism. The IR is generated from
+a high-level Python front-end and generates a graphical graph representation
+of the program. The generation of kernels on the IR form is found in Fig. 1.
+The SDFG has its own code generation and a supporting library for multiple
+hardware backends Fig. 2.
+
+
+2.1   Neko and Small Tensor Kernel
+
+Neko is a new updated CFD code with roots from Nek5000. It exhibits excellent
+parallel performance for large-scale runs, including full-scale LUMI [8]. The code
+has been validated with several tests and applied to different grand challenges,
+including the Flettner rotor and Rayleigh-Bénard convection case. Differently from
+its ancestor, Neko code is written in modern Fortran, employing dynamic memory
+management and object-oriented structure exploiting one unified interface for
+4              M. I. Andersson et al.
+
+                                                         Interface library
+    sdfgcc ax_6.sdfg
+                                           Generated Code                                              libkernel.so
+                                                Generated Device code              standard compiler
+
+                         OpenMP          CUDA           HIP             OpenCL                                        Neko
+    sdfgcc ax_7.sdfg
+                                                                                                         DaCe.h
+
+
+
+    sdfgcc ax_8.sdfg
+
+
+
+
+Fig. 2. The library is shipped with several ax.sdfg (one for each polynomial order) files.
+Additional optimization passes can be applied to ax.sdfg before compiling with sdfgcc.
+Configuration of the compilation is best controlled with DaCe environment variables.
+
+
+implementations for different back ends. Neko is based on the spectral element
+method. In this method, the simulation is divided into several elements that
+are discretized with high-order basis functions. The two main ingredients of
+the Neko code are the matrix-multiply and the gather-scatter operation. The
+matrix-multiply is typically of small size as the size depends on the order of the
+spectral element.
+
+
+3         The Spectral Element Method
+This text investigates the performance portability of a single test-kernel that
+arises in the CFD code Neko. We will investigate a reduced problem which is only
+a part of the full Navier-Stokes solver that Neko uses, namely the computational
+part that generates the matrix-free evaluation of the Poisson equation which is
+a major component. Here is the standard weak form formulation of Poisson’s
+equation, which is the starting point for any Finite Element Method (FEM)
+solver.
+                      Z                  Z
+                          ∇u : ∇v dΩ =      f v dΩ, ∀v ∈ V,                  (1)
+                                  Ω                           Ω
+
+where Ω is the domain and v any test function in V . The spectral element method
+is a FEM method based on a specific choice of elements that uses Nth -order
+Legendre polynomials li interpolated on the Gauss-Lobatto-Legendre (GLL)
+quadrature points ξ that lives on the reference element.
+
+                                        N (1 − ξ 2 LN (ξ))
+                         li (ξ) =                              ,                 ξ ∈ [−1, 1].                            (2)
+                                      (N + 1)(ξ − ξi )LN (ξi )
+The spectral element solution uh that lives in Vh can then be expressed as a
+tensor product on the reference element (ueh ),
+                                                    N
+                                                    X
+                                  ueh (ξ, η, γ) =           uijk li (ξ)lj (η)lk (γ).                                     (3)
+                                                    i,j,k
+                                       Portable High-Performance CFD with DaCe          5
+
+     4     Methodology
+
+     We compare with the kernels used in the latest release of Neko (v0.9.99). Which
+     relies on hand-written code for each supported back end. The baseline implemen-
+     tations are the CUDA and HIP implementations used in Neko. Neko supplies two
+     algorithms chosen at runtime with auto-tuning based on timing, this choice can
+     be performed by setting NEKO_AUTOTUNE to the preferred method (1D or KSTEP),
+     the difference between the implementations are mainly related to how to best
+     utilize the shared memory of the GPU.
+
+
+     4.1   Integration With Neko
+
+     In Fig. 2 we have a diagram to show the different steps from the generation
+     of the SDFG to the compilation of the final library linked to Neko. Neko was
+     designed with performance portability in mind – that is, it was created with
+     the intention that each hardware backend should be possible to be added with
+     limited boilerplate code. In Listing 1.1 we show how the C-to-Fortran interface is
+     used in Neko, each backend’s implementation has a wrapper to the corresponding
+     execution call. As the focus is on accelerator offloading we annotate the Python
+     code with StorageType.GPU_Global to indicate that the generated SDFG’s
+     input parameters live on the device.
+
+
+1    interface
+2     subroutine dace_x_helm ( handle , wd , ud , &
+3           dxd , dyd , dzd , dxtd , dytd , dztd , &
+4           h1d , g11d , g22d , g33d , g12d , g13d , g23d , nelv , lx ) &
+5           bind (c , name = ’ __dac e_ax_h elm ’)
+6       use , intrinsic :: iso_c_binding
+7       type ( c_ptr ) , value :: handle
+8       type ( c_ptr ) , value :: wd , ud
+9       type ( c_ptr ) , value :: dxd , dyd , dzd
+10      type ( c_ptr ) , value :: dxtd , dytd , dztd
+11      type ( c_ptr ) , value :: h1d , g11d , g22d , g33d , g12d , g13d , g23d
+12      integer ( c_int ) :: nel , lx
+13    end subroutine dace_ax_helm
+14   end interface
+
+     Listing 1.1. The interface with a backend library using device pointers. In this case
+     for the DaCe implementation of the kernel. The DaCe implementation does not require
+     any boilerplate wrapping code for different GPU backends.
+
+
+
+
+     4.2   The Kernel Expressed in DaCe
+
+     DaCe is in principle meant to represent kernels as close to the mathematical
+     formulation as possible and offloads optimizations to the compiler-like infrastruc-
+     ture of the intermediate representation SDFG. In order to work with the current
+     code-base we have started from an existing implementation and simplified it. The
+     6        M. I. Andersson et al.
+
+
+1    dtype = dace . float64
+2    @dace . program ()
+3    def ax ( wd : dtype [ ne , lx , lx , lx ] , ud : dtype [ nel , lx , lx , lx ] ,
+4          dxd : dtype [ lx , lx ] ,              dyd : dtype [ lx , lx ] ,
+5          dzd : dtype [ lx , lx ] ,              dxtd : dtype [ lx , lx ] ,
+6          dytd : dtype [ lx , lx ] ,             dztd : dtype [ lx , lx ] ,
+7          g11d : dtype [ nel , lx , lx , lx ] , g22d : dtype [ nel , lx , lx , lx ] ,
+8          g33d : dtype [ nel , lx , lx , lx ] , g12d : dtype [ nel , lx , lx , lx ] ,
+9          g13d : dtype [ nel , lx , lx , lx ] , g23d : dtype [ nel , lx , lx , lx ])
+10         h1d : dtype [ nel , lx , lx , lx ]) :
+11
+12        # Temp    arrays
+13        stmp      = np . empty (( nel , lx , lx , lx ) , dtype = dtype )
+14        rtmp      = np . empty (( nel , lx , lx , lx ) , dtype = dtype )
+15        ttmp      = np . empty (( nel , lx , lx , lx ) , dtype = dtype )
+16        urtmp     = np . empty (( nel , lx , lx , lx ) , dtype = dtype )
+17        ustmp     = np . empty (( nel , lx , lx , lx ) , dtype = dtype )
+18        uttmp     = np . empty (( nel , lx , lx , lx ) , dtype = dtype )
+19
+20        # First map over all elements for each spatial dimension
+21        for e , k , j , i in dc . map [0: ne ,0: lx ,0: lx ,0: lx ] @ScheduleType . GPUdevice :
+22            rtmp [e ,k ,j , i ] = 0.0
+23            stmp [e ,k ,j , i ] = 0.0
+24            ttmp [e ,k ,j , i ] = 0.0
+25
+26             # Sequential most inner loop
+27             for l in range ( lx ) :
+28                rtmp [e ,k ,j , i ] = rtmp [e ,k ,j , i ]+ dxd [l , i ]* ud [e ,k ,j , l ]
+29                stmp [e ,k ,j , i ] = stmp [e ,k ,j , i ]+ dyd [l , j ]* ud [e ,k ,l , i ]
+30                ttmp [e ,k ,j , i ] = ttmp [e ,k ,j , i ]+ dzd [l , k ]* ud [e ,l ,j , i ]
+31
+32             G00 = g11d [e ,k ,j , i ]; G01 = g12d [e ,k ,j , i ]; G02 = g13d [e ,k ,j , i ]
+33             G11 = g22d [e ,k ,j , i ]; G12 = g23d [e ,k ,j , i ]; G22 = g33d [e ,k ,j , i ]
+34             H   = h1d [e ,k ,j , I ]
+35             rtmp_s = rtmp [e ,k ,j , I ]
+36             stmp_s = stmp [e ,k ,j , I ]
+37             ttmp_s = ttmp [e ,k ,j , i ]
+38
+39              urtmp [e ,k ,j , i ] = H * ( G00 * rtmp_s + G01 * stmp_s + G02 * ttmp_s ])
+40              ustmp [e ,k ,j , i ] = H * ( G01 * rtmp_s + G11 * stmp_s + G12 * ttmp_s ])
+41              uttmp [e ,k ,j , i ] = H * ( G02 * rtmp_s + G12 * stmp_s + G22 * ttmp_s ])
+42
+43        # Second map over all elements for each spatial dimension
+44        for e2 , k2 , j2 , i2 in dc . map [0: ne ,0: lx ,0: lx ,0: lx ] @ScheduleType . GPUdevice :
+45            wd [ e2 , k2 , j2 , i2 ] = 0.0
+46            for l2 in range ( lx ) :
+47                 wd [ e2 , k2 , j2 , i2 ] = wd [ e2 , k2 , j2 , i2 ] + dxtd [ l2 , i2 ]* urtmp [ e2 , k2 , j2 , l2 ]
+48                 wd [ e2 , k2 , j2 , i2 ] = wd [ e2 , k2 , j2 , i2 ] + dytd [ l2 , j2 ]* ustmp [ e2 , k2 , l2 , i2 ]
+49                 wd [ e2 , k2 , j2 , i2 ] = wd [ e2 , k2 , j2 , i2 ] + dztd [ l2 , k2 ]* uttmp [ e2 , l2 , j2 , i2 ]
+
+     Listing 1.2. The DaCe kernel written in the Python frontend, adapted from the
+     standard kernel but simplified to easily be expressed with the DaCe formalism. Note
+     the temporary arrays added on lines 12 to 17.
+
+
+
+
+     re-worked implementation can be found in Listing 1.2, note that the kernel is
+     naively split into two parallel loops over all elements (e1 and e2)
+         The SDFG IR is based on a set of primitives, that are briefly described
+     in this section. There is a human-readable visual representation of the SDFG
+     IR that will mostly be omitted in this paper, the visual representation of the
+     primitive is described in parentheses. The fundamental primitive is the state
+                                 Portable High-Performance CFD with DaCe                 7
+
+(square/rectangle) which is connected. Data movement is handled by the Memlet
+(arrow) which indicates the movement of data between containers denoted with
+an arrow in the sdfg. Parallelism is indicated by Map (split hexagon), where in
+the simplest case everything inside a map can be executed embarrassingly parallel
+or with a Write-Conflict Resolution (dotted line). The DaCe programming
+model often leads to formulations that require transient data containers (elipse)
+to be removed in an optimization step. The Tasklets (hexagon) are the smallest
+units of the sdfg and are not shown in the Fig. 3 as it is deemed too granular to
+be of interest for this study.
+
+
+4.3   Optimization With SDFG
+
+The parallelization strategy that is described in the coming section is a result of
+using a greedy approach to GPU optimization of SDFGs, merging maps when
+possible, and introducing shared memory containers when possible. The data-
+
+
+      Table 1. A brief summary to the transforms used in the coming section.
+
+       Map transformations
+       MapFusion              Fuses two consecutive maps, if the maps align.
+       MapCollapse            Collapses two nested maps into one. The new map has
+                              the union of the dimensions of the original maps
+       MapExpansion           Expands a map into the different iterators and enables
+                              a hierarchical view of parallelism.
+       MapTiling              Implements the orthogonal tiling, which is a type of
+                              nested map fission that creates tiles in every dimension
+                              of the matched map.
+       StripMining            Allows loop-fracturing which can allow vectorization
+                              and improved cache usage with loop-blocking.
+       WarpTiling             A specific transform that combines StripMining and
+                              MapTiling.
+       Data transformations
+       LocalStorage           Introduces a local transient array for caching data
+
+       Flow transformations
+       StateFusion            Fuses two states into a single state.
+       MapToForLoop           Converts map to for-loop.
+
+
+
+
+centric programming model provided by DaCe forces the programmer to write the
+kernel in a general way first, premature optimizations in the creation of the SDFG
+often hinder the ability to improve the performance by SDFG transforms. Some of
+the most common transformations are summarized in Table 1. This work focuses
+on three aspects: 1) fusing the two maps over all elements 2) block tiling along
+the spatial dimensions i, j, and k, and 3) shared memory transform to remove
+the transient data containers that were introduced when converting the kernel
+DaCe. In Fig. 3 we present the SDFG in the human-readable format before and
+after the passes described in Listing 1.3, the notable shared memory transform is
+highlighted with color.
+     8           M. I. Andersson et al.
+
+
+1    def a x _ 3 D _ o p t i m i z a t i o n _ 1 ( sdfg : dc . SDFG , lx_val : int )
+2        sdfg . a p p l y _ g p u _ t r a n s f o r m a t i o n s ()
+3        sdfg . a p p l y _ t r a n s f o r m a t i o n s ( MapExpansion ) # Expand Maps ’e ’,’i ’,’j ’,’k ’
+4        sdfg . a p p l y _ t r a n s f o r m a t i o n s ( MapCollapse ) # Recollapse Maps ’i ’ and ’j ’
+5        sdfg . a p p l y _ t r a n s f o r m a t i o n s ( MapCollapse ) # Recollapse Maps ’i , j ’ and ’k ’
+6        sdfg . replace ( ’ lx ’ , str ( lx_val ) )                        # Specify symbol to a constant
+7                                                                          # enables constant propagation
+8        entry = f i n d _ m a p _ b y _ p a r a m ( sdfg , ’e ’)
+9        exit = f i n d _ m a p _ b y _ p a r a m ( sdfg , ’k ’)
+10       exit . schedule = dc . ScheduleType . G PU _T h re ad B lo c k # Promotes thread - level
+11
+12         for arr in [ ’ ud ’ , ’ ’ , ... , ’ ’ ]:
+13            InL ocalSt orage . apply_to ( sdfg , dict ( array = arr ) , node_a = entry , node_b = exit )
+14
+15   def a x _ 3 D _ o p t i m i z a t i o n _ 2 ( sdfg : dc . SDFG , lx_val : int )
+16       entry = f i n d _ m a p _ b y _ p a r a m ( sdfg , ’ e2 ’)
+17       MapExpansion . apply_to ( sdfg , map_entry = entry )
+18       # Explicit Map collapse
+19       MapCollapse . apply_to ( sdfg , o ut e r_ ma p _e nt r y = f i n d _ m a p _ b y _ p a r a m ( sdfg ,                   ’ k2 ’) ,
+20                                                       i nn er _ ma p _e nt r y = f i n d _ m a p _ b y _ p a r a m ( sdfg ,   ’ j2 ’) )
+21       MapCollapse . apply_to ( sdfg , o ut e r_ ma p _e nt r y = f i n d _ m a p _ b y _ p a r a m ( sdfg ,                   ’ j2 ’) ,
+22                                                       i nn er _ ma p _e nt r y = f i n d _ m a p _ b y _ p a r a m ( sdfg ,   ’ i2 ’) )
+23       exit = f i n d _ m a p _ b y _ p a r a m ( sdfg , ’ k2 ’)
+24       exit . schedule = dc . ScheduleType . G PU _T h re ad B lo c k
+25
+26         for arr in [ ’ dxtd ’ , ’ ’ , ..]
+27            InL ocalSt orage . apply_to ( sdfg , dict ( array = arr ) , node_a = entry , node_b = exit )
+28
+29         # Fuse the two outer Maps ( over elements )
+30         sdfg . a p p l y _ t r a n s f o r m a t i o n s ( MapFusion )
+31         sdfg . simplify ()
+
+     Listing 1.3. The first function treats the first part of the code. It has two main tasks:
+     to promote data containers to shared memory and to prepare for the fusion of the
+     e1 and e2. The second function treats the remaining code. It has two main tasks: to
+     promote data containers to shared memory and to fuse the e1 and e2 maps.
+
+
+
+     4.4      Experimental Setup
+     This study relies on three systems with Nvidia and AMD GPUs. We have two
+     Nvidia nodes (NJ and Sleipner) in a local cluster which has previously been
+     used to evaluate the performance of Nvidia hardware A100 [16], and GH200 [15].
+     The AMD nodes are from the LUMI-G portion of the LUMI supercomputer at
+     CSC’s data center in Kajaani, Finland. The hardware and software setups are
+     summarized in Table 2 only one GCD is considered. The configuration of Neko
+     for these experiments is straightforward as there are only a few dependencies
+     required. Neko and the DaCe kernels are compiled with double. We perform
+     evaluations on nine different-sized cubical meshes with 128, 256, 512, 1024, 2048,
+     4096, 8192, 16384, and 32768 elements (NE ) and NE (lx − 1)3 unknowns per
+     problem. We perform performance measurements for 3 ≤ lx ≤ 8.
+
+
+     5      Results
+     This study evaluates the three implementations with respect to performance
+     measured in Gflops/s on the three different types of GPUs for the nine mesh
+                                          Portable High-Performance CFD with DaCe                                 9
+
+
+
+                                    Introduce
+                                    shared
+                                    data
+                                    containers
+
+                                     Shared
+                                     memory
+                                     transform
+                                                                                                         Fused
+                                                                                                       Map over
+                                                                                                           all
+                                                                                                       elements
+
+                    Global
+                     data
+                    access
+
+
+
+
+Fig. 3. An example of the human-readable IR transformed from the naive SDFG
+implementation to the 3D parallelization. A data container is eplise-shaped. The dark
+cyan represents shared memory data containers and dark pink represents global GPU
+data containers. The promotions of memory are allowed since all data movement occurs
+within the same parallel map.
+
+                      Table 2. The test systems and software setup.
+
+        System name GPU CUDA/ROCm Compiler DaCe Neko
+        NJ          A100   CUDA 11.5  GCC 12 0.15.1∗ 0.9.99
+        Sleipner    GH200 CUDA 12.5   GCC 13 0.15.1∗ 0.9.99
+        LUMI-G      MI250X ROCm 6.0.3 Cray 16 1.0.1∗∗ 0.9.99
+       * We saw significant performance degradation for recent DaCe versions (0.16 and 1.0.1) on the
+       two NVIDIA systems.
+       ** The older DaCe versions 0.15.1 and 0.16 did not generate the correct code or correct build
+       configuration on the MI250X machine.
+
+
+
+
+sizes and six polynomial orders of basis functions.
+
+
+GH200 (Fig. 4): The parallelization strategy of the DaCe implementation
+performs better than the 1D strategy for most of the mesh sizes above 2048
+elements. The KSTEP strategy performs best for most configurations although
+lx = 6 is notable as DaCe is the highest-performing strategy for the large mesh
+sizes and the highest achieved performance. It is the KSTEP strategy that has the
+highest achieved performance, this occurs for the largest mesh size and lx = 8
+which is expected. We note that the KSTEP has a distinct performance peak that
+is achieved for smaller meshes with higher lx that is followed by a sharp decrease
+in performance with respect to the number of elements followed by a slow increase.
+
+
+A100 (Fig. 5): The results from the A100 machine have a larger standard devia-
+tion due to more background processes as it is a shared node. The general trends
+are similar to the GH200; however, DaCe and KSTEP perform more similarly
+10                                M. I. Andersson et al.
+
+                                                 lx = 3       lx = 4
+
+                           4000
+  performance [Gflops/s]
+                           3000
+                           2000
+                           1000
+                              0
+                                                 lx = 5       lx = 6
+
+                           4000
+  performance [Gflops/s]
+
+
+
+
+                           3000
+                                                                            GH200
+                           2000                                               KSTEP
+                           1000                                               1D
+                                                                              dace
+                              0
+                                                 lx = 7       lx = 8
+
+                           4000
+  performance [Gflops/s]
+
+
+
+
+                           3000
+                           2000
+                           1000
+                              0
+                                      8
+                                      6
+                                      2
+                                     24
+                                     48
+                                     96
+                                     92
+
+                                       4
+                                       8
+
+                                                               8
+                                                               6
+                                                               2
+                                                              24
+                                                              48
+                                                              96
+                                                              92
+
+                                                                4
+                                                                8
+                                    12
+                                    25
+                                    51
+
+
+
+
+                                    38
+                                    76
+
+                                                             12
+                                                             25
+                                                             51
+
+
+
+
+                                                             38
+                                                             76
+                                   10
+                                   20
+                                   40
+                                   81
+
+
+
+
+                                                            10
+                                                            20
+                                                            40
+                                                            81
+                                  16
+                                  32
+
+
+
+
+                                                           16
+                                                           32
+                                                elements     elements
+
+
+Fig. 4. The performance (Gflops/s) for different mesh sizes and 3 ≤ lx ≤ 8 with the
+different implementations on a GH200 node.
+
+
+
+
+for lx < 7. For the higher lx: KSTEP performs better. The 1D implementation
+has consistently the lowest performance for large mesh sizes but also the best
+performance for very few elements. As opposed to the GH200 results the peak
+performance is often found at a small mesh size except for lx = 3. As opposed to
+the GH200 case the slow increase in performance after the dip never catches up
+to the peak performance
+
+
+MI250X (Fig. 6): We note that the DaCe performance on the MI250X is
+significantly lacking compared with the base implementation, but, notably, all
+strategies perform poorly compared with the A100 results for peak performance.
+For lx > 6 the 1D strategy performs the best for most mesh sizes, this is in stark
+contrast to the Nvidia results. For small lx the behavior is similar to the previous
+tests. The peak performance is a tie between KSTEP and 1D for a medium-sized
+mesh and lx = 8
+                                                  Portable High-Performance CFD with DaCe        11
+
+                                        lx = 3                         lx = 4
+                             2000
+    performance [Gflops/s]   1500
+                             1000
+                             500
+                               0
+                                        lx = 5                         lx = 6
+                             2000
+    performance [Gflops/s]
+
+
+
+
+                             1500
+                             1000                                                           A100
+                                                                                             KSTEP
+                             500                                                             1D
+                                                                                             dace
+                               0
+                                        lx = 7                         lx = 8
+                             2000
+    performance [Gflops/s]
+
+
+
+
+                             1500
+                             1000
+                             500
+                               0
+                                        8
+                                        6
+                                        2
+                                       24
+                                       48
+                                       96
+                                       92
+
+                                         4
+                                         8
+
+                                                             8
+                                                             6
+                                                             2
+                                                            24
+                                                            48
+                                                            96
+                                                            92
+
+                                                              4
+                                                              8
+                                      12
+                                      25
+                                      51
+
+
+
+
+                                      38
+                                      76
+
+                                                           12
+                                                           25
+                                                           51
+
+
+
+
+                                                           38
+                                                           76
+                                     10
+                                     20
+                                     40
+                                     81
+
+
+
+
+                                                          10
+                                                          20
+                                                          40
+                                                          81
+                                    16
+                                    32
+
+
+
+
+                                                         16
+                                                         32
+                                       elements                       elements
+
+
+Fig. 5. The performance (Gflops/s) for different mesh sizes and 3 ≤ lx ≤ 8 with the
+different implementations on an A100 node.
+
+
+
+6                            Related works
+
+
+Performance portability frameworks As HPC systems continue to evolve with
+diverse hardware architectures, achieving performance portability across different
+processing devices has become increasingly important. Various approaches have
+been developed to tackle this challenge. Kokkos, a widely adopted C++ library,
+offers an abstraction layer for parallel execution and memory management across
+multiple hardware platforms, including CPUs and GPUs [17]. Similarly, RAJA
+is a parallel programming framework designed to provide abstractions that
+enable performance portability across heterogeneous hardware [4]. Additionally,
+alpaka [19] supports multiple execution models, such as CUDA, OpenMP, and
+SYCL. Portable high-performance spectral element kernels and matrix
+free-kernels The spectral elements code NekRS [6] relies on OCCA kernels
+[1, 7] for portability (CUDA, HIP, OpenCL). Similar benchmark codes based
+on Nekbone has implementations for FPGA [11] and OpenCL [18]. Low-order
+stencil-based matrix-free operator was studied in the portable alpaka based
+Poisson solver [13].
+12                                  M. I. Andersson et al.
+
+                                                   lx = 3       lx = 4
+
+                             1500
+    performance [Gflops/s]
+                             1000
+                             500
+                               0
+                                                   lx = 5       lx = 6
+
+                             1500
+    performance [Gflops/s]
+
+
+
+
+                             1000                                          MI250X
+                                                                              KSTEP
+                             500                                              1D
+                                                                              dace
+                               0
+                                                   lx = 7       lx = 8
+
+                             1500
+    performance [Gflops/s]
+
+
+
+
+                             1000
+                             500
+                               0
+                                        8
+                                        6
+                                        2
+                                       24
+                                       48
+                                       96
+                                       92
+
+                                         4
+                                         8
+
+                                                                 8
+                                                                 6
+                                                                 2
+                                                                24
+                                                                48
+                                                                96
+                                                                92
+
+                                                                  4
+                                                                  8
+                                      12
+                                      25
+                                      51
+
+
+
+
+                                      38
+                                      76
+
+                                                               12
+                                                               25
+                                                               51
+
+
+
+
+                                                               38
+                                                               76
+                                     10
+                                     20
+                                     40
+                                     81
+
+
+
+
+                                                              10
+                                                              20
+                                                              40
+                                                              81
+                                    16
+                                    32
+
+
+
+
+                                                             16
+                                                             32
+                                                  elements     elements
+
+
+Fig. 6. The performance (Gflops/s) for different mesh sizes and 3 ≤ lx ≤ 8 with the
+different implementations on an MI250X node using one GCD.
+
+
+7                            Discussion and Conclusion
+We have shown an implementation of the main computational kernel of Neko’s
+matrix evaluation in DaCe with a set of optimization passes that generates code
+that is competitive with some of the hand-tuned backend-specific implementations.
+We have integrated the generated code into a large-scale solver based on modern
+Fortran. We acknowledge that further optimizations can be done in line with
+previous literature, such as other parallelization strategies, for example, 2D or
+1D parallelization strategies which are better suited for higher than lx of order
+eight. We show successful runs on AMD systems, which unfortunately leaves
+some performance on the table. This might be due to the changes in DaCe
+between version 0.15.1 and 0.16 versions which degraded performance for the
+Nvidia version compared with the Neko kernels to a similar degree as we see on
+the AMD system. To conclude the performance is comparable with the highly
+tuned Neko kernels with a single source implementation that is easily tuneable.
+
+Acknowledgments. The computations of this work were enabled by resources provided
+by the National Academic Infrastructure for Supercomputing in Sweden projects NAISS
+2024/22-531 and NAISS 2024/9-20 and by the ScaLab Group for providing access to
+                                 Portable High-Performance CFD with DaCe             13
+
+the Sleipner cluster. Financial support was provided by the Swedish e-Science Research
+Centre (SeRC) Exascale Simulation Software Initiative (SESSI).
+
+
+References
+ 1. Abdelfattah, A., Barra, V., Beams, N., Bleile, R., Brown, J., Camier, J.S., Carson,
+    R., Chalmers, N., Dobrev, V., Dudouit, Y., et al.: Gpu algorithms for efficient
+    exascale discretizations. Parallel Computing 108, 102841 (2021)
+ 2. Andersson, M.I., Markidis, S.: A case study on dace portability & performance for
+    batched discrete fourier transforms. In: Proceedings of the International Conference
+    on High Performance Computing in Asia-Pacific Region. pp. 55–63 (2023)
+ 3. Andersson, M.I., Karp, M., Markidis, S.: Towards performance portable kernels
+    for computational fluid dynamics using dace. In: Extended Abstract In The 53rd
+    International Conference on Parallel Processing Workshops (ICPP Workshops ’24)
+    (2024)
+ 4. Beckingsale, D.A.e.A.: RAJA: Portable performance for large-scale scientific appli-
+    cations. In: 2019 ieee/acm international workshop on performance, portability and
+    productivity in hpc (p3hpc). pp. 71–81. IEEE (2019)
+ 5. Ben-Nun, T., de Fine Licht, J., Ziogas, A.N., Schneider, T., Hoefler, T.: Stateful
+    dataflow multigraphs: A data-centric model for performance portability on hetero-
+    geneous architectures. In: Proceedings of the International Conference for High
+    Performance Computing, Networking, Storage and Analysis. SC ’19 (2019)
+ 6. Chalmers, N., Karakus, A., Austin, A.P., Swirydowicz, K., Warburton,
+    T.: libParanumal: a performance portable high-order finite element li-
+    brary (2022). https://doi.org/10.5281/zenodo.4004744, https://github.com/
+    paranumal/libparanumal, release 0.5.0
+ 7. Fischer, P., Min, M., Rathnayake, T., Dutta, S., Kolev, T., Dobrev, V., Camier,
+    J.S., Kronbichler, M., Warburton, T., Świrydowicz, K., et al.: Scalability of high-
+    performance pde solvers. The International Journal of High Performance Computing
+    Applications 34(5), 562–586 (2020)
+ 8. Jansson, N., Karp, M., Perez, A., Mukha, T., Ju, Y., Liu, J., Páll, S., Laure, E.,
+    Weinkauf, T., Schumacher, J., Schlatter, P., Markidis, S.: Exploring the ultimate
+    regime of turbulent rayleigh–bénard convection through unprecedented spectral-
+    element simulations. In: Proceedings of the International Conference for High
+    Performance Computing, Networking, Storage and Analysis. SC ’23, Association for
+    Computing Machinery, New York, NY, USA (2023). https://doi.org/10.1145/
+    3581784.3627039, https://doi.org/10.1145/3581784.3627039
+ 9. Jansson, N., Karp, M., Podobas, A., Markidis, S., Schlatter, P.: Neko: A modern,
+    portable, and scalable framework for high-fidelity computational fluid dynamics.
+    Computers & Fluids p. 106243 (2024)
+10. Karp, M., Massaro, D., Jansson, N., Hart, A., Wahlgren, J., Schlatter, P., Markidis,
+    S.: Large-scale direct numerical simulations of turbulence using gpus and modern
+    fortran. The International Journal of High Performance Computing Applications p.
+    10943420231158616 (2023)
+11. Karp, M., Podobas, A., Jansson, N., Kenter, T., Plessl, C., Schlatter, P., Markidis,
+    S.: High-performance spectral element methods on field-programmable gate arrays
+    : Implementation, evaluation, and future projection. In: 2021 IEEE International
+    Parallel and Distributed Processing Symposium (IPDPS). pp. 1077–1086 (2021).
+    https://doi.org/10.1109/IPDPS49936.2021.00116
+14      M. I. Andersson et al.
+
+12. Karp, M., Suarez, E., Meinke, J.H., Andersson, M.I., Schlatter, P., Markidis, S.,
+    Jansson, N.: Experience and analysis of scalable high-fidelity computational fluid
+    dynamics on modular supercomputing architectures. The international journal of
+    high performance computing applications p. 10943420241303163 (2025)
+13. Pennati, L., Andersson, M.I., Steiniger, K., Widera, R., Narwal, T., Bussmann,
+    M., Markidis, S.: A parallel and highly-portable hpc poisson solver: Preconditioned
+    bi-cgstab with alpaka (2025), https://arxiv.org/abs/2503.08935
+14. Schaad, P., Schneider, T., Ben-Nun, T., Calotoiu, A., Ziogas, A.N., Hoefler, T.:
+    Fuzzyflow: Leveraging dataflow to find and squash program optimization bugs.
+    In: Proceedings of the International Conference for High Performance Computing,
+    Networking, Storage and Analysis. SC ’23, Association for Computing Machinery,
+    New York, NY, USA (2023). https://doi.org/10.1145/3581784.3613214, https:
+    //doi.org/10.1145/3581784.3613214
+15. Schieffer, G., Wahlgren, J., Ren, J., Faj, J., Peng, I.: Harnessing integrated cpu-
+    gpu system memory for hpc: a first look into grace hopper. In: Proceedings of
+    the 53rd International Conference on Parallel Processing. p. 199–209. ICPP ’24,
+    Association for Computing Machinery, New York, NY, USA (2024). https://doi.
+    org/10.1145/3673038.3673110, https://doi.org/10.1145/3673038.3673110
+16. Svedin, M., Chien, S.W.D., Chikafa, G., Jansson, N., Podobas, A.: Benchmarking
+    the nvidia gpu lineage: From early k80 to modern a100 with asynchronous memory
+    transfers. In: Proceedings of the 11th International Symposium on Highly Effi-
+    cient Accelerators and Reconfigurable Technologies. HEART ’21, Association for
+    Computing Machinery, New York, NY, USA (2021). https://doi.org/10.1145/
+    3468044.3468053, https://doi.org/10.1145/3468044.3468053
+17. Trott, C.R., et Al.: Kokkos 3: Programming model extensions for the exascale era.
+    IEEE Transactions on Parallel and Distributed Systems 33(4), 805–817 (2021)
+18. Vincent, J., Gong, J., Karp, M., Peplinski, A., Jansson, N., Podobas, A., Jocksch,
+    A., Yao, J., Hussain, F., Markidis, S., Karlsson, M., Pleiter, D., Laure, E., Schlatter,
+    P.: Strong scaling of openacc enabled nek5000 on several gpu based hpc systems. In:
+    International Conference on High Performance Computing in Asia-Pacific Region.
+    p. 94–102. HPCAsia ’22, Association for Computing Machinery, New York, NY,
+    USA (2022). https://doi.org/10.1145/3492805.3492818, https://doi.org/10.
+    1145/3492805.3492818
+19. Zenker, E., Worpitz, B., Widera, R., Huebl, A., Juckeland, G., Knüpfer, A., Nagel,
+    W.E., Bussmann, M.: Alpaka - an abstraction library for parallel kernel acceleration.
+    IEEE Computer Society (May 2016)
+

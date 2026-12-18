@@ -1,0 +1,981 @@
+                                              The Canonical Parallel Form as a Substrate for Parallelizing
+                                                         Compilers and Agentic Optimizers
+                                                               Yakup Koray Budanaz                                                        Pratyai Mazumder
+                                                           yakupkoray.budanaz@inf.ethz.ch                                            pratyai.mazumder@inf.ethz.ch
+                                                                    ETH Zurich                                                                ETH Zurich
+                                                                Zurich, Switzerland                                                       Zurich, Switzerland
+
+                                                                Alexandru Calotoiu                                                          Torsten Hoefler
+                                                            alexandru.calotoiu@inf.ethz.ch                                             torsten.hoefler@inf.ethz.ch
+                                                                     ETH Zurich                                                                ETH Zurich
+arXiv:2609.28724v1 [cs.PF] 23 Sep 2026
+
+
+
+
+                                                                 Zurich, Switzerland                                                       Zurich, Switzerland
+                                         Abstract
+                                         Imperative code fixes an execution order the computation does not
+                                         require, and a parallelizing compiler must prove which parts of
+                                         that order it can remove. We introduce the Canonical Parallel Form
+                                         (CPF), a device-neutral program state from which every ordering
+                                         constraint our analyses prove unnecessary has been removed. CPF
+                                         is reached by output-preserving normalization, by lifting semantic
+                                         operations such as tensor contractions, and by deriving parallelism
+                                         in three levels ordered by decidability: syntactic subscript tests,
+                                         exact affine dependence tests over integer sets, and SMT queries
+                                         over non-linear integer arithmetic, which also admit parallelism
+                                         guarded behind a runtime check. Heuristics can then specialize                                                                             CPF-PPG
+                                         the canonical form for each architecture. Across 248 loop-level
+                                         reasoning kernels on an AMD MI300A, CPF reaches 4.4× over                     Figure 1: The same program in four representations. Over
+                                         Numba on its 24 Zen 4 cores and 25.4× on its CDNA 3 GPU. Against              the PPG, whose control flow is structured, the three levels of
+                                         the other auto-parallelizing optimizers, CPF is 2.9× faster on the            Sections 4.1 to 4.3 classify each loop, and the loops proven
+                                         CPU and 8.7× on the GPU than DaCe’s own auto-parallelizer, 1.9×               parallel become Parallel Do-All Loops.
+                                         faster than Pluto, and 1.5× faster than PPCG on the affine subset of
+                                         the kernels. Because the pipeline is deterministic, CPF also serves as            The few prior representations that define a parallel end state
+                                         an agent’s starting source, cutting the token cost per kernel by up           define it within one analysis domain: a given dependence graph [1]
+                                         to a factor of 2.72 while leaving the achieved speed-up unchanged,            or the affine fragment [25, 44]. Value-based graph IRs such as Sea
+                                         since the coding agents reason less about parallelism.                        of Nodes [15, 16, 21] drop the statement structure that distribu-
+                                                                                                                       tion and interchange operate on; affine models decide dependence
+                                                                                                                       exactly only within Presburger arithmetic, and their extensions
+                                         1   Introduction                                                              over-approximate or assume at runtime [7, 22, 75]; and dataflow
+                                         Parallelizing compilers analyze programs written in imperative                IRs such as the Stateful Dataflow multiGraph (SDFG) [6] transform
+                                         languages, in which the developer has already fixed a sequential              non-affine programs but do not define a state that admits no further
+                                         order that the algorithm does not require. Most intermediate rep-             parallelism. We keep the statement structure and combine these
+                                         resentations (IRs) analyze the loop structure as written, so they             forms of reasoning in one ordered pipeline.
+                                         inherit the dependences that fused statements, reused scalars, and                We call the resulting state the Canonical Parallel Form (CPF). CPF
+                                         hand-written reductions introduce. We separate two concerns. Par-             is a device-neutral PPG that keeps only the dependences no level of
+                                         allelism is derived on a device-neutral form of the program, and              the pipeline could remove, leaves sequential the loops proven to be
+                                         hardware-specific scheduling and data layout are chosen per target            sequential or the loops whose outcome is unknown, and contains no
+                                         afterwards. The device-neutral form is reached by normalization               dead code (Section 2.4). CPF is a state of an existing representation
+                                         passes that preserve the observable outputs on the admissible in-             and adds no new IR: we implement the pipeline in the data-centric
+                                         put domain (Section 2.3) and never read the target (Section 3). We            compiler framework DaCe [6], with its SDFG representation as the
+                                         express it over the Parametric Program Graph (PPG, Section 2.2),              dataflow substrate.
+                                         which uses the statement model of the static control parts polyhe-                We derive parallelism in three levels of one pipeline, ordered by
+                                         dral compilers accept [26], as the Simple Overlap Access Program              decidability, and a loop that one level cannot classify passes to the
+                                         (SOAP) model does [41]. A statement is one sequential computation             next (Figure 1). Before the levels run, semantic lifting replaces com-
+                                         with its iteration space, reads, and writes; statements let us separate       mon computations such as reductions, scans (prefix computations),
+                                         computations that happen to share a loop nest.                                stream compaction, and Einstein-summation (einsum) contractions
+                                                                                                                   1
+                                                                                                             Y. K. Budanaz, P. Mazumder, A. Calotoiu, T. Hoefler
+
+
+with their parallel operators (Section 3). Level one applies syntac-              2.2    Statements, Parameters, and Observables
+tic subscript tests [3] (Section 4.1). Level two computes the exact               A PPG is a directed acyclic graph 𝐺 = (𝑉 , 𝐸, Σ, Ω) whose nodes
+dependence relation of an affine nest with the integer set library                are data references, sequential computations, or structure nodes
+isl [76] and tests wavefront skews from a fixed list (Section 4.2).               encapsulating a nested graph: a Sequential Loop, a Branch, a Parallel
+Level three poses dependence as a Satisfiability Modulo Theories                  Do-All Loop (doall in our listings, a Map in DaCe), a Scan (parallel
+(SMT) query [54] over non-linear integer arithmetic, covering poly-               prefix), or a Reduce (parallel fold with an associative operator), each
+nomial subscripts, indirect accesses, and data-dependent guards                   carrying an iteration space or a predicate. A sequential computation
+inside the Analyzable Control Domain (ACD, Section 4.3). Every                    node with its iteration space and accesses is a statement, the unit of
+loop leaves the pipeline parallel (a Parallel Do-All Loop, whose iter-            distribution. Σ is the set of symbolic parameters, immutable inputs
+ations may run in any order), reduction-parallel, guarded (parallel               fixing sizes, access patterns and iteration spaces together with the
+under a predicate checked at loop entry, with both versions emit-                 containers a subgraph reads and does not write (Section 4.3); Ω is the
+ted), proven sequential, or unknown; the last two stay Sequential                 set of observable outputs, whose final values define the semantics.
+Loops.                                                                            Each read or write edge is annotated with the subset it accesses,
+   The target device enters only after this point, when specialization            in first-order logic over Σ and the enclosing iteration variables, so
+turns the one CPF of a program into code for each target (Section 5).             affine (A[2*i+1]), non-linear (A[i*i]) and indirect (A[idx[i]],
+The CPF can also be emitted as a self-contained translation unit in               with idx in Σ) accesses are equally expressible. A Branch evaluates
+C23 or C++20, or in CUDA or HIP for GPU kernels, with each loop                   its predicate before either arm and a loop orders its iterations;
+annotated with its outcome (Section 6).                                           otherwise nodes with no directed path between them may execute
+                                                                                  in either order.
+Contributions.
+                                                                                     A write into a data node implies a read of the container’s prior
+● A canonical program form and the transformations that reach it,                 state, which orders the writes along its version chain as Keller
+  defined over the statements of the PPG (Section 3).                             orders two operations that write a common memory cell [38]; writes
+● A parallelization pipeline of subscript tests, exact affine depen-              through two data nodes of one container are ordered by the write-
+  dence tests, and SMT-based dependence tests, ordered by de-                     after-write query of Section 4.3, an unknown answer counting as a
+  cidability, whose SMT level covers non-affine subscripts and                    dependence. The model is sound while distinct containers do not
+  data-dependent control flow inside the ACD (Sections 4.1 to 4.3);               alias, container structure is static, and control flow is explicit (see
+  a loop that no level proves parallel stays sequential.                          the companion technical report).
+● A device-neutral CPF, specialized once per target (Sections 5
+  and 6).                                                                         2.3    Equivalence and Essential Dependences
+● An evaluation on the CPU and the GPU of one AMD MI300A
+                                                                                  Two representations are equivalent when, for every input in the
+  against sequential C, Numba [42], DaCe’s own parallelization,
+                                                                                  admissible domain (the inputs the source accepts, narrowed by the
+  and the polyhedral compilers Pluto and PPCG, together with a
+                                                                                  entry predicates a transformation records, Section 4.3), they pro-
+  study of CPF as the starting source of agentic optimizers and of
+                                                                                  duce the same observable outputs: exactly for integer and pointer
+  the code they submit (Sections 6.1 and 7).
+                                                                                  values, and up to the reassociation the lifted operator table per-
+                                                                                  mits for floating-point ones (see the companion technical report).
+2     The Program Model                                                           Keller’s equivalence of parallel programs compares every memory
+CPF is a state of a program representation, so stating it needs a                 cell [38]; ours compares outputs only; Bernstein’s conditions [8]
+model: the Parametric Program Graph (PPG), defined in full in the                 suffice for two statements to be reorderable. 𝒢(𝑃) collects the PPGs
+companion technical report.                                                       equivalent to 𝑃. Flow (read-after-write) dependences are essential;
+                                                                                  anti and output dependences come from storage reuse, and renam-
+2.1    Scope and Normal Form                                                      ing removes them unless the reused location depends on data (see
+We keep the statement model of a polyhedral static control part [26],             the companion technical report). A loop is fully sequential pre-
+with array references as in Christ et al. [14] and SOAP [41], and relax           cisely when loop-carried read-after-write dependences join every
+bounds, guards and access functions from affine to first-order terms              adjacent pair of iterations; a write-after-read or write-after-write de-
+over the symbolic parameters and enclosing iteration variables:                   pendence that renaming cannot remove leaves the loop’s outcome
+a statement 𝐴0 (︀𝜙 0 (𝜓 )⌋︀ ← 𝑓 (𝐴1 (︀𝜙 1 (𝜓 )⌋︀, . . . ), which computes 𝑓       unknown; dependences within one iteration are already edges, so
+over the values its right-hand side reads and writes the result to 𝐴0 ,           the levels of Section 4 examine only loop-carried ones.
+may use non-affine and indirect subscripts in its access functions
+𝜙𝑘 , where 𝜓 is an iteration of the iteration space 𝒟.                            2.4    The Canonical Parallel Form
+    The normal form is perfect nesting where the dependences allow                A 𝑔 ∈ 𝒢(𝑃) is a CPF when three properties hold. First, the only data
+it: every statement sits in the deepest perfect nest its dependences              dependences it enforces are read-after-write constraints that may
+permit, up to the bounded rounds of the nesting pass (see the com-                hold and write-after-read or write-after-write constraints that no
+panion technical report). Once the loops are classified (Section 4.3),            level removed. Second, every iterative construct is a Parallel Do-All
+a fully sequential loop (Section 2.3 defines this precisely) is treated           Loop, a Scan, or a Reduce, except the loops the levels leave sequen-
+as one statement whose accesses are the union of its body’s, and so               tial: loops proven sequential, loops with unknown outcome, and
+is a vertex of the statement graph (Section 4.3).                                 the sequential arm of a guarded loop. Each loop proven sequential
+                                                                              2
+The Canonical Parallel Form as a Substrate for Parallelizing Compilers and Agentic Optimizers
+
+
+is minimal with respect to the dependence theory 𝒜 and the fixed pass                     report). Privatization and scalar expansion remove ordering caused
+schedule, with 𝒜 the linear and non-linear integer arithmetic with                        only by storage reuse, and read-after-write dependences remain.
+uninterpreted functions of Section 4.3: no partition witnessed by an                      The companion technical report groups these transformations by
+index-set split (Section 4.3) or by a strongly connected component                        the kind of dependence or computation they remove.
+of the computed statement dependence graph (Section 4.3) yields                              Semantic lifting recognizes operators before parallelism is de-
+a parallel block of two or more instances. Minimality is claimed                          rived. It is a special case of idiom recognition: an accumulation
+neither for a loop with unknown outcome nor for a loop whose                              into a scalar is a reduction, an accumulation into an array that the
+sequentiality query is refuted without a static split point (see the                      loop also reads at the previous index is a scan, a loop that tracks
+companion technical report). Third, it contains no dead code: every                       a value together with the index where it occurred is an argmax,
+computation lies on a path to an observable output.                                       and a loop that appends the elements passing a test to a dense
+    The second property does not make a CPF maximally parallel in                         output is a stream compaction. For a reduction, take a loop over
+Keller’s sense, that no program Keller counts as equivalent admits                        𝑖 ∈ ℬ = {𝑠, 𝑠 + 𝑡, . . . , 𝑒} with a positive constant stride 𝑡 whose only
+all its execution orders and others besides; Keller derives that prop-                    write is 𝑥 ← 𝑥 ⊕ 𝐴(︀𝑎 𝑖 + 𝑏⌋︀, where 𝑎 is a positive integer constant,
+erty from a local condition on the program’s control [38, Corollary                       𝑥 is a one-element accumulator distinct from 𝐴, and ⊕ comes from
+3.3]. The companion technical report defines these conditions and                         a fixed table of operators treated as associative and commutative:
+states which of them a PPG meets by construction and which one                            +, ×, min, max, bitwise or logical conjunction and disjunction, and
+the pipeline leaves open; a loop with outcome unknown, for instance,                      bitwise exclusive or. Treating them so permits floating-point re-
+has neither a dependence witness nor a proof of independence.                             ordering, which is the reassociation the equivalence relation of
+    The schedule is a flat list applied once; the distributing passes                     Section 2.3 admits. Floating-point min and max carry a side condi-
+terminate under the multiset measure of the companion technical                           tion, since neither is associative in the presence of NaN nor well
+report, and four passes run to a fixed point for which we give                            defined on signed zeros, so the rule applies to them only when
+no ranking function (see the companion technical report). The                             the lowering keeps the source’s NaN and signed-zero behavior.
+companion technical report defines work and depth over a PPG.                             The loop is replaced by a Reduce that folds the values 𝐴(︀𝑎 𝑖 + 𝑏⌋︀
+                                                                                          for 𝑖 ∈ ℬ with ⊕, seeded with the value that 𝑥 holds before the
+                                                                                          loop. The companion technical report gives the match conditions
+3    Statement Normalization and Semantic                                                 for scans, conditional reductions, argmax, stream compaction, the
+     Lifting                                                                              BLAS updates syrk, syr2k and symm, einsum, and transposition.
+Canonicalization produces the CPF in three phases: normalization,                            Each lifting rule pairs a syntactic pattern with side conditions:
+semantic lifting, and parallelism derivation (Figure 2). Normaliza-                       the accumulator is read nowhere else, the scanned array is not
+tion, the first, rewrites the input PPG so that equivalent spellings of                   written, and the body equals the operator’s algebraic form. Most
+a computation reach the same form. It normalizes statements and                           matchers compare graph shape and access subsets, and the scan,
+expressions, substitutes induction variables, distributes statements                      rank-𝑘 and symm matchers also evaluate the body symbolically.
+where dependences permit, and makes loop nests perfect where                              The conditions are first-order formulas over the loop’s accesses, so
+possible (Section 2.1).                                                                   the solver of Section 4.3 could also check them under its resource
+   We exclude transformations that change the computed function                           budget, as solver-backed synthesis does for divide-and-conquer
+on the admissible input domain (Section 2.3) or increase work, the                        parallelism [23, 27]; our matchers do not use it.
+number of operations the program executes, so speculative pre-                               Figure 3 shows how the rank-𝑘 matcher lifts syrk. The structural
+computation is out of scope; the companion technical report states                        check comes first. It needs an outer loop over 𝑖 whose body holds
+the admissibility condition in full. Renaming is allowed and adds                         two parts. The first writes the triangle 𝑗 ≤ 𝑖 of row 𝑖 of 𝐶. The
+the copies it needs. Work may decrease: dead-code elimination, con-                       second is a loop over 𝑘 that writes the same triangle. The matcher
+stant folding, loop-invariant code motion, and the idiom rules that                       then evaluates each part symbolically. It walks back from the write
+replace a computation with a library node, a graph node that stands                       to 𝐶(︀𝑖, 𝑗⌋︀, with 𝑗 a fresh symbol and every read from outside the part
+for a known operation such as a Basic Linear Algebra Subprograms                          a leaf. The scale part must write 𝛽 𝐶(︀𝑖, 𝑗⌋︀, and the accumulate part
+(BLAS) routine, all remove operations, which Keller’s equivalence                         must write a value whose difference from 𝐶(︀𝑖, 𝑗⌋︀ + 𝛼 𝐴(︀𝑖, 𝑘⌋︀ 𝐴(︀𝑗, 𝑘⌋︀
+of parallel programs, defined over a fixed set of operations, does                        simplifies to zero. Because the check is symbolic, a spelling such
+not admit [38]. Normalization reads no target, and it undoes source                       as C[i,j] += A[j,k] * (alpha * A[i,k]) matches too, while
+transformations that encode one. Tiling commits a loop nest to a                          a nest with the same accesses but a different product does not. The
+memory hierarchy and unrolling commits it to a vector width, so                           loop over 𝑘 supplies the sum, and 𝐴, 𝛼 and 𝛽 must not be written
+normalization untiles and rerolls such loops.                                             in the nest. Together these establish 𝐶 ← 𝛽𝐶 + 𝛼𝐴𝐴T on the lower
+   The companion technical report shows two normalization steps:                          triangle, and the nest is replaced by one Syrk node. syr2k uses the
+induction-variable substitution closes k in s122 of the Test Suite for                    same match with 𝐴(︀𝑖, 𝑘⌋︀ 𝐵(︀𝑗, 𝑘⌋︀ + 𝐵(︀𝑖, 𝑘⌋︀ 𝐴(︀𝑗, 𝑘⌋︀ as the product.
+Vectorizing Compilers (TSVC) [13, 47], and rerolling recovers the
+reduction in s31111. Distribution splits a loop along the strongly
+connected components of its statement dependence graph, at any
+nest depth, so each resulting loop is analyzed on its own; its legality                   4     Deriving Parallelism
+test uses the dependence queries of Section 4.3. Splitting can expose                     After semantic lifting has turned scans, reductions and other regis-
+parallelism that the fused source hid (see the companion technical                        tered operators into parallel forms (Section 3), parallelism is derived
+                                                                                     3
+                                                                                                             Y. K. Budanaz, P. Mazumder, A. Calotoiu, T. Hoefler
+
+
+
+
+Figure 2: The pipeline takes an imperative kernel from source form to a target-specific parallel form in four phases: normaliza-
+tion, semantic lifting, parallelism derivation, and specialization. The first three produce the CPF, and the example also shows a
+loop that stays sequential because no level proves it parallel.
+
+ 1   for i in [0:N]:
+                                                                                   A nest in which every loop carries a dependence can still be par-
+ 2       for j in [0:i+1]:
+ 3           C[i,j] = beta * C[i,j] # scale                                     allel along another direction (Figure 4). In PolyBench’s seidel-2d
+ 4       for k in [0:K]:                                                        the distance vectors (later minus earlier dependent iteration) are
+ 5           for j in [0:i+1]:                                                  (0, 1), (1, −1), (1, 0) and (1, 1), each with a strictly positive dot
+ 6               C[i,j] = C[i,j] + alpha*A[i,k]*A[j,k] # accumulate             product with (2, 1), so iterations on one line 2𝑖 + 𝑗 = 𝑡 are indepen-
+                                                                                dent, and the skew (𝑖, 𝑗) ↦ (2𝑖 + 𝑗, 𝑖) makes 𝑡 sequential and 𝑖 a
+Figure 3: syrk on the lower triangle, as the rank-𝑘 matcher                     Parallel Do-All Loop. A unimodular skew 𝑇 (an integer matrix with
+sees it.                                                                        determinant ±1, so the nest enumerates the same iterations) is legal
+                                                                                when 𝑇𝑑 is lexicographically positive for every distance 𝑑; a strictly
+                                                                                positive first component puts every dependence on 𝑡 and leaves
+                                                                                𝑖 parallel. isl tests this as the emptiness of the dependent pairs
+in three levels ordered by decidability. Level one applies syntac-
+                                                                                whose first component under 𝑇 is non-positive, and projects the
+tic subscript tests. Level two computes the dependences of affine
+                                                                                skewed bounds (see the companion technical report). Candidates
+nests exactly with isl, deciding Presburger arithmetic, and tries
+                                                                                come from a fixed list of two-dimensional skews (Section 8); a nest
+a wavefront skew, a change of loop coordinates after which one
+                                                                                no candidate parallelizes passes to level three.
+loop carries every dependence and the loop inside it is parallel.
+Level three states dependence as an SMT query in non-linear inte-
+                                                                                 1   for i in [1:N-1]:
+ger arithmetic, undecidable in general, which covers polynomial
+                                                                                 2       for j in [1:N-1]:
+subscripts, indirect accesses and data-dependent guards within the               3           A[i,j] = (A[i-1,j-1] + A[i-1,j] + A[i-1,j+1]
+ACD (Section 4.3) and runs under a resource budget. A loop reaches               4                  + A[i,j-1] + A[i,j] + A[i,j+1]
+a level only if no earlier level decided it, and leaves the pipeline par-        5                  + A[i+1,j-1] + A[i+1,j] + A[i+1,j+1]) / 9
+allel, reduction-parallel, guarded, proven sequential, or unknown               (a) Before: one sweep of the input. Both loops carry a dependence.
+(Section 4.3). The companion technical report gives the complete
+                                                                                 1   for t in [3:3*N-5]: # t = 2i + j, in order
+rules.                                                                           2       doall i in [max(1, [︂(𝑡 − 𝑁 + 2)⇑2⌉︂) :
+                                                                                 3                  min(N-2, ⟨︀(𝑡 − 1)⇑2⧹︀) + 1]:
+4.1      Level One: Subscript Tests                                              4           j = t - 2*i
+                                                                                 5           A[i,j] = ... # same body
+In A[i] = B[i] + A[i]*C[i] every access to A uses the subscript i,
+so no two iterations touch the same element and the loop becomes                (b) seidel-2d after wavefront skewing. Each line 2𝑖 + 𝑗 = 𝑡 is a Parallel
+                                                                                Do-All Loop, with bounds projected by isl.
+a Parallel Do-All Loop without a solver query: the single-index-
+variable (SIV) case with distance zero. A[2*i] and A[2*i+1] are
+disjoint because 2𝑖 = 2𝑖 ′ + 1 has no integer solution, as the greatest-        Figure 4: Level two: wavefront skewing of one sweep of the
+common-divisor (GCD) test shows [3]. The companion technical                    seidel-2d stencil. The PolyBench kernel wraps this sweep
+report lists the tests.                                                         in a time loop, whose distance vectors are three-dimensional;
+                                                                                level two tests two-dimensional skews only (Section 8), so it
+                                                                                leaves that nest sequential.
+4.2      Level Two: Exact Affine Dependence Tests
+When the subscripts and bounds of a nest are affine in the iteration
+variables and parameters, level two computes each loop’s depen-
+dence relation with isl [76], exactly, including floor division and             4.3      Level Three: SMT-Based Dependence Tests
+modulo by constants. An empty relation makes the loop parallel; a               Level three takes the loops whose subscripts or guards are not
+relation holding every pair of adjacent iterations makes it proven              affine, such as s171 (Figure 5a), whose write a[i*inc] multiplies
+sequential, as in A[i] = A[i-1]*A[i-1] + B[i].                                  the iterator by a parameter.
+                                                                            4
+The Canonical Parallel Form as a Substrate for Parallelizing Compilers and Agentic Optimizers
+
+
+ 1   for i in [0:N]:
+                                                                                              Loop distribution. Restricted to two statements, the same con-
+ 2       a[i*inc] += b[i]
+                                                                                          flict condition gives a loop-independent and a loop-carried edge,
+(a) Before: the write index multiplies the iterator by the symbol inc.                    each present when its query is satisfiable, so indirect and data-
+ 1   if inc != 0: # injective, by Z3                                                      dependent accesses produce edges as affine ones do. The strongly
+ 2       doall i in [0:N]:                                                                connected components of the statement graph are the finest legal
+ 3           a[i*inc] += b[i]
+                                                                                          distribution [58, 78]. The implementation’s partition is coarser, be-
+ 4   else: # every write hits a[0]
+ 5       @reduce(+, a[0])                                                                 cause an unknown edge is kept and edges are built per array; both
+ 6       doall i in [0:N]:                                                                only merge components, so the result stays legal and the minimality
+ 7           a[0] += b[i]                                                                 clause of Section 2.4 holds up to them (see the companion technical
+          (b) After: both forms behind a check at loop entry.                             report).
+
+Figure 5: Level three: TSVC s171. The solver proves the write
+                                                                                          5      Specializing to a Device
+injective when inc ≠ 0 and finds colliding iterations when                                Canonicalization reads no target: it names no thread count, mem-
+inc = 0, where the loop is a reduction into a[0].                                         ory space or execution model. Specialization lowers CPF once per
+                                                                                          device, and most of that work is standard code generation. Where
+                                                                                          two correct forms with different degrees of parallelism exist, canon-
+    Dependence as satisfiability. Each dependence question is                             icalization takes the one of lower depth, the length of the longest
+a satisfiability query to Z3 [20]: two iterations conflict when one                       chain of dependent operations, at the cost of the extra work and
+writes an element the other reads or writes. For s171 the query                           memory that form needs. The rule makes the output independent
+asks for 𝑗 ≠ 𝑘 in range with 𝑗 ⋅ inc = 𝑘 ⋅ inc, satisfiable exactly                       of the device, and it does not produce the fastest form on a given
+when inc = 0 and the range holds two iterations. The queries                              device. The anti-dependence of Figure 6a is the clearest case, and
+use linear and non-linear integer arithmetic with uninterpreted                           Figure 6 shows both lowerings of it.
+functions [9]; read-only index and guard arrays are read-only SMT
+arrays (see the companion technical report). We write 𝒜 for this                           1    for i in [0:N-K]:
+theory. A query that exhausts its budget returns unknown (see the                          2        A[i] = f(A[i], A[i+K])
+companion technical report).                                                               (a) Input: iteration 𝑖 − 𝐾 reads A[i] before iteration 𝑖 overwrites it.
+    The analyzable control domain. A Loop node with its body
+                                                                                           1    doall c in [0:T]: # seam of c: the K cells
+lies in the Analyzable Control Domain (ACD) when its branch con-                           2        hi = min((c+1)*C, N-K) # after chunk c, saved first
+ditions, bounds and access functions are written over parameters,                          3        seam[c, 0:K] = A[hi:hi+K]
+enclosing iteration variables, and containers the subgraph does not                        4    doall c in [0:T]:
+write; if (B[i] > 0) stays analyzable while the subgraph does                              5        lo, hi = c*C, min((c+1)*C, N-K)
+                                                                                           6        for i in [lo:hi]: # in order inside a chunk
+not write B. A loop outside the ACD is unknown.
+                                                                                           7            r = A[i+K] if i+K < hi else seam[c, i+K-hi]
+    Loop outcomes. A loop is parallel when no two iterations con-                          8            A[i] = f(A[i], r)
+flict; reduction-parallel when every conflict is a recognized reduc-
+tion, as in the inc = 0 branch of s171; guarded when both versions                        (b) CPU: chunks run in parallel and each chunk runs in order. Only
+                                                                                          reads that cross a chunk boundary need a saved value, so 𝑇 ⋅ 𝐾 seam
+are emitted behind an entry check (Section 4.3); proven sequen-
+                                                                                          cells are buffered.
+tial when the sequentiality query holds, that is when a carried
+read-after-write dependence joins every pair of adjacent iterations                        1    snap = copy(A)
+                                                                                           2    doall i in [0:N-K]:
+(Section 2.3); and unknown when a query exhausts its budget or                             3        A[i] = f(snap[i], snap[i+K])
+the loop lies outside the ACD. A refuted sequentiality query whose
+break point depends on data gives no static split (see the companion                      (c) GPU, and the CPF default: one full copy leaves no ordering inside
+                                                                                          the loop.
+technical report); we report such a loop as refuted without a split.
+This loop, like every proven-sequential and unknown loop, stays a
+Sequential Loop, though an unknown loop may still be parallel in                          Figure 6: Specializing an anti-dependence with chunk size 𝐶
+fact (see the companion technical report). The companion technical                        and 𝑇 = [︂(𝑁 − 𝐾)⇑𝐶⌉︂ chunks. CPF keeps the snapshot (c), and
+report works four loops through by hand.                                                  CPU specialization rewrites it into chunks (b).
+    Guarded loops. Some proofs hold only under a predicate evalu-
+able at loop entry. For s171 both versions are emitted behind inc ≠ 0                        Canonicalization resolves the anti-dependence by copying A
+(Figure 5b), classically loop versioning, and each is correct under                       before the loop (Figure 6c). The copy is valid for every 𝑁 and every
+its own condition; since 𝑗 ⋅ inc = 𝑘 ⋅ inc with 𝑗 ≠ 𝑘 forces inc = 0,                     𝐾 ≥ 0, and leaves a loop with no carried dependence. For 𝐾 < 0 the
+a negative stride is parallel as well. Other predicates state that                        read A[i+K] reaches an element an earlier iteration wrote, so the
+an index array is injective over the range, or that the offset 𝐾 in                       dependence is a flow dependence and the snapshot would change
+a[(i+K) % N] is below 𝑁 . When no original version remains after                          the computed values. The nonnegativity of 𝐾 is one of the entry
+canonicalization, the program checks the predicate at entry and                           predicates of Section 4.3; when the sign of 𝐾 is not known and
+traps if it fails, which narrows the admissible inputs (Section 2.3).                     the entry check is disabled, specialization keeps the sequential
+Signed integer parameters are assumed nonnegative, a premise the                          form. The chunked form (Figure 6b) buffers only the seams. The
+entry check enforces (see the companion technical report).                                last 𝐾 iterations of chunk 𝑐 read the 𝐾 cells that follow the chunk,
+                                                                                     5
+                                                                                                           Y. K. Budanaz, P. Mazumder, A. Calotoiu, T. Hoefler
+
+
+called the seam of chunk 𝑐. The following chunks may already have              parallel or reduction-parallel, or guarded by a runtime check. A
+overwritten them, so every seam is copied before the chunks run.               loop that stays sequential names the dependence that keeps it
+The chunked form is expected to perform better on a CPU, where                 sequential, which the agent can then remove (see the companion
+each chunk runs in order on its own thread, and worse on a GPU,                technical report).
+where the order inside each chunk and the barrier between the copy
+and the update require synchronization between threads (see the
+companion technical report). The chunked form is the CPU default
+and its crossover in 𝐾 and 𝑁 is not measured. Specialization ships             7     Evaluation
+a fixed rule in two situations: when one form is expected to win               We measure the speed-up the parallelism in CPF buys on a CPU and
+on every target we consider, and, as here, when choosing between               a GPU, what CPF changes for agentic optimizers, and how much of
+two forms would need a cost model the shipped pipeline does not                each kernel the form runs in parallel.
+evaluate.
+   On a CPU, specialization emits the chunked form, and a fork/join
+cost model makes a Parallel Do-All Loop sequential whenever its
+symbolic work falls below a threshold scaled by the host’s core                7.1    Methodology
+count. On a GPU, the current implementation offloads the outermost             Corpora. The pipeline runs on 248 loop-level reasoning kernels,
+Parallel Do-All Loop of a nest, which puts the largest workload into           each one to a few loop nests whose parallelism turns on depen-
+each launch. A multi-level mapping onto grid and block dimensions              dence reasoning: 150 adapted from TSVC-2 [47] and 98 we wrote
+is possible and not implemented. A data-location analysis places               to exercise fusion, wavefront skewing, scan and argmax lifting,
+each array on the host or the device, and scalars stay on the host             write-after-read removal, and scatter injectivity. Every summary
+(see the companion technical report).                                          is taken over all 248; a focus set of 40, 26 from TSVC-2 and 14 of
+   Choices left to agentic optimizers. The remaining specializa-               ours, is shown kernel by kernel. The agentic study uses the 40 focus
+tion choices depend on the machine and the workload, so we leave               kernels.
+them to an optimizer that can measure their cost. Load balancing                   Compilers. Numba [42] over the NumPy source (njit with
+of a triangular nest (see the companion technical report), the loop            parallel=True) is the denominator on both devices; on the 6 ker-
+order of a distributed nest (see the companion technical report),              nels Numba does not verify, auto-parallelized C is. On the CPU
+and hoisting of parallel regions are implemented in DaCe but are               we compare DaCe’s own parallelization, CPF lowered through the
+not part of the shipped specialization; the companion technical                same DaCe backend, and Pluto [12]; on the GPU, DaCe’s GPU par-
+report lists the other target-dependent choices and recordsthe scan            allelization, CPF specialized for the GPU, and PPCG [77], whose
+against a sequential loop of parallel loops. CPF is offered to such            CUDA output is translated to HIP. Pluto and PPCG read the same C
+optimizers as a tool (Section 6.1).                                            translation, in which each affine nest is a static control part; a data-
+                                                                               dependent branch whose arms are assignments is if-converted into
+6     Implementation                                                           predicated assignments, and a guard that encloses a loop or a break
+                                                                               stays outside. GCC and LLVM compile every C baseline with asso-
+We implement CPF in DaCe as a fixed sequence of passes over its
+                                                                               ciative math enabled; Numba is not held to the same floating-point
+data-centric SDFG representation [6] (see the companion technical
+                                                                               contract, so part of any ratio over Numba is permitted reassociation
+report). For parallelism, level one applies subscript tests, level two
+                                                                               rather than derived parallelism.
+computes the dependence relations of affine nests with isl [76]
+                                                                                   Measurement. Everything runs on one AMD MI300A, one ker-
+through its Python binding islpy, and level three calls the Z3 SMT
+                                                                               nel at a time: CPU code on its 24 Zen 4 cores, GPU code on its
+solver [20] under a fixed resource budget.
+                                                                               CDNA 3 GPU with inputs and outputs resident on the device. A
+   Source rendering. CPF is emitted as ordinary source: a self-
+                                                                               compiler’s time is the median of the 10 timed samples of one mea-
+contained translation unit in C23 or C++20, plus a CUDA or HIP
+                                                                               surement job, and each kernel and compiler is measured in one
+unit for GPU kernels, in which each loop carries its outcome as a
+                                                                               such job. We keep the success rate, the kernels a compiler answers
+comment (see the companion technical report).
+                                                                               correctly, apart from the speed-up, the geometric mean of the per-
+                                                                               kernel ratios 𝑡 Numba ⇑𝑡 over the kernels it solved, with a 95% t interval
+6.1    Use by Agentic Optimizers                                               in log space [34]; an unanswered kernel enters no speed-up. That
+We provide CPF as a tool and as a skill, an instruction file the agent         interval measures spread across kernels, not across runs, so a kernel
+loads, to agentic optimizers: large language model (LLM) agents that           counts as a win or a loss only outside a one percent band. An agent’s
+rewrite a kernel and measure the result. LLMs generate parallel code           submission is timed against the same baseline on 4 inputs with 5
+less reliably than serial code [55]. Our hypothesis is that establishing       runs per side after a warmup; an input counts its median ratio when
+the legality of each loop before the agent starts removes work the             a one-sided Mann-Whitney test gives 𝑝 < 0.1 and 1 otherwise, and
+agent is unreliable at. Section 7.4 tests that hypothesis: the form            the kernel scores the geometric mean over its inputs. Per kernel
+leaves the number of solved kernels unchanged, and what it changes             and setup the newest submission graded under this rule counts.
+is the cost of an answer. An agent receives CPF either as its starting         Token cost is billed as (1, 0.1, 1) over fresh, cached and generated
+source or from a tool it calls per kernel. The pass schedule is fixed,         tokens of the final attempt; we report the geometric mean of paired
+so the agent selects no passes. A loop whose outcome is unknown                per-kernel ratios, for the typical kernel, and the ratio of totals with
+stays sequential, so every loop the tool marks parallel is proven              a paired bootstrap interval, for the campaign.
+                                                                           6
+The Canonical Parallel Form as a Substrate for Parallelizing Compilers and Agentic Optimizers
+Speed-up over Numba
+
+
+
+
+                         64x
+                         16x
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     5.8x
+                          4x
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     2.0x
+                          1x                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         1.2x
+
+                        0.25x
+                      0.0625x
+                                  Argmax Index
+                                                 Compaction
+                                                              Early Break
+                                                                            Write-After-Rd
+                                                                                             Diamond Fusion
+                                                                                                              Fuse Hoist Ifs
+                                                                                                                               Fuse Stencil
+
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      TSVC vag
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              TSVC vtvtv
+                                                                                                                                              Quasi-Affine
+                                                                                                                                                             Affine Scan
+                                                                                                                                                                           Dup Scatter
+                                                                                                                                                                                         Ragged Reduce
+
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           Runtime Dist
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          Wavefront Skew
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           Tri Wavefront
+                                                                                                                                                                                                         TSVC s115
+                                                                                                                                                                                                                     TSVC s119
+                                                                                                                                                                                                                                 TSVC s1232
+                                                                                                                                                                                                                                              TSVC s1244
+                                                                                                                                                                                                                                                           TSVC s152
+                                                                                                                                                                                                                                                                       TSVC s2233
+                                                                                                                                                                                                                                                                                    TSVC s2275
+                                                                                                                                                                                                                                                                                                 TSVC s231
+                                                                                                                                                                                                                                                                                                             TSVC s233
+                                                                                                                                                                                                                                                                                                                         TSVC s235
+                                                                                                                                                                                                                                                                                                                                     TSVC s252
+                                                                                                                                                                                                                                                                                                                                                 TSVC s255
+                                                                                                                                                                                                                                                                                                                                                             TSVC s2710
+                                                                                                                                                                                                                                                                                                                                                                          TSVC s275
+                                                                                                                                                                                                                                                                                                                                                                                      TSVC s311
+                                                                                                                                                                                                                                                                                                                                                                                                  TSVC s3110
+                                                                                                                                                                                                                                                                                                                                                                                                               TSVC s3111
+                                                                                                                                                                                                                                                                                                                                                                                                                            TSVC s3112
+                                                                                                                                                                                                                                                                                                                                                                                                                                         TSVC s316
+                                                                                                                                                                                                                                                                                                                                                                                                                                                     TSVC s318
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                 TSVC s319
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                             TSVC s323
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 TSVC vpvts
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         TSVC s4112
+
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           Geomean
+                                                                                                                                  DaCe                                                              Canonical Parallel Form                                                                                                           Pluto                                                 No Verified Answer (Drawn at 1x)
+
+
+Figure 7: Speed-up over Numba on the 40 focus kernels on the 24 Zen 4 cores of an AMD MI300A, log2 axis. A hollow mark at
+1× is a kernel without a verified answer; the Geomean column is over solved kernels, with 95% intervals.
+Speed-up over Numba
+
+
+
+
+                        256x
+                         64x
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     32.5x
+                         16x
+                          4x                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         2.0x
+                          1x                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         1.5x
+
+                        0.25x
+                      0.0625x
+                                  Argmax Index
+                                                 Compaction
+                                                              Early Break
+                                                                            Write-After-Rd
+                                                                                             Diamond Fusion
+                                                                                                              Fuse Hoist Ifs
+
+
+
+
+                                                                                                                                                                                         Ragged Reduce
+                                                                                                                               Fuse Stencil
+
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      TSVC vag
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              TSVC vtvtv
+                                                                                                                                              Quasi-Affine
+                                                                                                                                                             Affine Scan
+                                                                                                                                                                           Dup Scatter
+
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           Runtime Dist
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          Wavefront Skew
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           Tri Wavefront
+                                                                                                                                                                                                         TSVC s115
+                                                                                                                                                                                                                     TSVC s119
+                                                                                                                                                                                                                                 TSVC s1232
+                                                                                                                                                                                                                                              TSVC s1244
+                                                                                                                                                                                                                                                           TSVC s152
+                                                                                                                                                                                                                                                                       TSVC s2233
+                                                                                                                                                                                                                                                                                    TSVC s2275
+                                                                                                                                                                                                                                                                                                 TSVC s231
+                                                                                                                                                                                                                                                                                                             TSVC s233
+                                                                                                                                                                                                                                                                                                                         TSVC s235
+                                                                                                                                                                                                                                                                                                                                     TSVC s252
+                                                                                                                                                                                                                                                                                                                                                 TSVC s255
+                                                                                                                                                                                                                                                                                                                                                             TSVC s2710
+                                                                                                                                                                                                                                                                                                                                                                          TSVC s275
+                                                                                                                                                                                                                                                                                                                                                                                      TSVC s311
+                                                                                                                                                                                                                                                                                                                                                                                                  TSVC s3110
+                                                                                                                                                                                                                                                                                                                                                                                                               TSVC s3111
+                                                                                                                                                                                                                                                                                                                                                                                                                            TSVC s3112
+                                                                                                                                                                                                                                                                                                                                                                                                                                         TSVC s316
+                                                                                                                                                                                                                                                                                                                                                                                                                                                     TSVC s318
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                 TSVC s319
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                             TSVC s323
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 TSVC vpvts
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         TSVC s4112
+
+
+
+
+                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           Geomean
+                                                                                DaCe                                                                     Canonical Parallel Form                                                                                                                   PPCG (CUDA via hipify)                                                                                                         No Verified Answer (Drawn at 1x)
+
+
+                                Figure 8: As Figure 7, on the CDNA 3 GPU of the same MI300A; PPCG’s CUDA output is translated to HIP.
+
+
+ 7.2                     Speed-Up on the CPU                                                                                                                                                                                                                                                                                                 an inner recurrence down column i. The guard encloses a loop,
+Over all 248 kernels CPF succeeds on every kernel and reaches                                                                                                                                                                                                                                                                                so Pluto’s static control part is the j recurrence alone: it emits no
+4.39× over the baseline (95% CI 3.63–5.31), winning on 216, losing                                                                                                                                                                                                                                                                           parallel loop, Clang cannot vectorize the column walk, and the
+on 19 and tying on 13. DaCe’s own parallelization succeeds on 245                                                                                                                                                                                                                                                                            kernel runs on one core in 670 ms. Numba runs the same walk with
+at 1.52× (1.33–1.72), and CPF is 2.87× faster on the kernels both                                                                                                                                                                                                                                                                            i as a prange on 24 cores in 31 ms, which is where Pluto’s 0.05×
+answer (2.43–3.39). Pluto succeeds on 121 at 1.65× (1.34–2.04), and                                                                                                                                                                                                                                                                          comes from. In the CPF the guard stays inside the ACD, because the
+CPF is 1.91× faster on those (1.57–2.33). The kernels we wrote favor                                                                                                                                                                                                                                                                         nest never writes aa[0][:]; level three proves i parallel, and the
+the form more than TSVC-2 does, 5.69× against 3.71×, since they                                                                                                                                                                                                                                                                              form interchanges the nest so the parallel loop runs over contigu-
+exercise the mechanisms this paper contributes. On the focus set                                                                                                                                                                                                                                                                             ous elements, reaching 1.18×. On the focus set, canonicalizing first
+(Figure 7) CPF reaches 5.82×, DaCe 1.20× (0.95–1.51), and Pluto                                                                                                                                                                                                                                                                              stays slower than Numba on tsvc_2_s2710 (0.60×), tsvc_2_vag
+2.00× on the 22 it solves. Over sequential C, CPF reaches 5.85× on                                                                                                                                                                                                                                                                           and tsvc_2_s4112 (0.97 and 0.98×).
+the CPU (5.13–6.68) and 33.82× on the GPU. Over auto-parallelized
+C on the same cores, CPF reaches 2.92× (2.50–3.43), DaCe’s own                                                                                                                                                                                                                                                                               7.3                             Speed-Up on the GPU
+parallelization 1.00×, and Pluto 1.37× on the kernels it solves.                                                                                                                                                                                                                                                                             The same CPF, specialized for the GPU, succeeds on all 248 kernels
+    The compilers separate where the written order hides the paral-                                                                                                                                                                                                                                                                          at 25.37× over the CPU baseline (19.74–32.61) and is 5.78× faster
+lelism. tsvc_2_s1232 runs 67.7× faster than Numba after canonical-                                                                                                                                                                                                                                                                           than its CPU specialization. DaCe’s GPU parallelization succeeds
+ization and 0.78× without it. The sum into a scalar of tsvc_2_s311                                                                                                                                                                                                                                                                           on 244 at 2.85×, and CPF is 8.65× faster on those (6.26–11.95). PPCG
+becomes a Reduce at 20.4×, where Pluto, which recognizes no reduc-                                                                                                                                                                                                                                                                           succeeds on 78 at 12.38× (9.19–16.68), losing to the baseline on 4,
+tion, stays at 1.00×. In tsvc_2_s275, if (aa[0][i] > 0) guards                                                                                                                                                                                                                                                                               and CPF is 1.48× faster on those 78 (1.07–2.05). On the focus set
+                                                                                                                                                                                                                                                                                                                                             (Figure 8) PPCG answers 10 kernels, and CPF is faster on each of
+                                                                                                                                                                                                                                                                                                                             7
+                                                                                                                               Y. K. Budanaz, P. Mazumder, A. Calotoiu, T. Hoefler
+
+
+
+              (higher is better)   16x                                                              source its agent started from. Qwen3.8-27B submits the rendered
+                                                                                                    CPF unchanged on 12 of the 31 kernels whose submitted text is
+                  Speed-Up
+                                                                     *
+                                    4x                                                              stored, and on those 12 it reaches 1.55× its own answer without
+                                                                                                    the form, against 1.05× on the kernels where it edits the form;
+                                 1x                                                                 accepting a form that is already parallel is both its speed-up and its
+                                 40                                                                 token saving. GPT-OSS-120B and Kimi-K2.7-Code rewrite almost
+                                 30
+                  Completed
+
+
+
+
+                                                                                                    every kernel, submitting the form unchanged once and twice. The
+                    Tasks
+
+
+
+
+                                 20                                                                 form still shapes what they write. Starting from it, GPT-OSS-120B
+                                 10                                                                 submits an OpenMP simd clause on 23 of 32 kernels against 12 of 39
+                                  0                                                                 without it, Qwen3.8-27B on 17 of 31 against 1 of 36, and Kimi-K2.7-
+                                 1M                                                         +
+      Token Cost, Billed
+
+
+
+
+                                                                                                    Code on 14 of 36 against 6 of 37, while hand-written intrinsics fall,
+       (lower is better)
+
+
+
+
+                               500k          +                                                      for Qwen3.8-27B from 21 kernels to 10. Kimi-K2.7-Code pays more
+          (1, 0.1, 1)
+
+
+
+
+                               200k                                                                 because it edits the given form in place. On seven kernels with a
+                               100k                                                                 control run from the same period it makes 27 file edits against 1 and
+                                50k                                                                 56 file reads against 25, returning 3.4 times as much text, with 44%
+                                         C Qwen3.8-27B
+                                           GPT-OSS-120B
+                                                               C                      C             more reasoning. Every later turn re-sends that context, so each turn
+                                            Kimi-K2.7-Code
+                                            Canonical Parallel Form as Source                       carries 32% more, although the rendered CPF is a quarter the size
+                                            Without CPF                                             of the C source. Offering the form as a reference the agent queries
+                                            Speed-Up, 95% CI
+                                            Token Cost, 95% CI                                      through the tool of Section 6.1, rather than as the file it edits, is the
+                                            * Speed-Up Change Significant (BH p < 0.05)
+                                            + Token Cost Change Significant (BH p < 0.05)           variant to measure next. The submissions of both setups are in the
+                                                                                                    artifact.
+Figure 9: CPF as the starting source on the 40 focus kernels
+(hollow: without CPF, filled: with it): geometric-mean speed-
+up over Numba on solved kernels, kernels solved, and billed
+                                                                                                    7.5    Discussion
+tokens per kernel, with 95% intervals. ∗ and + mark a paired                                        Where Pluto is faster: tiling. Pluto is faster than CPF on 44 of
+change significant after Benjamini-Hochberg correction.                                             the 121 kernels it answers, by more than one percent on 31. On the
+                                                                                                    focus set it wins by more than ten percent on four kernels, and each
+                                                                                                    time the difference is tiling. In the triangular solve tsvc_2_s115,
+them. The GPU form loses to its own CPU specialization on 38                                        1.92× faster, CPF runs the inner loop as a Parallel Do-All Loop under
+kernels, by the widest margin on versioned_distance_update                                          a sequential outer loop, one shrinking barrier-separated step per
+and ext_break_capture, which run at about half their CPU speed-                                     row, while Pluto runs 32 × 32 tiles as a wavefront that synchro-
+up.                                                                                                 nizes once per block diagonal and reuses each block from cache.
+                                                                                                    wf_triangular, 1.52×, is a wavefront both tools tile, and the gap
+7.4       Agentic Optimization                                                                      lies in how the tiles are enumerated. The rendered CPF skews the
+Agents optimize each focus kernel on the CPU from its C source or                                   square bounding box of the triangular domain into 64 × 64 tiles and
+from its CPF rendered as C (Section 6.1), with three open-weight                                    distributes each tile diagonal with a statically scheduled parallel
+models, GPT-OSS-120B, Qwen3.8-27B and Kimi-K2.7-Code, under                                         loop. About half of a diagonal’s tiles lie below the triangle and are
+the same harness and token budget in both setups. Both setups are                                   empty, so the threads that receive them idle until the barrier. Pluto
+timed under the rule of Section 7.1, so we compare them as paired                                   enumerates only the non-empty 32 × 32 tiles: it synchronizes twice
+per-kernel ratios (Figure 9).                                                                       as often, but every thread gets work, and each 8 KB tile fits in the
+   Success rate. The form does not change how many kernels an                                       32 KB L1 cache, where a 32 KB tile and its halo do not (25.3 against
+agent solves. With and without it, GPT-OSS-120B solves 38 and 39                                    39.1 ms). In wf_diff_skew, 1.44×, CPF synchronizes once per row
+of the 40, Qwen3.8-27B 36 and 38, and Kimi-K2.7-Code 35 and 37,                                     where Pluto skews and tiles across rows, and in tsvc_2_s233, 1.14×,
+and the kernels solved by only one setup split 0 to 1, 1 to 3 and 2 to                              Pluto’s tiles bound the footprint of a stride-𝑁 walk. The largest gap
+4 (McNemar 𝑝 ≥ 0.6).                                                                                over the corpus has the same cause: tsvc_2_s256 walks aa down
+   Speed-up and cost. On the kernels both setups solve, the form                                    a column inside a recurrence, and Pluto’s tiles bound that walk at
+raises GPT-OSS-120B’s speed-up by 1.25× (1.05–1.49, significant                                     48.9 ms against the form’s 663.5 ms. Normalization undoes tiling
+after correction) and leaves Qwen3.8-27B’s (1.15×, 0.86–1.53) and                                   because tiling commits a nest to a memory hierarchy (Section 3); a
+Kimi-K2.7-Code’s (1.05×) unchanged. It changes the cost more.                                       tiling step in specialization, over loops already proven parallel and
+Qwen3.8-27B spends 0.37× the billed tokens on the typical ker-                                      restricted to the iteration domain, would recover these kernels.
+nel (0.23–0.59) and 0.57× over the campaign (0.40–0.79). GPT-OSS-                                       Where Pluto is slower or silent. Pluto loses where it recog-
+120B’s typical kernel costs about the same, 0.89×, while its campaign                               nizes no operator or cannot model the control, as in tsvc_2_s311
+total falls to 0.58× (0.36–1.03), so its saving sits on the few kernels                             and tsvc_2_s275. It returns no verified answer on 18 focus kernels.
+that cost the most without the form. Kimi-K2.7-Code spends 1.51×                                    On 8, among them the argmax, compaction and early-exit kernels
+on the typical kernel (1.21–1.88) and 1.45× in total.                                               and TSVC’s s3110, s3111, s316 and s318, the translation finds no
+   What the agents submit. The submitted code explains the                                          static control part, and on 3 more the subscripts index through
+three outcomes. We compare each credited submission with the                                        an array. polycc rejects segment_reduce_ragged and s1232 with
+                                                                                                8
+The Canonical Parallel Form as a Substrate for Parallelizing Compilers and Agentic Optimizers
+
+
+an isl error. On the other five, quasi_affine_reduce_odd, s252,                           construct, the GPU specialization reaches 1.07× over the baseline
+s255, s3112 and s319, each carrying a scalar across iterations, the                       (0.65–1.76), against 37.35× on the other 221 (29.73–46.92).
+transformed kernel fails the numerical check; CPF answers them at
+7.72× (5.81–10.25). These are the kernels semantic lifting and level
+three target.                                                                             8     Limitations
+   Where a different schedule is the difference. On two kernels                           CPF has four design limitations, and the companion technical report
+a comparator wins with a schedule the form does not consider,                             discusses each with the future work it suggests. The measurements
+and in both the CPF states the constraint it kept. An iteration of                        add one of their own, stated at the end of this section.
+loop_to_map_overlap_seq writes a[5i] and a[3i], and the form                              ● No maximality. CPF does not claim maximal parallelism. A loop
+keeps a Sequential Loop annotated writes 5*i and 3*i to a may over-                          with outcome unknown may be parallel, and a transformation
+lap across iterations; Pluto reindexes the loop by the element written,                      outside the fixed pass schedule may parallelize a proven sequen-
+so colliding writes fall in one iteration, and runs in 15.1 ms against                       tial loop (see the companion technical report).
+87.2 ms. In tsvc_2_s161 the carried dependence runs between the
+                                                                                          ● Fixed skews. Level two tries skews only from a fixed list of two-
+arms of a data-dependent branch (the companion technical report);
+                                                                                             dimensional skews, so a loop proven sequential in its written
+PPCG splits the arms into two kernels, preserving the direction
+                                                                                             coordinates may still be parallel under another change of basis.
+across the launch barrier, and reaches 162×.
+                                                                                          ● First-order queries. The SMT queries are first-order formulas over
+   Polyhedral coverage. The two polyhedral tools share a front
+                                                                                             iterations of a loop, so properties that need induction over the
+end, yet answer different kernels: 61 both, 60 only Pluto, 17 only
+                                                                                             iteration order, such as the value a recurrence computes, are out-
+PPCG. Where PPCG answers, the form leads it by 1.42× and DaCe’s
+                                                                                             side what they can prove. A value-domain analysis that recovers
+GPU parallelization by 2.00× on the 77 kernels all three answer.
+                                                                                             such a recurrence is implemented and is not yet consulted by
+Where PPCG does not, the form gains most: 29.48× over the baseline
+                                                                                             any transformation, so no loop in the evaluation is parallelized
+on those 170 kernels against 18.29× on the 78 it answers.
+                                                                                             on its outcome (see the companion technical report).
+   One form, two devices. The GPU result supports the device-
+neutrality argument of Section 5: the lead over DaCe’s own par-                           ● Compile time. Four passes run to a fixed point with no ranking
+allelization grows from 2.87× on the CPU to 8.65× on the GPU,                                function (see the companion technical report), and each SMT
+because a loop left sequential idles far more lanes there. The 27                            query runs under a resource budget, so canonicalization can
+kernels whose form carries no parallel construct reach 1.07× on the                          spend an unbounded number of rounds on a kernel and can
+GPU against 37.35× for the rest (Section 7.6). The GPU lowering                              return unknown when the budget is exhausted.
+is not tuned: it offloads one loop per nest and tiles only skewed                            The measurements have limits of their own. The compiler com-
+wavefronts (see the companion technical report).                                          parison measures each kernel and compiler in one job on one ma-
+   Agents and the form. The agent results separate what the form                          chine, so a per-kernel point reflects the spread within that job and
+contributes from what the agent does with it. The form fixes which                        none across jobs; only the summary over kernels carries an inter-
+loops are legal to run in parallel, and an agent that accepts it, as                      val. Each polyhedral comparator answers a subset it selects itself,
+Qwen3.8-27B does on a third of the kernels, gets that parallelism                         Pluto 121 of the 248 and PPCG 78, and that subset is the one every
+without spending tokens to rediscover it. An agent that rewrites                          compiler handles well (Section 7.5). Both comparators read a C
+the kernel keeps the form’s vector annotations but reaches about                          translation whose static control parts our emitter chose, and both
+the speed-up it reaches without the form. The cost of the form                            run at their own defaults, PPCG with 32-wide tiles and a CUDA
+therefore depends on how the agent treats it, as source to read once                      target whose thread block is sized for a 32-lane warp, translated to
+or as a file to edit, and not on the form’s size.                                         HIP for a 64-lane wavefront, so part of its GPU deficit is a tuning
+                                                                                          mismatch rather than a difference in derived parallelism.
+
+7.6     Parallelization Rate
+The parallelization rate is a static count on the rendered CPF. A                         9     Related Work
+Parallel Do-All Loop, a Scan, a Reduce, the inner loop of a Parallel                      Representations That Express Parallelism. Three prior analy-
+Do-All Loop, and a guarded loop count as parallel, matching the con-                      ses define a parallel end state within their own domain: maximal
+structs the CPF definition admits (Section 2.4); a time-stepping loop                     parallelism in a given dependence graph [1] and, within the affine
+and a remaining Sequential Loop count as sequential. Of the 248                           fragment, a schedule of minimal latency [24, 25] or maximal par-
+kernels, 221 are parallelized, with at least one parallel construct, and                  allelism [44]. CPF defines one over a cascade whose last level is
+174 fully parallelized, with no Sequential Loop left. 107 Sequential                      not restricted to the affine fragment. The Program Dependence
+Loops remain, over 74 kernels. Of these, 27 are proven sequential                         Graph [28] records the dependences of the source, and its exten-
+and name the carried dependence, 17 have outcome unknown, and                             sions express parallelism already known: parallel and synchroniza-
+17, mostly while-style loops in hand-unrolled kernels, are never                          tion semantics [68], nested granularities [29], programmer-supplied
+examined by the levels. The remaining 46 carry no outcome of their                        commutativity and reductions [71], fork-join in LLVM’s IR [69],
+own: 43 are loops that specialization or lifting emits in order, such                     and a sequential IR lifted into a parallel one [39]. Value-centric
+as the step of a wavefront and the walk inside a chunk (Figure 6b),                       graphs expose fine-grained parallelism and give up statement struc-
+and 3 are annotated parallel but emitted as sequential loops. The                         ture [15, 16, 21, 66]; SDFG [6] and MLIR [43] are device-neutral
+count tracks the measurement: on the 27 kernels with no parallel                          substrates with several lowering targets.
+                                                                                     9
+                                                                                                                 Y. K. Budanaz, P. Mazumder, A. Calotoiu, T. Hoefler
+
+
+Renaming and Recognition. Renaming removes storage depen-                      10      Conclusion
+dences, as privatization [52, 73], SSA [18] and Array SSA [40] do;             A parallelizing compiler starts from imperative source that fixes
+afterwards only read-after-write dependences are essential (Sec-               an execution order the algorithm does not require. Arriving at the
+tion 2.3). Array SSA stops at loops already free of loop-carried true          canonical parallel form makes the remaining optimization pipeline
+dependences; CPF defines the end state of renaming whether or                  simpler. Once statements, loops and accesses are normalized, rec-
+not a loop is known to be free of them. The closest prior pass order           ognizing an operator becomes a structural test rather than a search
+is that of Trümper et al. [72]. Semantic lifting draws on algorithm            over semantically equivalent syntactic choices.
+recognition [51] and the reduction and scan idioms of classical auto-             Current architectures reward exposing parallelism: neither a
+parallelizers; beyond a fixed catalog, loops have been translated to           modern CPU nor a GPU reaches its performance potential while a
+MapReduce by rewriting [63] and to divide-and-conquer form by                  loop runs sequentially, so a compiler must prove the parallelism of
+solver-backed synthesis [23, 27].                                              every loop it can. Specialized from one CPF, we reach 4.39× over
+                                                                               Numba on the 24-core CPU of an AMD MI300A and 25.37× on its
+Dependence Analysis. Classical cascades order subscript tests                  GPU, against 1.52× and 2.85× for the parallelization pipeline DaCe
+(zero- and single-index-variable tests, then the GCD test) [3, 30]             already provides. On the affine subset of the kernels, which Pluto
+before exact integer tests [49] and stop at affine subscripts; auto-           and PPCG accept, CPF is 1.91× and 1.48× faster than they are. For
+parallelizers combine them with privatization, reduction recogni-              the rare cases an existing optimizer wins, the gap comes from tiling,
+tion and interprocedural summaries [10, 19, 32, 59], and interactive           which is a device specialization.
+descendants hand the remaining loops to the user [4]. Level two                   Because the pipeline is deterministic, one program yields one
+uses isl [76] for exact affine relations and computes no polyhedral            form. An agentic optimizer that starts from that form spends no
+schedule. The polyhedron model [26, 36] underlies Pluto [11, 12],              tokens establishing which loops are legal to run in parallel, and the
+Graphite [60], Polly [31] and PIPS [35], and requires dependences              measurements indicate CPF pays off as a tool for coding agents:
+expressible in Presburger arithmetic. Beyond it, prior work over-              the agents solve the same set of kernels with up to a factor of 2.72
+approximates indirect accesses [75] and data-dependent exits [7],              fewer tokens.
+computes fuzzy dependences that hold under unresolved condi-
+tions [5, 17], extracts a runtime predicate evaluated at loop en-
+                                                                               References
+try [22, 56, 67], or speculates and recovers [37, 45, 65]. CPF paral-
+                                                                                [1] Randy Allen and Ken Kennedy. 1987. Automatic translation of FORTRAN pro-
+lelizes a loop the solver proves parallel, versions it behind a runtime             grams to vector form. ACM Trans. Program. Lang. Syst. 9, 4 (Oct. 1987), 491–542.
+check when the proof needs a predicate (Section 4.3), and otherwise                 https://doi.org/10.1145/29873.29875 Number of pages: 52 Place: New York, NY,
+                                                                                    USA Publisher: Association for Computing Machinery tex.issue_date: Oct. 1987.
+keeps it sequential.                                                            [2] Riyadh Baghdadi, Jessica Ray, Malek Ben Romdhane, Emanuele Del Sozzo, Ab-
+                                                                                    durrahman Akkas, Yunming Zhang, Patricia Suriana, Shoaib Kamil, and Saman
+SMT in Compilation. Level three uses the solver [54] before a                       Amarasinghe. 2019. Tiramisu: a polyhedral compiler for expressing fast and
+                                                                                    portable code. In Proceedings of the 2019 IEEE/ACM International Symposium
+transformation, as sparse dependence analysis does with index                       on Code Generation and Optimization (CGO 2019). IEEE Press, Washington, DC,
+arrays as uninterpreted functions and monotonicity and injectivity                  USA, 193–205. https://doi.org/10.1109/CGO.2019.8661197
+as quantified assertions [53, 62, 70, 74]. It quantifies over every             [3] Utpal Banerjee. 1988. Dependence Analysis for Supercomputing. The Kluwer
+                                                                                    International Series in Engineering and Computer Science, Vol. 60. Springer US,
+adjacent pair of iterations (see the companion technical report)                    Boston, MA. https://doi.org/10.1007/978-1-4684-6894-6
+and runs over structured control flow with data-dependent guards                [4] Parinaz Barakhshan and Rudolf Eigenmann. 2025. Advancing Interactive Paral-
+                                                                                    lelization: iCetus. International Journal of Parallel Programming 53, 2 (Feb. 2025),
+rather than inspector-generated constraints. Compilers more often                   9. https://doi.org/10.1007/s10766-025-00795-2
+check a transformation after the fact, as Alive2 does [46]. Affine              [5] Marouane Belaoucha, Denis Barthou, Adrien Eliche, and Sid-Ahmed-Ali Touati.
+testing is decidable Presburger arithmetic [61]; our queries add                    2010. FADAlib: an open source C++ library for fuzzy array dataflow analysis.
+                                                                                    Procedia Computer Science 1, 1 (May 2010), 2075–2084. https://doi.org/10.1016/j.
+non-linear integer arithmetic, undecidable in general [48], with                    procs.2010.04.232
+read-only arrays equivalent to uninterpreted functions [50], so a               [6] Tal Ben-Nun, Johannes de Fine Licht, Alexandros Nikolaos Ziogas, Timo Schnei-
+query that exhausts its budget leaves the loop unknown (Section 4).                 der, and Torsten Hoefler. 2019. Stateful dataflow multigraphs: a data-centric
+                                                                                    model for performance portability on heterogeneous architectures. In Proceed-
+                                                                                    ings of the International Conference for High Performance Computing, Networking,
+Schedules and Agents. CPF keeps Halide’s split between algo-                        Storage and Analysis (SC ’19). Association for Computing Machinery, New York,
+                                                                                    NY, USA, 1–14. https://doi.org/10.1145/3295500.3356173
+rithm and schedule [33, 64] and moves the boundary: the levels                  [7] Mohamed-Walid Benabderrahmane, Louis-Noël Pouchet, Albert Cohen, and
+derive the parallel structure and specialization chooses its form                   Cédric Bastoul. 2010. The Polyhedral Model Is More Widely Applicable Than You
+per device. Tiramisu [2] puts a polyhedral representation beneath                   Think. In Compiler Construction, Rajiv Gupta (Ed.). Springer, Berlin, Heidelberg,
+                                                                                    283–303. https://doi.org/10.1007/978-3-642-11970-5_16
+such a language, and PPCG [77] derives a CUDA mapping from                      [8] A. J. Bernstein. 1966. Analysis of Programs for Parallel Processing. IEEE
+a polyhedral schedule; the companion technical report compares                      Transactions on Electronic Computers EC-15, 5 (Oct. 1966), 757–763. https:
+equality saturation and verified rewriting. Large language models                   //doi.org/10.1109/PGEC.1966.264565
+                                                                                [9] Nikolaj Bjørner, Leonardo de Moura, Lev Nachmanson, and Christoph M. Win-
+have been benchmarked as kernel optimizers [57] and as writers of                   tersteiger. 2019. Programming Z3. In Engineering Trustworthy Software Systems,
+parallel code [55]; CPF hands such an optimizer a program already                   Jonathan P. Bowen, Zhiming Liu, and Zili Zhang (Eds.). Springer International
+                                                                                    Publishing, Cham, 148–201. https://doi.org/10.1007/978-3-030-17601-3_4
+free of avoidable ordering constraints. Of our baselines, DaCe’s               [10] William Blume, Rudolf Eigenmann, Keith Faigin, John Grout, Jay Hoeflinger,
+auto-parallelization matches data-parallel access patterns on the                   David Padua, Paul Petersen, William Pottenger, Lawrence Rauchwerger, Peng
+SDFG without a dependence cascade [6], and Numba’s parallel                         Tu, and Stephen Weatherford. 1995. Polaris: Improving the effectiveness of par-
+                                                                                    allelizing compilers. In Languages and Compilers for Parallel Computing, Keshav
+backend fuses the array expressions and reductions its front end                    Pingali, Utpal Banerjee, David Gelernter, Alex Nicolau, and David Padua (Eds.).
+recognizes [42].                                                                    Springer, Berlin, Heidelberg, 141–154. https://doi.org/10.1007/BFb0025876
+                                                                          10
+The Canonical Parallel Form as a Substrate for Parallelizing Compilers and Agentic Optimizers
+
+
+[11] Uday Bondhugula, Muthu Baskaran, Sriram Krishnamoorthy, J. Ramanujam,                      [30] Gina Goff, Ken Kennedy, and Chau-Wen Tseng. 1991. Practical Dependence
+     Atanas Rountev, and P. Sadayappan. 2008. Automatic Transformations for                          Testing. In Proceedings of the ACM SIGPLAN 1991 Conference on Programming
+     Communication-Minimized Parallelization and Locality Optimization in the                        Language Design and Implementation (PLDI ’91). ACM, New York, NY, USA,
+     Polyhedral Model. In Compiler Construction, Laurie Hendren (Ed.). Springer,                     15–29. https://doi.org/10.1145/113445.113448
+     Berlin, Heidelberg, 132–146. https://doi.org/10.1007/978-3-540-78791-4_9                   [31] Tobias Grosser, Armin Groesslinger, and Christian Lengauer. 2012. Polly —
+[12] Uday Bondhugula, Albert Hartono, J. Ramanujam, and P. Sadayappan. 2008. A                       performing polyhedral optimizations on a low-level intermediate representation.
+     practical automatic polyhedral parallelizer and locality optimizer. In Proceedings              Parallel Processing Letters 22, 04 (Dec. 2012), 1250010. https://doi.org/10.1142/
+     of the 29th ACM SIGPLAN Conference on Programming Language Design and                           S0129626412500107 Publisher: World Scientific Publishing Co..
+     Implementation (PLDI ’08). Association for Computing Machinery, New York,                  [32] M.W. Hall, J.M. Anderson, S.P. Amarasinghe, B.R. Murphy, S.-W. Liao, E. Bugnion,
+     NY, USA, 101–113. https://doi.org/10.1145/1375581.1375595                                       and M.S. Lam. 1996. Maximizing multiprocessor performance with the SUIF
+[13] David Callahan, Jack Dongarra, and David Levine. 1988. Vectorizing compilers:                   compiler. Computer 29, 12 (Dec. 1996), 84–89. https://doi.org/10.1109/2.546613
+     a test suite and results. In Proceedings of the 1988 ACM/IEEE Conference on                [33] Mary Hall, Jacqueline Chame, Chun Chen, Jaewook Shin, Gabe Rudy, and Ma-
+     Supercomputing. IEEE Computer Society Press, Los Alamitos, CA, USA, 98–105.                     lik Murtaza Khan. 2010. Loop transformation recipes for code generation and
+     https://doi.org/10.1109/SUPERC.1988.44642                                                       auto-tuning. In Languages and compilers for parallel computing, Guang R. Gao,
+[14] Michael Christ, James Demmel, Nicholas Knight, Thomas Scanlon, and Katherine                    Lori L. Pollock, John Cavazos, and Xiaoming Li (Eds.). Springer Berlin Heidelberg,
+     Yelick. 2013. Communication lower bounds and optimal algorithms for programs                    Berlin, Heidelberg, 50–64. https://doi.org/10.1007/978-3-642-13374-9_4
+     that reference arrays — Part 1. Technical Report UCB/EECS-2013-61. EECS                    [34] Torsten Hoefler and Roberto Belli. 2015. Scientific Benchmarking of Parallel Com-
+     Department, University of California, Berkeley. https://arxiv.org/abs/1308.0068                 puting Systems: Twelve ways to tell the masses when reporting performance re-
+[15] Cliff Click. 1995. Global code motion/global value numbering. In Proceedings                    sults. In Proceedings of the International Conference for High Performance Comput-
+     of the ACM SIGPLAN 1995 conference on Programming language design and im-                       ing, Networking, Storage and Analysis (SC ’15). Association for Computing Machin-
+     plementation (PLDI ’95). Association for Computing Machinery, New York, NY,                     ery, New York, NY, USA, 73:1–73:12. https://doi.org/10.1145/2807591.2807644
+     USA, 246–257. https://doi.org/10.1145/207110.207154                                        [35] François Irigoin, Pierre Jouvelot, and Rémi Triolet. 1991. Semantical interproce-
+[16] Cliff Click and Michael Paleczny. 1995. A simple graph-based intermediate                       dural parallelization: an overview of the PIPS project. In Proceedings of the 5th
+     representation. In Papers from the 1995 ACM SIGPLAN workshop on Intermediate                    international conference on Supercomputing (ICS ’91). Association for Computing
+     representations (IR ’95). Association for Computing Machinery, New York, NY,                    Machinery, New York, NY, USA, 244–251. https://doi.org/10.1145/109025.109086
+     USA, 35–49. https://doi.org/10.1145/202529.202534                                          [36] F. Irigoin and R. Triolet. 1988. Supernode partitioning. In Proceedings of the
+[17] Jean-François Collard, Denis Barthou, and Paul Feautrier. 1995. Fuzzy array                     15th ACM SIGPLAN-SIGACT symposium on Principles of programming languages
+     dataflow analysis. In Proceedings of the fifth ACM SIGPLAN symposium on Princi-                 (POPL ’88). Association for Computing Machinery, New York, NY, USA, 319–329.
+     ples and practice of parallel programming (PPOPP ’95). Association for Computing                https://doi.org/10.1145/73560.73588
+     Machinery, New York, NY, USA, 92–101. https://doi.org/10.1145/209936.209947                [37] Alexandra Jimborean, Philippe Clauss, Jean-François Dollinger, Vincent Loech-
+[18] R. Cytron, J. Ferrante, B. K. Rosen, M. N. Wegman, and F. K. Zadeck. 1989. An                   ner, and Juan Manuel Martinez Caamaño. 2014. Dynamic and Speculative Polyhe-
+     efficient method of computing static single assignment form. In Proceedings of the              dral Parallelization Using Compiler-Generated Skeletons. International Journal of
+     16th ACM SIGPLAN-SIGACT symposium on Principles of programming languages                        Parallel Programming 42, 4 (Aug. 2014), 529–545. https://doi.org/10.1007/s10766-
+     (POPL ’89). Association for Computing Machinery, New York, NY, USA, 25–35.                      013-0259-4
+     https://doi.org/10.1145/75277.75280                                                        [38] Robert M. Keller. 1973. Parallel Program Schemata and Maximal Parallelism I.
+[19] Chirag Dave, Hansang Bae, Seung-Jai Min, Seyong Lee, Rudolf Eigenmann, and                      Fundamental Results. J. ACM 20, 3 (July 1973), 514–537. https://doi.org/10.1145/
+     Samuel Midkiff. 2009. Cetus: A Source-to-Source Compiler Infrastructure for                     321765.321782
+     Multicores. Computer 42, 12 (Dec. 2009), 36–42. https://doi.org/10.1109/MC.                [39] Dounia Khaldi, Pierre Jouvelot, François Irigoin, and Corinne Ancourt. 2013.
+     2009.385                                                                                        SPIRE: A Methodology for Sequential to Parallel Intermediate Representation
+[20] Leonardo de Moura and Nikolaj Bjørner. 2008. Z3: An Efficient SMT Solver.                       Extension. In 17th Workshop on Compilers for Parallel Computing (CPC 2013). Lyon,
+     In Tools and Algorithms for the Construction and Analysis of Systems, C. R.                     France. https://minesparis-psl.hal.science/hal-00823324 CPC is an informal
+     Ramakrishnan and Jakob Rehof (Eds.). Springer, Berlin, Heidelberg, 337–340.                     workshop with no formal published proceedings; cited from the HAL deposit
+     https://doi.org/10.1007/978-3-540-78800-3_24                                                    above..
+[21] Delphine Demange, Yon Fernández de Retana, and David Pichardie. 2018. Se-                  [40] Kathleen Knobe and Vivek Sarkar. 1998. Array SSA form and its use in paralleliza-
+     mantic reasoning about the sea of nodes. In Proceedings of the 27th International               tion. In Proceedings of the 25th ACM SIGPLAN-SIGACT symposium on Principles
+     Conference on Compiler Construction (CC ’18). Association for Computing Ma-                     of programming languages (POPL ’98). Association for Computing Machinery,
+     chinery, New York, NY, USA, 163–173. https://doi.org/10.1145/3178372.3179503                    New York, NY, USA, 107–120. https://doi.org/10.1145/268946.268956
+[22] Johannes Doerfert, Tobias Grosser, and Sebastian Hack. 2017. Optimistic loop               [41] Grzegorz Kwasniewski, Tal Ben-Nun, Lukas Gianinazzi, Alexandru Calotoiu,
+     optimization. In 2017 IEEE/ACM International Symposium on Code Generation                       Timo Schneider, Alexandros Nikolaos Ziogas, Maciej Besta, and Torsten Hoefler.
+     and Optimization (CGO). IEEE, Austin, TX, USA, 292–304. https://doi.org/10.                     2021. Pebbles, Graphs, and a Pinch of Combinatorics: Towards Tight I/O Lower
+     1109/CGO.2017.7863748                                                                           Bounds for Statically Analyzable Programs. In Proceedings of the 33rd ACM
+[23] Azadeh Farzan and Victor Nicolet. 2017. Synthesis of divide and conquer par-                    Symposium on Parallelism in Algorithms and Architectures (SPAA ’21). Association
+     allelism for loops. In Proceedings of the 38th ACM SIGPLAN Conference on Pro-                   for Computing Machinery, New York, NY, USA, 328–339. https://doi.org/10.
+     gramming Language Design and Implementation (PLDI 2017). Association for                        1145/3409964.3461796
+     Computing Machinery, New York, NY, USA, 540–555. https://doi.org/10.1145/                  [42] Siu Kwan Lam, Antoine Pitrou, and Stanley Seibert. 2015. Numba: a LLVM-based
+     3062341.3062355                                                                                 Python JIT compiler. In Proceedings of the Second Workshop on the LLVM Compiler
+[24] Paul Feautrier. 1992. Some efficient solutions to the affine scheduling problem. I.             Infrastructure in HPC (LLVM ’15). Association for Computing Machinery, New
+     One-dimensional time. International Journal of Parallel Programming 21, 5 (Oct.                 York, NY, USA, 1–6. https://doi.org/10.1145/2833157.2833162
+     1992), 313–347. https://doi.org/10.1007/BF01407835                                         [43] Chris Lattner, Mehdi Amini, Uday Bondhugula, Albert Cohen, Andy Davis,
+[25] Paul Feautrier. 1992. Some efficient solutions to the affine scheduling problem.                Jacques Pienaar, River Riddle, Tatiana Shpeisman, Nicolas Vasilache, and Olek-
+     Part II. Multidimensional time. International Journal of Parallel Programming 21,               sandr Zinenko. 2021. MLIR: Scaling Compiler Infrastructure for Domain Spe-
+     6 (Dec. 1992), 389–420. https://doi.org/10.1007/BF01379404                                      cific Computation. In 2021 IEEE/ACM International Symposium on Code Gen-
+[26] Paul Feautrier and Christian Lengauer. 2011. Polyhedron Model. In Encyclopedia                  eration and Optimization (CGO). IEEE, Seoul, Korea (South), 2–14. https:
+     of Parallel Computing. Springer US, Boston, MA, 1581–1592. https://doi.org/10.                  //doi.org/10.1109/CGO51591.2021.9370308
+     1007/978-0-387-09766-4_502                                                                 [44] Amy W. Lim and Monica S. Lam. 1997. Maximizing parallelism and minimiz-
+[27] Grigory Fedyukovich, Maaz Bin Safeer Ahmad, and Rastislav Bodík. 2017. Grad-                    ing synchronization with affine transforms. In Proceedings of the 24th ACM
+     ual synthesis for static parallelization of single-pass array-processing programs.              SIGPLAN-SIGACT Symposium on Principles of Programming Languages (POPL
+     In Proceedings of the 38th ACM SIGPLAN Conference on Programming Language                       ’97). Association for Computing Machinery, New York, NY, USA, 201–214.
+     Design and Implementation (PLDI 2017). Association for Computing Machinery,                     https://doi.org/10.1145/263699.263719
+     New York, NY, USA, 572–585. https://doi.org/10.1145/3062341.3062382                        [45] Wei Liu, James Tuck, Luis Ceze, Wonsun Ahn, Karin Strauss, Jose Renau, and
+[28] Jeanne Ferrante, Karl J. Ottenstein, and Joe D. Warren. 1987. The program                       Josep Torrellas. 2006. POSH: a TLS compiler that exploits program structure. In
+     dependence graph and its use in optimization. ACM Trans. Program. Lang. Syst.                   Proceedings of the eleventh ACM SIGPLAN symposium on Principles and practice
+     9, 3 (July 1987), 319–349. https://doi.org/10.1145/24039.24041 Number of pages:                 of parallel programming (PPoPP ’06). Association for Computing Machinery, New
+     31 Place: New York, NY, USA Publisher: Association for Computing Machinery                      York, NY, USA, 158–167. https://doi.org/10.1145/1122971.1122997
+     tex.issue_date: July 1987.                                                                 [46] Nuno P. Lopes, Juneyoung Lee, Chung-Kil Hur, Zhengyang Liu, and John Regehr.
+[29] Milind Girkar and Constantine D. Polychronopoulos. 1994. The hierarchical task                  2021. Alive2: bounded translation validation for LLVM. In Proceedings of the
+     graph as a universal intermediate representation. International Journal of Parallel             42nd ACM SIGPLAN International Conference on Programming Language Design
+     Programming 22, 5 (Oct. 1994), 519–551. https://doi.org/10.1007/BF02577777                      and Implementation (PLDI 2021). Association for Computing Machinery, New
+                                                                                           11
+                                                                                                                                Y. K. Budanaz, P. Mazumder, A. Calotoiu, T. Hoefler
+
+
+     York, NY, USA, 65–79. https://doi.org/10.1145/3453483.3454030                                  In Proceedings of the 34th ACM SIGPLAN Conference on Programming Language
+[47] Saeed Maleki, Yaoqing Gao, María J. Garzarán, Tommy Wong, and David A.                         Design and Implementation (PLDI ’13). Association for Computing Machinery,
+     Padua. 2011. An Evaluation of Vectorizing Compilers. In Proceedings of the 2011                New York, NY, USA, 519–530. https://doi.org/10.1145/2491956.2462176
+     International Conference on Parallel Architectures and Compilation Techniques.            [65] Lawrence Rauchwerger and David Padua. 1995. The LRPD test: speculative
+     IEEE Computer Society, Washington, DC, USA, 372–382. https://doi.org/10.                       run-time parallelization of loops with privatization and reduction parallelization.
+     1109/PACT.2011.68                                                                              In Proceedings of the ACM SIGPLAN 1995 Conference on Programming Language
+[48] Ju. V. Matijasevič. 2003. Enumerable sets are diophantine. In Mathematical Logic               Design and Implementation. Association for Computing Machinery, New York,
+     in the 20th Century. World Scientific, Singapore, 269–273. https://doi.org/10.                 NY, USA, 218–232. https://doi.org/10.1145/207110.207148
+     1142/9789812564894_0013                                                                   [66] Nico Reissmann, Jan Christian Meyer, Helge Bahmann, and Magnus Själander.
+[49] Dror E. Maydan, John L. Hennessy, and Monica S. Lam. 1991. Efficient and Exact                 2020. RVSDG: An Intermediate Representation for Optimizing Compilers. ACM
+     Data Dependence Analysis. In Proceedings of the ACM SIGPLAN 1991 Conference                    Trans. Embed. Comput. Syst. 19, 6 (Dec. 2020), 49:1–49:28. https://doi.org/10.
+     on Programming Language Design and Implementation (PLDI ’91). ACM, New                         1145/3391902
+     York, NY, USA, 1–14. https://doi.org/10.1145/113445.113447                                [67] Silvius Rus, Lawrence Rauchwerger, and Jay Hoeflinger. 2003. Hybrid Anal-
+[50] J. McCarthy. 1993. Towards a Mathematical Science of Computation. In Pro-                      ysis: Static & Dynamic Memory Reference Analysis. International Journal of
+     gram Verification: Fundamental Issues in Computer Science, Timothy R. Colburn,                 Parallel Programming 31, 4 (Aug. 2003), 251–283. https://doi.org/10.1023/A:
+     James H. Fetzer, and Terry L. Rankin (Eds.). Springer Netherlands, Dordrecht,                  1024597010150
+     35–56. https://doi.org/10.1007/978-94-011-1793-7_2                                        [68] Vivek Sarkar and Barbara Simons. 1994. Parallel Program Graphs and their
+[51] Robert Metzger and Zhaofang Wen. 2000. Automatic Algorithm Recognition and                     classification. In Languages and Compilers for Parallel Computing, Utpal Baner-
+     Replacement: A New Approach to Program Optimization. MIT Press, Cambridge,                     jee, David Gelernter, Alex Nicolau, and David Padua (Eds.). Springer, Berlin,
+     MA.                                                                                            Heidelberg, 633–655. https://doi.org/10.1007/3-540-57659-2_36
+[52] Mahdi Soltan Mohammadi, Mary Hall, and Michelle Mills Strout. 2022. Expanding             [69] Tao B. Schardl, William S. Moses, and Charles E. Leiserson. 2017. Tapir: Em-
+     Opportunities for Array Privatization in Sparse Computations. In Languages                     bedding Fork-Join Parallelism into LLVM’s Intermediate Representation. In
+     and Compilers for Parallel Computing, Barbara Chapman and José Moreira (Eds.).                 Proceedings of the 22nd ACM SIGPLAN Symposium on Principles and Practice of
+     Springer International Publishing, Cham, 29–37. https://doi.org/10.1007/978-3-                 Parallel Programming (PPoPP ’17). Association for Computing Machinery, New
+     030-95953-1_3                                                                                  York, NY, USA, 249–265. https://doi.org/10.1145/3018743.3018758
+[53] Mahdi Soltan Mohammadi, Tomofumi Yuki, Kazem Cheshmi, Eddie C. Davis,                     [70] Michelle Mills Strout, Mary Hall, and Catherine Olschanowsky. 2018. The Sparse
+     Mary Hall, Maryam Mehri Dehnavi, Payal Nandy, Catherine Olschanowsky,                          Polyhedral Framework: Composing Compiler-Generated Inspector-Executor
+     Anand Venkat, and Michelle Mills Strout. 2019. Sparse computation data depen-                  Code. Proc. IEEE 106, 11 (Nov. 2018), 1921–1934. https://doi.org/10.1109/JPROC.
+     dence simplification for efficient compiler-generated inspectors. In Proceedings               2018.2857721
+     of the 40th ACM SIGPLAN Conference on Programming Language Design and                     [71] Yian Su, Brian Homerding, Haocheng Gao, Federico Sossai, Yebin Chon, David I.
+     Implementation (PLDI 2019). Association for Computing Machinery, New York,                     August, and Simone Campanoni. 2026. The Parallel-Semantics Program Depen-
+     NY, USA, 594–609. https://doi.org/10.1145/3314221.3314646                                      dence Graph for Parallel Optimization. In 2026 IEEE/ACM International Sym-
+[54] David Monniaux. 2016. A Survey of Satisfiability Modulo Theory. In Computer                    posium on Code Generation and Optimization (CGO). IEEE, Sydney, Australia,
+     Algebra in Scientific Computing, Vladimir P. Gerdt, Wolfram Koepf, Werner M.                   348–361. https://doi.org/10.1109/CGO68049.2026.11395217
+     Seiler, and Evgenii V. Vorozhtsov (Eds.). Springer International Publishing, Cham,        [72] Lukas Trümper, Philipp Schaad, Berke Ates, Alexandru Calotoiu, Marcin Copik,
+     401–425. https://doi.org/10.1007/978-3-319-45641-6_26                                          and Torsten Hoefler. 2025. A Priori Loop Nest Normalization: Automatic Loop
+[55] Daniel Nichols, Joshua H. Davis, Zhaojun Xie, Arjun Rajaram, and Abhinav                       Scheduling in Complex Applications. In Proceedings of the 23rd ACM/IEEE In-
+     Bhatele. 2024. Can Large Language Models Write Parallel Code?. In Proceedings                  ternational Symposium on Code Generation and Optimization (CGO ’25). ACM,
+     of the 33rd International Symposium on High-Performance Parallel and Distributed               418–430. https://doi.org/10.1145/3696443.3708951
+     Computing (HPDC ’24). Association for Computing Machinery, New York, NY,                  [73] Peng Tu and David Padua. 1994. Automatic array privatization. In Languages
+     USA, 281–294. https://doi.org/10.1145/3625549.3658689                                          and Compilers for Parallel Computing, Utpal Banerjee, David Gelernter, Alex
+[56] Cosmin E. Oancea and Lawrence Rauchwerger. 2012. Logical inference tech-                       Nicolau, and David Padua (Eds.). Springer, Berlin, Heidelberg, 500–521. https:
+     niques for loop parallelization. In Proceedings of the 33rd ACM SIGPLAN Con-                   //doi.org/10.1007/3-540-57659-2_29
+     ference on Programming Language Design and Implementation (PLDI ’12). As-                 [74] Anand Venkat, Mary Hall, and Michelle Strout. 2015. Loop and data trans-
+     sociation for Computing Machinery, New York, NY, USA, 509–520. https:                          formations for sparse matrix code. In Proceedings of the 36th ACM SIGPLAN
+     //doi.org/10.1145/2254064.2254124                                                              Conference on Programming Language Design and Implementation (PLDI ’15).
+[57] Anne Ouyang, Simon Guo, Simran Arora, Alex L. Zhang, William Hu, Christo-                      Association for Computing Machinery, New York, NY, USA, 521–532. https:
+     pher Ré, and Azalia Mirhoseini. 2025. KernelBench: Can LLMs Write Efficient                    //doi.org/10.1145/2737924.2738003
+     GPU Kernels? https://doi.org/10.48550/arXiv.2502.10517 arXiv:2502.10517 [cs].             [75] Anand Venkat, Manu Shantharam, Mary Hall, and Michelle Mills Strout. 2014.
+[58] David A. Padua and Michael J. Wolfe. 1986. Advanced compiler optimizations                     Non-affine Extensions to Polyhedral Code Generation. In Proceedings of Annual
+     for supercomputers. Commun. ACM 29, 12 (Dec. 1986), 1184–1201. https:                          IEEE/ACM International Symposium on Code Generation and Optimization (CGO
+     //doi.org/10.1145/7902.7904                                                                    ’14). Association for Computing Machinery, New York, NY, USA, 185–194. https:
+[59] Constantine D. Polychronopoulos, Milind Girkar, Mohammad Reza Haghighat,                       //doi.org/10.1145/2544137.2544141
+     Chia Ling Lee, Bruce Leung, and Dale Schouten. 1989. Parafrase-2: an environ-             [76] Sven Verdoolaege. 2010. isl: An Integer Set Library for the Polyhedral Model.
+     ment for parallelizing, partitioning, synchronizing, and scheduling programs on                In Mathematical Software – ICMS 2010, Komei Fukuda, Joris van der Hoeven,
+     multiprocessors. International Journal of High Speed Computing 01, 01 (May 1989),              Michael Joswig, and Nobuki Takayama (Eds.). Springer, Berlin, Heidelberg, 299–
+     45–72. https://doi.org/10.1142/S0129053389000044 Publisher: World Scientific                   302. https://doi.org/10.1007/978-3-642-15582-6_49
+     Publishing Co..                                                                           [77] Sven Verdoolaege, Juan Carlos Juega, Albert Cohen, José Ignacio Gómez, Chris-
+[60] Sebastian Pop, Albert Cohen, Cédric Bastoul, Sylvain Girbal, Georges-André                     tian Tenllado, and Francky Catthoor. 2013. Polyhedral parallel code genera-
+     Silber, and Nicolas Vasilache. 2006. GRAPHITE: Polyhedral Analyses and                         tion for CUDA. ACM Trans. Archit. Code Optim. 9, 4 (Jan. 2013), 54:1–54:23.
+     Optimizations for GCC. In Proceedings of the 2006 GCC Developers’ Sum-                         https://doi.org/10.1145/2400682.2400713 Place: New York, NY, USA Publisher:
+     mit. Ottawa, Ontario, Canada, 179–198. See also the GCC wiki summary:                          ACM tex.acmid: 2400713 tex.issue_date: January 2013.
+     https://gcc.gnu.org/wiki/Graphite.                                                        [78] Michael Joseph Wolfe. 1989. Optimizing Supercompilers for Supercomputers. MIT
+[61] William Pugh. 1991. The Omega test: a fast and practical integer programming al-               Press, Cambridge, MA, USA.
+     gorithm for dependence analysis. In Proceedings of the 1991 ACM/IEEE conference
+     on Supercomputing (Supercomputing ’91). Association for Computing Machinery,
+     New York, NY, USA, 4–13. https://doi.org/10.1145/125826.125848
+[62] William Pugh and David Wonnacott. 1998. Constraint-based array dependence
+     analysis. ACM Transactions on Programming Languages and Systems 20, 3 (May
+     1998), 635–678. https://doi.org/10.1145/291889.291900
+[63] Cosmin Radoi, Stephen J. Fink, Rodric M. Rabbah, and Manu Sridharan. 2014.
+     Translating imperative code to MapReduce. In Proceedings of the 2014 ACM
+     International Conference on Object Oriented Programming Systems Languages and
+     Applications (OOPSLA 2014). Association for Computing Machinery, New York,
+     NY, USA, 909–927. https://doi.org/10.1145/2660193.2660228
+[64] Jonathan Ragan-Kelley, Connelly Barnes, Andrew Adams, Sylvain Paris, Frédo
+     Durand, and Saman Amarasinghe. 2013. Halide: a language and compiler for
+     optimizing parallelism, locality, and recomputation in image processing pipelines.
+                                                                                          12
+

@@ -1,0 +1,2418 @@
+                                                          pyJac: analytical Jacobian generator for chemical kinetics
+                                                                       Kyle E. Niemeyera,∗, Nicholas J. Curtisb , Chih-Jen Sungb
+                                                                       a
+                                                                           School of Mechanical, Industrial, and Manufacturing Engineering
+                                                                                 Oregon State University, Corvallis, OR 97331, USA
+                                                                                      b
+                                                                                        Department of Mechanical Engineering
+                                                                                 University of Connecticut, Storrs, CT, 06269, USA
+arXiv:1605.03262v3 [physics.comp-ph] 19 Feb 2017
+
+
+
+
+                                                   Abstract
+                                                   Accurate simulations of combustion phenomena require the use of detailed chemical kinet-
+                                                   ics in order to capture limit phenomena such as ignition and extinction as well as predict
+                                                   pollutant formation. However, the chemical kinetic models for hydrocarbon fuels of prac-
+                                                   tical interest typically have large numbers of species and reactions and exhibit high levels
+                                                   of mathematical stiffness in the governing differential equations, particularly for larger fuel
+                                                   molecules. In order to integrate the stiff equations governing chemical kinetics, generally
+                                                   reactive-flow simulations rely on implicit algorithms that require frequent Jacobian matrix
+                                                   evaluations. Some in situ and a posteriori computational diagnostics methods also require
+                                                   accurate Jacobian matrices, including computational singular perturbation and chemical ex-
+                                                   plosive mode analysis. Typically, finite differences numerically approximate these, but for
+                                                   larger chemical kinetic models this poses significant computational demands since the num-
+                                                   ber of chemical source term evaluations scales with the square of species count. Furthermore,
+                                                   existing analytical Jacobian tools do not optimize evaluations or support emerging SIMD
+                                                   processors such as GPUs. Here we introduce pyJac, a Python-based open-source program
+                                                   that generates analytical Jacobian matrices for use in chemical kinetics modeling and anal-
+                                                   ysis. In addition to producing the necessary customized source code for evaluating reaction
+                                                   rates (including all modern reaction rate formulations), the chemical source terms, and the
+                                                   Jacobian matrix, pyJac uses an optimized evaluation order to minimize computational and
+                                                   memory operations. As a demonstration, we first establish the correctness of the Jacobian
+                                                   matrices for kinetic models of hydrogen, methane, ethylene, and isopentanol oxidation (num-
+                                                   ber of species ranging 13–360) by showing agreement within 0.001 % of matrices obtained
+                                                   via automatic differentiation. We then demonstrate the performance achievable on CPUs
+                                                   and GPUs using pyJac via matrix evaluation timing comparisons; the routines produced
+                                                   by pyJac outperformed first-order finite differences by 3–7.5 times and the existing analyt-
+                                                   ical Jacobian software TChem by 1.1–2.2 times on a single-threaded basis. It is noted that
+                                                   TChem is not thread-safe, while pyJac is easily parallelized, and hence can greatly outper-
+                                                   form TChem on multicore CPUs. The Jacobian matrix generator we describe here will be
+                                                   useful for reducing the cost of integrating chemical source terms with implicit algorithms in
+                                                   particular and algorithms that require an accurate Jacobian matrix in general. Furthermore,
+                                                   the open-source release of the program and Python-based implementation will enable wide
+
+                                                     ∗
+                                                         Corresponding author
+                                                         Email address: Kyle.Niemeyer@oregonstate.edu (Kyle E. Niemeyer)
+
+
+                                                   Preprint submitted to Computer Physics Communications                                     February 21, 2017
+adoption.
+Keywords: Chemical kinetics, Jacobian, SIMD, GPU
+
+      PROGRAM SUMMARY
+Manuscript Title: pyJac: analytical Jacobian generator for chemical kinetics
+Authors: Kyle E. Niemeyer, Nicholas J. Curtis, Chih-Jen Sung
+Program Title: pyJac
+Journal Reference:
+Catalogue identifier:
+Licensing provisions: MIT License
+Programming language: Python
+Computer: Windows, Ubuntu, and Mac OS computers
+Operating system: Any (Linux, Mac OS X, Windows)
+RAM: Problem dependent; typically less than 1 GB
+Number of processors used: one
+Classification: 16.12, 4.3
+External routines/libraries: required: NumPy; optional: Cython, Cantera, PyYAML, Adept
+Nature of problem: Automatic generation of source code to evaluate Jacobian matrices for chemical
+kinetic models
+Solution method: Chemical kinetic model interpreted from input file(s), and partial derivatives and
+necessary supporting functions are written to file based on a theoretical derivation.
+Additional comments: This paper describes pyJac v1.0.2, available at http://dx.doi.org/10.
+5281/zenodo.251144. Current version and support available at https://github.com/SLACKHA/
+pyjac/
+
+Running time: Problem dependent; from seconds to tens of minutes depending on the model size.
+
+Keywords: Chemical kinetics, Jacobian, SIMD, GPU
+
+1. Introduction
+    As the need for detailed and accurate chemical kinetic models1 in predictive reactive-flow
+simulations has become recognized in recent years, such models describing the oxidation
+of hydrocarbon fuels simultaneously grew orders of magnitude in size and complexity. For
+example, a recently developed detailed kinetic model for 2-methylalkanes, relevant for jet and
+diesel fuel surrogates, consists of over 7000 species and 30000 reactions [1]; similarly large
+surrogate models exist for gasoline [2, 3] and biodiesel [4]. Since in general the computational
+cost of solving the associated generally stiff systems of equations scales quadratically with
+the number of species at best—and at worst, cubically—models of such a large size pose
+challenges even for lower-dimensional analyses, and cannot practically be used directly in
+multidimensional reactive-flow simulations.
+    In an effort to reduce the computational demands of using large, detailed kinetic models, a
+number of techniques have been developed to reduce their size and complexity while retaining
+
+  1
+    Note that the term “reaction mechanism” is also used commonly in the literature; we adopted our
+preferred terminology “chemical kinetic model” here.
+
+
+                                                2
+predictiveness, as reviewed by Lu and Law [5] as well as Turányi and Tomlin [6]. Major classes
+of such approaches include skeletal reduction methods that remove unimportant species and
+reactions [7–10], lumping of species that share similar properties [11–13], and time-scale
+reduction methods that reduce chemical stiffness [14–17]. Effective reduction strategies either
+combine multiple methods a priori [18–20] or apply them dynamically during a simulation
+to achieve greater local savings [21–26]. Techniques such as interpolation/tabulation of
+expensive terms [27] can also reduce computational costs.
+    In addition to the aforementioned cost reduction methods that modify the chemical
+kinetic models, improvements to the integration algorithms that actually solve the governing
+differential equations can also offer significant gains in computational performance. Due to
+the chemical stiffness exhibited by most kinetic models, solvers typically rely on robust,
+high-order implicit integration algorithms based on backward differentiation formulae [28–
+31]. In order to solve the nonlinear algebraic equations that arise in these methods, the
+Jacobian matrix must be evaluated and factorized, operations that result in the quadratic
+and cubic costs mentioned previously. However, by using an analytical formulation for
+the Jacobian matrix rather than a typical finite difference approximation, the cost of the
+numerous evaluations can drop from growing with the square of the number of species to a
+linear dependence [5].
+    In parallel with the potential improvements in stiff implicit integrators used for chem-
+ical kinetics, algorithms tailored for high-performance hardware accelerators offer another
+route to reducing computational costs. In the past, central processing unit (CPU) clock
+speeds increased regularly—i.e., Moore’s Law—but power consumption and heat dissipa-
+tion issues disrupted this trend recently, slowing the pace of increases in CPU clock rates.
+While multicore parallelism continues to raise CPU performance, single-instruction multi-
+ple data (SIMD) processors, e.g., graphics processing units (GPUs), recently emerged as a
+low-cost, low-power consumption, and massively parallel high-performance computing alter-
+native. GPUs—originally developed for graphics/video processing and display purposes—
+consist of hundreds to thousands of cores, compared to the tens of cores found on a typical
+CPU. Recognizing that the SIMD parallelism model fits well with the operator-split chem-
+istry integration that forms the basis of many reactive-flow codes [32], a number of studies
+in recent years [33–38] explored the use of SIMD processors to accelerate the integration
+of chemical kinetics in reactive-flow codes. Niemeyer and Sung [39] reviewed such efforts
+in greater detail. While explicit methods offer significant improvements in performance for
+nonstiff and moderately stiff chemical kinetics [38], experiences thus far suggest that stiff
+chemistry continues to require the use of implicit or similar algorithms. This provides sig-
+nificant motivation to provide the capability of evaluating analytical Jacobian matrices on
+GPUs as well as CPUs.
+    Thus, motivated by the potential cost reductions offered by analytical Jacobian matrix
+formulations, over the past five years a number of research groups developed analytical Ja-
+cobian generators for chemical kinetics, although as will be discussed the software package
+introduced here offers a number of improvements. The TChem toolkit developed by Safta
+et al. [40] was one of the first software packages developed for calculating the analytical
+Jacobian matrix, but provides this functionality through an interface rather than generating
+customized source code for each model. Youssefi [41] recognized the importance of using
+an analytical Jacobian over a numerical approximation to reduce both computational cost
+
+                                              3
+and numerical error when performing eigendecomposition of the matrix. Bisetti [42] re-
+leased a utility for producing analytical Jacobian matrix source code based on isothermal
+and isobaric conditions, with the state vector comprised of species concentrations rather
+than mass fractions; while incompatible with many existing reactive-flow formulations, this
+formulation resulted in a significant increase of Jacobian matrix sparsity—such a strategy
+should be investigated further. Perini et al. [43] developed an analytical Jacobian matrix
+formulation for constant-volume combustion, and when used in a multidimensional reactive-
+flow simulation—combined with tabulation of temperature-dependent properties—reported
+a performance improvement of around 80 % over finite-difference-based approximations. Re-
+cently, Dijkmans et al. [44] used a GPU-based analytical Jacobian combined with tabulation
+of temperature-dependent functions based on polynomial interpolations to accelerate the
+integration of chemical kinetics equations, similar to the earlier approach of Shi et al. [34].
+Unlike the current work, the approach of Dijkmans et al. [44] used the GPU to calculate
+the elements of a single Jacobian matrix in parallel, rather than a large number of matrices
+corresponding to different states.
+    To our knowledge, currently no open-source analytical chemical Jacobian tool exists that
+is capable of generating code specifically optimized for SIMD processors. To this end, pyJac
+is capable of generating subroutines for reaction rates, species production rates, derivative
+source terms, and analytical chemical Jacobian matrices both for CPU operation via C/
+C++ and GPU operation via CUDA [45], a widely used programming language for NVIDIA
+GPUs. Furthermore, pyJac supports newer pressure-dependent reaction formulations (i.e.,
+based on logarithmic or Chebyshev polynomial interpolation).
+    The rest of the paper is structured as follows. First, in Section 2 we introduce the
+governing equations for chemical kinetics and then provide the analytical Jacobian matrix
+formulation in Section 3. Next, Section 4 describes the techniques used to optimize evaluation
+of the analytical Jacobian on both CPUs and GPUs. Then, in Section 5 we demonstrate the
+correctness and computational performance of the generated analytical Jacobian matrices
+for benchmark chemical kinetic models, and discuss the implications of these results. Finally,
+we summarize our work in Section 6 and outline future research directions.
+
+2. Theory
+    This section describes the theoretical background of the analytical Jacobian generator,
+first in terms of the governing equations and then the components of the Jacobian matrix
+itself. The literature contains more detailed explanations of the governing equations devel-
+opment [46–48], but we include the necessary details here for completeness.
+
+2.1. Governing equations
+    The initial value problem to be solved, whether in the context of a single homogeneous
+reacting system (e.g., autoignition, perfectly stirred reactor) or the chemistry portion of an
+operator-split multidimensional reactive-flow simulation [32], is described using an ordinary
+differential equation for the thermochemical composition vector
+                                                                 |
+                                                                                           (1)
+                                     
+                                 Φ = T, Y1 , Y2 , . . . , YNsp −1 ,
+
+
+
+                                              4
+where T is the temperature, Yi are the species mass fractions, and Nsp is the number of
+species. The mass fraction of the final species, YNsp , is determined through conservation of
+mass:
+                                                Nsp −1
+                                                 X
+                                    YNsp = 1 −         Yk ,                               (2)
+                                                           k=1
+
+where the most abundant species (e.g., N2 in air-fed combustion) can be assigned to this
+role. In multidimensional simulations where the equations for chemical kinetics are coupled
+to conservation of energy (or enthalpy), temperature can be determined algebraically in a
+straightforward manner [32]. Completely defining the thermodynamic state also requires ei-
+ther pressure (p) or density (ρ), related to temperature and the mixture composition through
+the ideal equation of state
+                                                    Nsp
+                                         R          X
+                                   p = ρ T = RT         [Xk ] ,                           (3)
+                                         W          k=1
+
+where R is the universal gas constant, W is the average molecular weight of the mixture,
+and [Xk ] is the molar concentration of the kth species. In the current implementation of
+pyJac, we assume a constant-pressure system2 ; thus, we use Eq. (3) to determine density
+rather than including it in the differential system given by Eq. (1). The average molecular
+weight is defined by
+                                              1         ρRT
+                                 W = PNsp            =                                  (4)
+                                          k=1 Yk /Wk
+                                                         p
+and the molar concentrations by
+                                               Yk
+                                               [Xk ] = ρ
+                                                   ,                             (5)
+                                              Wk
+where Wk is the molecular weight of the kth species.
+   The system of ODEs governing the time change in thermochemical composition corre-
+sponding to Eq. (1) is then f = ∂Φ/∂t:
+                                                       ∂YNsp −1 |
+                                                              
+                            ∂Φ      ∂T ∂Y1 ∂Y2
+                        f=      =      ,    ,    ,...,            ,              (6)
+                             ∂t     ∂t ∂t ∂t             ∂t
+where
+                                            Nsp
+                                   ∂T   −1 X
+                                      =         hk Wk ω̇k ,                                                (7)
+                                   ∂t   ρcp k=1
+                                  ∂Yk   Wk
+                                      =    ω̇k       k = 1, . . . , Nsp − 1 ,                              (8)
+                                   ∂t   ρ
+where cp is the mass-averaged constant-pressure specific heat, hk is the enthalpy of the kth
+species in mass units, and ω̇k is the kth species overall production rate.
+
+   2
+    In the context of multidimensional reactive flows, the constant-pressure assumption signifies that pressure
+remains constant during the reaction substep of an operator-split scheme (and is thus an input variable to
+the kinetics problem), not that the pressure is fixed throughout the entire simulation. This assumption is
+commonly used in low-speed combustion simulations.
+
+
+                                                      5
+2.2. Thermodynamic properties
+    The standard-state thermodynamic properties (in molar units) for a gaseous species k is
+defined using the standard seven-coefficient polynomial of Gordon and McBride [49]:
+               ◦
+              Cp,k
+                   = a0,k + T (a1,k + T (a2,k + T (a3,k + a4,k T )))                         (9)
+               R
+               Hk◦               a
+                                     1,k
+                                             a
+                                                2,k
+                                                        a
+                                                           3,k     a4,k 
+                   = T a0,k + T          +T          +T         +      T     + a5,k         (10)
+               R                     2          3          4        5
+               Sk◦                           a
+                                                 2,k
+                                                         a
+                                                            3,k    a4,k 
+                   = a0,k ln T + T a1,k + T          +T         +      T    + a6,k          (11)
+               R                                2          3         4
+where Cp,k is the constant-pressure specific heat in molar units, Hk is the enthalpy in molar
+units, Sk is the entropy in molar units, and the ◦ indicates a standard-state property at one
+atmosphere (equivalent to the property at any pressure for calorically perfect gases).
+   The mass-based specific heat and enthalpy are then defined as
+                                         Cp,k                       Hk
+                                cp,k =            and hk =             ,                    (12)
+                                         Wk                         Wk
+and the mixture-averaged specific heat is
+                                                 Nsp
+                                                 X
+                                         cp =          Yk cp,k .                            (13)
+                                                 k=1
+
+2.3. Reaction rate expressions
+    Next, we define the species rates of production and related kinetic terms as
+                                                 N
+                                                 Xreac
+
+                                         ω̇k =           νki qi ,                           (14)
+                                                  i=1
+
+where Nreac is the number of reactions, νki is the overall stoichiometric coefficient for species
+k in reaction i, and qi is the rate-of-progress for reaction i. These are defined by
+                                             00
+                                     νki = νki     0
+                                                − νki         and                           (15)
+                                      qi = ci Ri ,                                          (16)
+
+where νki
+        00
+           and νki
+                 0
+                   are the product and reactant stoichiometric coefficients (respectively) of
+species k in reaction i. The base rate-of-progress for the ith reversible reaction Ri is given
+by
+
+                                    Ri = Rf,i − Rr,i ,                                      (17)
+                                             Nsp
+                                                    0
+                                             Y
+                                  Rf,i = kf,i [Xj ]νji , and                                (18)
+                                                 j=1
+                                              Nsp
+                                                     00
+                                              Y
+                                   Rr,i = kr,i [Xj ]νji ,                                   (19)
+                                                 j=1
+
+
+
+                                                   6
+where kf,i and kr,i are the forward and reverse reaction rate coefficients for the ith reaction,
+respectively, and the third-body/pressure modification ci is given by
+
+                               for elementary reactions,
+               
+               
+                1
+                               for third-body enhanced reactions,
+               
+               
+               
+               
+                [X]i
+                    Pr,i
+               
+          ci =            Fi for unimolecular/recombination falloff reactions, and          (20)
+                1 + Pr,i
+               
+               
+                     1
+               
+                          Fi for chemically-activated bimolecular reactions,
+               
+               
+               
+               
+                 1 + Pr,i
+
+where for the ith reaction [X]i is the third-body concentration, Pr,i is the reduced pressure,
+and Fi is the falloff blending factor. These terms are defined in the following sections.
+   The forward reaction rate coefficient kf,i is given by the three-parameter Arrhenius ex-
+pression:                                                 
+                                                      Ta,i
+                                             βi
+                                  kf,i = Ai T exp −          ,                            (21)
+                                                       T
+where Ai is the pre-exponential factor, βi is the temperature exponent, and Ta,i is the acti-
+vation temperature given by Ta,i = Ea,i /R.
+   As given by Lu and Law [5], depending on the value of the Arrhenius parameters, kf,i
+can be calculated in different ways to minimize the computational cost:
+
+                                                       if β = 0 and Ta,i = 0 ,
+                  
+                  
+                   Ai
+                                                       if βi 6= 0 and Ta,i = 0 ,
+                  
+                    exp (log Ai + βi log T )
+                  
+                  
+                  
+                  
+                    exp (log Ai + βi log T − Ta,i /T ) if βi 6= 0 and Ta,i 6= 0 ,
+                  
+                  
+           kf,i =                                                                       (22)
+                  
+                  
+                   exp (log A i − Ta,i /T )           if βi  = 0 and Ta,i  6
+                                                                            = 0 , and
+                  
+                  
+                       βi
+                      Y
+                  Ai      T                           if Ta,i = 0 and βi ∈ Z ,
+                  
+
+where Z is the set of integers.
+
+2.3.1. Reverse rate coefficient
+    By definition, irreversible reactions have a zero reverse rate coefficient kr,i , while reversible
+reactions have nonzero kr,i . For reversible reactions, the reverse rate coefficient is determined
+in one of two ways: (1) via explicit reverse Arrhenius parameters as with the forward rate
+coefficient—thus following the same expression as Eq. (21)—or (2) via the ratio of the forward
+rate coefficient and the equilibrium constant,
+                         kf,i
+                  kr,i =       ,                                                                 (23)
+                        Kc,i
+                               p PNk=1sp
+                                           νki
+                                  atm
+                 Kc,i = Kp,i                    , and                                            (24)
+                                 RT
+                                                        Nsp               !
+                                 ∆Si◦ ∆Hi◦
+                                                                 ◦
+                                                                      Hk◦
+                                                      X        Sk
+                 Kp,i = exp           −           = exp     νki     −        ,                   (25)
+                                  R     RT              k=1
+                                                                 R    RT
+
+
+                                                  7
+where patm is the pressure of one standard atmosphere in the appropriate units.
+   By combining the expressions for Kc,i and Kp,i , we obtain
+                                                                    Nsp
+                                                                                   !
+                                    p         PNk=1
+                                                   sp
+                                                      νki
+                                         atm
+                                                                    X
+                           Kc,i =                           exp           νki Bk       ,    (26)
+                                     R                              k=1
+
+where, expanding the polynomial expressions for Sk◦ and Hk◦ from Eqs. (11) and (10), respec-
+tively,
+
+                Bk = a6,k − a0,k + (a0,k − 1) ln T
+                          a         a          a       a4,k  a5,k
+                             1,k         2,k        3,k
+                     +T          +T          +T         +     T   −     .                   (27)
+                             2           6         12     20        T
+2.3.2. Third-body effects
+    For a reaction enhanced (or diminished) by the presence of a third body, the reaction
+rate is modified by the third-body concentration [X]i given by
+                                                    Nsp
+                                                    X
+                                         [X]i =             αij [Xj ] ,                     (28)
+                                                     j=1
+
+
+where αij is the third-body efficiency of species j in the ith reaction. If all species in the
+mixture contribute equally as third bodies (the default) then αij = 1 for all species. In this
+case,
+                                           Nsp
+                                          X             p    ρ
+                           [X]i = [M ] =       [Xj ] =    =     .                         (29)
+                                           j=1
+                                                       RT    W
+
+In addition, a single species may act as the third body, in which case
+
+                                               [X]i = [Xm ] ,                               (30)
+
+where the mth species is the third body.
+
+2.3.3. Falloff reactions
+    Unlike elementary and third-body reactions, falloff reactions exhibit a pressure depen-
+dence described as a blending of rates at low- and high-pressure limits; thus, the rate coeffi-
+cients depend on a mixture of low-pressure- (k0,i ) and high-pressure-limit (k∞,i ) coefficients,
+each with corresponding Arrhenius parameters and expressed using Eq. (21). The ratio of
+the coefficients k0,i and k∞,i , combined with the third-body concentration (based on either
+the mixture as a whole including any efficiencies αi,j , or a specific species), define a reduced
+pressure Pr,i given by
+
+                           k0,i
+                         
+                          k [X]i for the mixture as the third body, or
+                         
+                         
+                            ∞,i
+                  Pr,i =                                                                     (31)
+                           k0,i
+                                 [Xm ] for a specific species m as third body.
+                         
+                         
+                         
+                           k∞,i
+
+
+                                                       8
+   The falloff blending factor Fi used in Eq. (20) is determined based on one of three
+representations: the Lindemann [50], Troe [51], and SRI [52] falloff approaches
+
+                                                              for Lindemann,
+                    
+                    
+                     1
+                    
+                     (1+(ATroe /BTroe )2 )−1
+
+                                                              for Troe, or
+                    
+              Fi = Fcent                                                          (32)
+                                                      X
+                                           b           T
+                    
+                    
+                    dT e a · exp −            + exp −        for SRI.
+                    
+                    
+                                          T            c
+   The variables for the Troe representation are given by
+                                                                     T ∗∗
+                                                                     
+                                       T                    T
+             Fcent = (1 − a) exp − ∗∗∗ + a · exp − ∗ + exp −                ,                   (33)
+                                     T                     T          T
+            ATroe = log10 Pr,i − 0.67 log10 Fcent − 0.4 , and                                   (34)
+            BTroe = 0.806 − 1.1762 log10 Fcent − 0.14 log10 Pr,i ,                              (35)
+
+where a, T ∗∗∗ , T ∗ , and T ∗∗ are specified parameters. The final parameter T ∗∗ is optional,
+and, if it is not used, the final term of Fcent is omitted. The exponent used in the SRI
+representation is given by
+                                                            −1
+                                     X = 1 + (log10 Pr,i )2                                (36)
+where a, b, and c are required parameters. The parameters d and e are optional; if not
+specified, d = 1 and e = 0.
+
+2.3.4. Pressure-dependent reactions
+    In addition to the falloff approach given previously, two additional formulations can be
+used to describe the pressure dependence of reactions that do not follow the modification
+factor ci approach. The first involves logarithmic interpolation between Arrhenius rates at
+two pressures [53, 54], each evaluated using Eq. (21):
+                                                        
+                                                    Ta,1
+                                           β1
+                            k1 (T ) = A1 T exp −           at p1 and                    (37)
+                                                     T
+                                                        
+                                                    Ta,2
+                            k2 (T ) = A2 T β2 exp −        at p2 ,                      (38)
+                                                     T
+where the Arrhenius coefficients are given for each pressure p1 and p2 . Then, the reaction
+rate coefficient at a particular pressure p between p1 and p2 can be determined through
+logarithmic interpolation:
+                                                                             log p − log p1
+              log kf (T, p) = log k1 (T ) + (log k2 (T ) − log k1 (T ))                     .   (39)
+                                                                            log p2 − log p1
+   In addition, the pressure dependence of a reaction can be expressed through a bivariate
+Chebyshev polynomial fit [53–57]:
+                                                    Np
+                                                 NT X
+                                                 X
+                             log10 kf (T, p) =             ηij φi (T̃ )φj (p̃) ,                (40)
+                                                 i=1 j=1
+
+
+                                                   9
+where ηij is the coefficient corresponding to the grid points i and j, NT and Np are the
+numbers of grid points for temperature and pressure, respectively, and φn is the Chebyshev
+polynomial of the first kind of degree n − 1 typically expressed as
+
+                  φn (x) = Tn−1 (x) = cos ((n − 1) arccos(x))        for |x| ≤ 1 .       (41)
+
+The reduced temperature T̃ and pressure p̃ are given by
+                                           −1
+                                2T −1 − Tmin       −1
+                                              − Tmax
+                           T̃ ≡       −1 − T −1
+                                                        and                              (42)
+                                     Tmax     min
+                                2 log10 p − log10 pmin − log10 pmax
+                           p̃ ≡                                     ,                    (43)
+                                      log10 pmax − log10 pmin
+where Tmin ≤ T ≤ Tmax and pmin ≤ p ≤ pmax describe the ranges of validity for temperature
+and pressure.
+
+3. Jacobian matrix formulation
+   Next, we detail the construction of the Jacobian matrix, and provide a simple method for
+evaluating it efficiently by calculating elements in the appropriate order. More sophisticated
+approaches for reducing the cost of evaluating the matrix will be proposed in Section 4.
+
+3.1. Elements of the Jacobian matrix
+    Let J denote the Jacobian matrix corresponding to the vector of ODEs given by Eq. (6).
+J is filled by the partial derivatives ∂f /∂Φ, such that
+                                                   ∂fi
+                                          Ji,j =       .                                 (44)
+                                                   ∂Φj
+   The first line of J is filled with partial derivatives of the energy equation, or
+
+                                       ∂ Ṫ
+                              J1,j =          j = 1, . . . , Nsp − 1 .                   (45)
+                                       ∂Φj
+The components of J1,j are:
+                          Nsp                                    
+                 ∂f1   −1 X      ∂hk      ∂cp Wk ω̇k hk ∂     Wk ω̇k
+          J1,1 =     =               − hk           +                   ,                (46)
+                 ∂T    cp k=1    ∂T       ∂T    ρ     cp ∂T     ρ
+                          Nsp                                     
+                 ∂f1   −1 X      ∂hk      ∂cp Wk ω̇k hk ∂      Wk ω̇k
+        J1,j+1 =     =               − hk           +                     ,              (47)
+                 ∂Yj   cp k=1    ∂Yj      ∂Yj   ρ     cp ∂Yj     ρ
+
+for j = 1, . . . , Nsp − 1.
+    The remaining lines of J are filled with the partial derivatives of the species equations,
+with the components
+                                                             
+                                     ∂fk+1   Wk ∂ ω̇k ω̇k ∂ρ
+                            Jk+1,1 =       =         −           and                      (48)
+                                      ∂T     ρ   ∂T     ρ ∂T
+
+                                                10
+                                                                    
+                                ∂fk+1   Wk            ∂ ω̇k ω̇k ∂ρ
+                     Jk+1,j+1 =       =                    −             ,                  (49)
+                                 ∂Yj    ρ             ∂Yj    ρ ∂Yj
+
+for k = 1, . . . , Nsp − 1 and j = 1, . . . , Nsp − 1.
+    The partial derivatives of ρ, cp , hk , and ω̇k with respect to temperature and mass fraction
+need to be evaluated. The partial derivatives of density are
+                                               
+                             ∂ρ    ∂        pW         ρ
+                                =                  =−    and                                 (50)
+                            ∂T    ∂T RT                T
+                                                                    
+                            ∂ρ      ∂        pW             1       1
+                                =                  = −ρW       −         .                   (51)
+                            ∂Yj   ∂Yj RT                    Wj    WNsp
+
+The partial derivative of species specific enthalpy with respect to temperature is simply
+constant-pressure specific heat, and the partial derivative with respect to species mass frac-
+tion is zero:
+                                             ∂hk
+                                                 = cp,k                                     (52)
+                                             ∂T
+                                             ∂hk
+                                                 =0.                                        (53)
+                                             ∂Yj
+The derivatives of specific heat are expressed by
+                         Nsp
+                    ∂cp X ∂cp,k
+                       =     Yk    ,                                                        (54)
+                    ∂T   k=1
+                                ∂T
+                   ∂cp,k   R
+                         =    (a1,k + T (2a2,k + T (3a3,k + 4a4,k T ))) , and               (55)
+                    ∂T     Wk
+                               Nsp
+                    ∂cp     ∂ X
+                         =         Yk cp,k = cp,j − cp,Nsp .                                (56)
+                    ∂Yj    ∂Yj k=1
+
+   Next, the derivatives of species rate-of-production ω̇k are given by
+                             Nreac            Nreac                       
+                     ∂ ω̇k   X         ∂qi    X           ∂ci         ∂Ri
+                           =       νki      =       νki       Ri + ci          and          (57)
+                     ∂T      i=1
+                                       ∂T     i=1
+                                                          ∂T          ∂T
+                             Nreac            N reac                        
+                     ∂ ω̇k   X         ∂qi     X           ∂ci          ∂Ri
+                           =       νki      =        νki        Ri + ci         .           (58)
+                     ∂Yj     i=1
+                                       ∂Y j    i=1
+                                                           ∂Y j         ∂Y j
+
+
+The partial derivatives of Ri vary depending on whether the reaction is reversible. For
+irreversible reactions,
+                                                         Nsp
+                                                                     !
+                        ∂Rf,i   ∂kf,i 1                ∂ Y         0
+                              =          Rf,i + kf,i         [Xj ]νji and           (59)
+                         ∂T      ∂T kf,i              ∂T j=1
+                                          Nsp
+                                                      !
+                        ∂Rf,i         ∂  Y          0
+                              = kf,i          [Xk ]νki .                            (60)
+                         ∂Yj         ∂Yj k=1
+
+                                                 11
+The partial derivatives of species concentration are
+           ∂[Xi ]   Yi ∂ρ    [Xi ]
+                  =       =−                                                                         (61)
+            ∂T      Wi ∂T     T                         
+           ∂[Xi ]   Yi ∂ρ   ρ ∂Yi              1     1                    ρ
+                  =       +        = −[Xi ]W      −        + δij − δiNsp     ,                       (62)
+            ∂Yj     Wi ∂Yj Wi ∂Yj              Wj   WNsp                  Wi
+
+where i = 1, . . . , Nsp , j = 1, . . . , Nsp −1, and δij is the Kronecker delta. The partial derivatives
+of the molar concentration product terms are then
+                            Nsp                       Nsp
+                                         !                         ! Nsp
+                      ∂ Y             0          1    Y         0
+                                                                      X
+                                [Xj ]νji = −              [Xj ]νji         0
+                                                                          νji      and                (63)
+                     ∂T j=1                      T j=1                j=1
+                            Nsp
+                                         ! Nsp                                            
+                     ∂     Y          0
+                                     νki
+                                              X
+                                                    0           νki0       1          1
+                                [Xk ]      =       νki −[Xk ] W                  −
+                   ∂Yj k=1                     k=1
+                                                                          W   j      WNsp
+                                                                                     ! Nsp
+                                                                 ρ             0 −1
+                                                                                       Y         0
+                                              + δkj − δkNsp             [Xk ]νki
+                                                                                           [Xl ]νli , (64)
+                                                                     Wk                l=1
+                                                                                 l6=k
+
+and the partial derivative of forward reaction rate coefficient is
+                                                         
+                                  ∂kf,i   kf,i       Ta,i
+                                        =       βi +        .                                        (65)
+                                   ∂T      T          T
+
+Inserting these into Eqs. (59) and (60) gives
+                                             Nsp
+                                                    !
+                    ∂Rf,i   Rf,i       Ta,i X 0
+                          =       βi +     −     νji and                                             (66)
+                     ∂T      T          T    j=1
+                           Nsp                          
+                    ∂Rf,i X 0                  1      1
+                         =     νki −Rf,i W        −
+                     ∂Yj   k=1
+                                              Wj    WNsp
+                                                                      Nsp
+                                                                                     !
+                                                       ρ         0 −1
+                                                                      Y         0
+                                                                νki
+                                                                          [Xl ]νli                   (67)
+                                              
+                              + δkj − δkNsp       kf,i    [Xk ]                          .
+                                                       Wk             l=1
+                                                                      l6=k
+
+   For reversible reactions with explicit reverse Arrhenius coefficients,
+                       Nsp                        Nsp
+                                                               !
+          ∂Ri    ∂kf,i Y         0          ∂     Y         0
+              =            [Xj ]νji + kf,i            [Xj ]νji
+          ∂T      ∂T j=1                   ∂T j=1
+                          Nsp                       Nsp
+                                                                  !
+                    ∂kr,i Y          00        ∂    Y          00
+                 −            [Xj ]νji − kr,i           [Xj ]νji                                     (68)
+                     ∂T j=1                   ∂T j=1
+                                          Nsp                                   Nsp
+                                                  !                                    !
+                 Rf,i           Taf,i X 0               Rr,i             Tar,i X 00
+              =         βf,i +          −      νji −              βr,i +      −     νji .            (69)
+                   T               T      j=1
+                                                         T                T     j=1
+
+
+                                                     12
+Similarly, [X1j ] νji
+                   0           00
+                                  Rr,i should be avoided since [Xj ] could be zero.
+                                      
+                      Rf,i − νji
+   The partial derivative of the reverse reaction rate coefficient, when evaluated using the
+forward rate coefficient and equilibrium constant using Eq. (23), is more complicated:
+                                                          ∂kf,i         ∂K
+                                                                Kc,i − ∂Tc,i kf,i
+                                                   
+                              ∂kr,i      ∂     kf,i
+                                     =                 = ∂T           2
+                                                                                        (70)
+                               ∂T       ∂T Kc,i                    Kc,i
+                                                            
+                                        kf,i 1          Ta,i         1 ∂Kc,i kf,i
+                                     =            βi +          −                       (71)
+                                        Kc,i T           T         Kc,i ∂T Kc,i
+                                             Nsp
+                             ∂Kc,i          X        ∂Bk
+                                     = Kc,i      νki                                    (72)
+                              ∂T             k=1
+                                                      ∂T
+                                                                    Nsp
+                                                              X                 !
+                              ∂kr,i           1          Ta,i                ∂Bk
+                           ∴         = kr,i         βi +         −       νki        ,   (73)
+                               ∂T             T           T         k=1
+                                                                             ∂T
+
+where                                                                              
+           ∂Bk      1             a5,k  a1,k           a2,k      a
+                                                                       3,k   a4,k 
+                 =      a0,k − 1 +       +        +T          +T           +     T    .       (74)
+            ∂T      T               T         2           3            4      5
+Now, the partial derivative of Ri with respect to temperature is
+                                           Nsp
+                                                   !
+               ∂Ri     Rf,i        Ta,i X 0
+                    =         βi +      −      νji
+               ∂T       T           T     j=1
+                                                   Nsp
+                                                          ! Nsp             !
+                                 1        Ta,i X 00           X ∂Bj
+                       − Rr,i       βi +       −       νji −       νji         .              (75)
+                                T          T       j=1         j=1
+                                                                        ∂T
+
+   For all reversible reactions,
+                      Nsp    
+                ∂Ri X 0                1    1 
+                    =     νki −Rf,i W     −
+                ∂Yj   k=1
+                                       Wj   WNsp
+                                                                            Nsp           
+                                                            ρ         0 −1
+                                                                      νki
+                                                                            Y          0
+                                                                                      νli
+                                   + δkj − δkNsp        kf,i    [Xk ]           [Xl ]
+                                                             Wk             l=1
+                                                                             l6=k
+                                                    1
+                                      00                     1 
+                                   − νki       −Rr,i W    −
+                                                       Wj   WNsp
+                                                                           Nsp       !
+                                                             ρ        00
+                                                                           Y      00
+                                                                [Xk ]νki −1 [Xl ]νli          (76)
+                                                    
+                                   + δkj − δkNsp        kr,i                            .
+                                                             Wk            l=1
+                                                                             l6=k
+
+   The partial derivatives of ci depend on the type of reaction. For elementary reactions,
+                                               ∂ci
+                                                   = 0 and                                    (77)
+                                               ∂T
+                                               ∂ci
+                                                   =0.                                        (78)
+                                               ∂Yj
+
+                                                   13
+For third-body-enhanced reactions,
+                       ∂ci    ci
+                           = − , and                                                       (79)
+                       ∂T     T
+                       ∂ci          1    1     α
+                                                   ij   αiNsp 
+                           = −W ci     −      +ρ      −         .                          (80)
+                       ∂Yj          Wj   WNsp     Wj    WNsp
+Note that in the case that all species contribute equally (i.e., αij = 1 for all species j), the
+latter partial derivative simplifies to
+                                     ∂ci    ∂  p 
+                                         =           =0,                                    (81)
+                                     ∂Yj   ∂Yj RT
+because ∂Y
+         ∂p
+           j
+             = 0 (shown in Appendix B).
+   In the case of unimolecular/recombination fall-off reactions,
+                                                                   
+                          ∂ci                1       ∂Pr,i   1 ∂Fi
+                              = ci                         +                               (82)
+                          ∂T         Pr,i (1 + Pr,i ) ∂T     Fi ∂T
+                                                                   
+                         ∂ci                 1       ∂Pr,i   1 ∂Fi
+                              = ci                         +          .                    (83)
+                         ∂Yj         Pr,i (1 + Pr,i ) ∂Yj    Fi ∂Yj
+The partial derivatives for Pr,i are
+                                                    
+       ∂Pr,i    Pr,i                 Ta0,i − Ta∞,i
+             =         β0,i − β∞,i +               −1                                      (84)
+        ∂T       T                         T
+                             1      1  k0,i  αij        αiNsp 
+                
+                
+                 −P  r,i W      −          +      ρ    −          , or
+       ∂Pr,i                Wj     WNsp      k∞,i Wj     WNsp
+             =               1                                                            (85)
+        ∂Yj                          1  k0,i ρ
+                                                       δmj − δmNsp , if [X]i = [Xm ] .
+                                                                    
+                −Pr,i W         −          +
+                
+                
+                             Wj     WNsp      k∞,i Wm
+   Similarly, for chemically-activated bimolecular reactions
+                                                              
+                              ∂ci          −1 ∂Pr,i     1 ∂Fi
+                                  = ci                +                                    (86)
+                              ∂T         1 + Pr,i ∂T    Fi ∂T
+                                                              
+                              ∂ci          −1 ∂Pr,i     1 ∂Fi
+                                  = ci                +                                    (87)
+                             ∂Yj         1 + Pr,i ∂Yj   Fi ∂Yj
+   The partial derivatives of Fi depend on the representation of pressure dependence. For
+Lindemann reactions,
+                                          ∂Fi
+                                              = 0 and                                      (88)
+                                          ∂T
+                                          ∂Fi
+                                              =0.                                          (89)
+                                          ∂Yj
+For reactions using the Troe falloff formulation,
+                             ∂Fi    ∂Fi ∂Fcent   ∂Fi ∂Pr,i
+                                 =             +           and                             (90)
+                             ∂T    ∂Fcent ∂T     ∂Pr,i ∂T
+                             ∂Fi   ∂Fi ∂Pr,i
+                                 =           ,                                             (91)
+                             ∂Yj   ∂Pr,i ∂Yj
+
+                                               14
+where
+                          
+             ∂Fi                       1
+                   = Fi
+            ∂Fcent       Fcent (1 + (ATroe /BTroe )2 )
+                                        ∂A
+                                                                      !
+                                2ATroe ∂FTroe   BTroe − ATroe ∂B Troe
+
+                     − ln Fcent 3          cent               ∂Fcent
+                                                                          ,                  (92)
+                                BTroe (1 + (ATroe /BTroe )2 )2
+                                                                     T ∗∗     −T ∗∗
+                                                                               
+            ∂Fcent    1−a           −T           a       −T
+                   = − ∗∗∗ exp               − ∗ exp             + 2 exp              ,      (93)
+             ∂T        T            T ∗∗∗       T        T∗           T        T
+                                          ∂ATroe               ∂BTroe
+             ∂Fi                 2ATroe ∂Pr,i BTroe − ATroe ∂Pr,i
+                   = −Fi ln Fcent 3                                     ,                    (94)
+             ∂Pr,i                BTroe (1 + (ATroe /BTroe )2 )2
+∂Pr,i                            ∂P
+ ∂T
+        is given by Eq. (84), ∂Yr,i
+                                 j
+                                    is given by Eq. (85), and
+
+                              ∂ATroe     −0.67              ∂BTroe    −1.1762
+                                     =                             =                         (95)
+                              ∂Fcent   Fcent log 10         ∂Fcent Fcent log 10
+                              ∂ATroe         1             ∂BTroe     −0.14
+                                     =                             =             .           (96)
+                               ∂Pr,i   Pr,i log 10          ∂Pr,i    Pr,i log 10
+Finally, for falloff reactions described with the SRI formulation,
+                                        ab
+                                            exp −b  − exp −T
+                                                    1          
+                     ∂Fi         e      T2       T  c        c
+                         = Fi       +X
+                     ∂T         T        a · exp −b
+                                                  T
+                                                     + exp −T
+                                                       c            
+                               ∂X ∂Pr,i                −b            −T
+                            +             log a · exp       + exp                            (97)
+                               ∂Pr,i ∂T                 T             c
+                                                              
+                     ∂Fi      ∂X                 −b           −T
+                         = Fi      log a · exp        + exp                                  (98)
+                     ∂Yj      ∂Yj                 T            c
+where
+                                        ∂X           2 log10 Pr,i
+                                              = −X 2              ,                          (99)
+                                        ∂Pr,i         Pr,i log 10
+                                         ∂X     ∂X ∂Pr,i
+                                              =              ,                              (100)
+                                         ∂Yj    ∂Pr,i ∂Yj
+∂Pr,i                                  ∂P
+ ∂T
+     is given by Eq. (84), and ∂Yr,i  j
+                                         is given by Eq. (85). Note that for both falloff and
+chemically activated bimolecular reactions, regardless of falloff parameterization, if all species
+contribute equally to the third-body concentration [X]i then the partial derivative of ci with
+respect to species mass fraction Yj is zero, since ∂Y∂p
+                                                       j
+                                                         = 0.
+    The contributions of the logarithmic and Chebyshev pressure-dependent descriptions to
+the Jacobian matrix entries require separate descriptions since they do not follow the falloff
+formulation (e.g., falloff factor Fi ). Instead, alternative partial derivatives of the reaction
+                                                  ∂k
+rate coefficient with respect to temperature ( ∂Tf,i ) must be provided in place of Eq. (65)
+when calculating the partial derivatives of Ri using Eqs. (59), (68), or (70). In both cases
+                                                                    ∂k
+the partial derivatives with respect to species mass fractions ( ∂Yf,ij ) are zero, because the
+
+                                                      15
+partial derivative of pressure with respect to species mass fraction is zero. In addition, since
+this treatment assumes a constant-pressure system, the partial derivative of pressure with
+respect to temperature is also zero.
+    For the logarithmic pressure-dependent Arrhenius rate, the partial derivative with respect
+to temperature is
+                                                                
+                 ∂kf,i     ∂(log k1 )     ∂(log k2 ) ∂(log k1 ) log p − log p1
+                       =              +              −
+                  ∂T          ∂T             ∂T              ∂T     log p2 − log p1
+                                                    ∂(log p)
+                                                                #
+                         + (log k2 − log k1 )          ∂T
+                                                                   · kf,i ,                 (101)
+                                                log p2 − log p1
+
+where k1 and k2 are given by Eqs. (37) and (38), respectively. Note that terms such as k1 ,
+k2 , p1 , and p2 are associated with the ith reaction alone; we omit the subscript for clarity,
+and continue this practice with other reaction-specific terms in the following discussion. The
+necessary components can be determined as
+                                                          
+                                ∂(log k1 )   1        Ta,1
+                                           =     β1 +        ,                            (102)
+                                   ∂T        T         T
+                                                          
+                                ∂(log k2 )   1        Ta,2
+                                           =     β2 +        , and                        (103)
+                                   ∂T        T         T
+                                 ∂(log p)    1 ∂p
+                                           =      =0.                                     (104)
+                                   ∂T        p ∂T
+The final simplified expression can next be constructed, appropriate for use when pressure
+falls between p1 and p2 :
+                                                                           
+             ∂kf,i   kf,i       Ta,1             Ta,2 − Ta,1 log p − log p1
+                   =       β1 +      + β2 − β1 +                                .    (105)
+              ∂T      T          T                    T       log p2 − log p1
+    Finally, the partial derivatives of the rate coefficient for the ith reaction with a Chebyshev
+rate expression can be evaluated; again, we omit the subscript i for clarity:
+                                        NT XNp
+                     ∂kf                X            ∂                      
+                         = log(10) · kf         ηij      Ti−1 (T̃ ) Tj−1 (p̃) ,
+                     ∂T                 i=1 j=1
+                                                    ∂T
+
+where
+                    ∂                                                    ∂ T̃
+                        Ti−1 (T̃ ) Tj−1 (p̃) = (i − 1)Ui−2 (T̃ ) Tj−1 (p̃)
+                   ∂T                                                      ∂T
+                                                                                ∂ p̃
+                                                + (j − 1)Ti−1 (T̃ ) Uj−2 (p̃)        ,      (106)
+                                                                                ∂T
+                                         ∂ T̃    −2T −2
+                                              = −1     −1 ,                                 (107)
+                                         ∂T    Tmax − Tmin
+                                                            2     ∂p
+                                         ∂ p̃          p log(10) ∂T
+                                              =                         =0,                 (108)
+                                         ∂T     log10 pmax − log10 pmin
+
+
+                                                  16
+and Un is the Chebyshev polynomial of the second kind of degree n, expressed as
+                                                   sin ((n + 1) arccos x)
+                                  Un (x) =                                .              (109)
+                                                        sin(arccos x)
+Thus, the partial derivative of the forward rate coefficient can be expressed as
+                               NT XNp
+                                                                        −2T −1
+                                                                                 
+            ∂kf     kf         X
+                 =     log(10)         ηij (i − 1)Ui−2 (T̃ ) Tj−1 (p̃) −1      −1   .    (110)
+            ∂T      T          i=1 j=1
+                                                                      Tmax − Tmin
+
+    The partial derivative of the reverse rate coefficient kr,i with respect to temperature can
+be found using Eq. (70) for both pressure-dependent reaction classes. The partial derivative
+of kr,i with respect to species mass fractions is zero, for the same reason as the forward rate
+coefficient.
+
+3.2. Evaluation of Jacobian matrix
+    The Jacobian matrix can be efficiently filled by arranging the evaluation of elements in
+an appropriate order. First, evaluate the Jacobian entries for partial derivatives of species
+equations (Jk+1,1 and Jk+1,j+1 for k, j = 1, . . . , Nsp − 1):
+                      Nreac                                               
+                   Wk X           ∂ci                       ∂Ri Rf,i − Rr,i
+         Jk+1,1 =           νki       (Rf,i − Rr,i ) + ci      +               ,        (111)
+                    ρ i=1         ∂T                        ∂T       T
+
+where all terms were expressed previously; note that ci = 1 and ∂c       ∂T
+                                                                           i
+                                                                             = 0 for pressure-
+dependent reactions expressed via logarithmic interpolations or Chebyshev polynomials. The
+remaining columns are given by
+                                                               
+                                                 N   reac
+                       Wk            1      1        X  ∂c
+                                                                    i
+            Jk+1,j+1 =       ω̇
+                            k  W        −         +        νki      (Rf,i − Rr,i )
+                        ρ            Wj    WNsp                   ∂Yj
+                                                                   i=1
+                                Nsp                   1
+                                X                            1 
+                         + ci         νli0    −Rf,i W     −
+                                l=1
+                                                       Wj   WNsp
+                                                                   Nsp          
+                                                     ρ       0 −1
+                                                             νli
+                                                                   Y         0
+                                                                            νni
+                         + δlj − δlNsp            kf,i [Xl ]           [Xn ]
+                                                      Wl           n=1
+                                                                   n6=l
+                                       1
+                            00                1 
+                         − νli −Rr,i W     −
+                                        Wj   WNsp
+                                                                           
+                                                                   Nsp   !
+                                                ρ      00
+                                                             Y        00
+                                δlj − δlNsp kr,i [Xl ]νli −1    [Xn ]νni                 (112)
+                                           
+                         +                                                  .
+                                                                           
+                                                Wl           n=1
+                                                                   n6=l
+
+    Next, the Jacobian entries for partial derivatives of the energy equation (J1,1 and J1,j+1
+for j = 1, . . . , Nsp − 1) are given by
+                                   (Nsp −1                                 
+                               −1 X                 hk ∂cp Wk ω̇k
+                       J1,1 =                cp,k −               + hk Jk+1,1
+                               cp    k=1
+                                                    c p ∂T   ρ
+
+                                                         17
+                                                                                
+                                         hNsp ∂cp WNsp ω̇Nsp
+                          + cp,Nsp −                                     ˆ
+                                                                 + hNsp JNsp +1,1            (113)
+                                          cp ∂T          ρ
+                                                 Nsp
+                          −1       cp,j − cp,Nsp X
+                 J1,j+1 =        −                   hk Wk ω̇k
+                          cp            ρcp      k=1
+                             Nsp −1
+                                                                   !
+                              X
+                          +         hk Jk+1,j+1 + hNsp JˆNsp +1,j+1 ,                        (114)
+                               k=1
+
+
+where ∂c
+       ∂T
+         p
+           is given by Eq. (54); JˆNsp +1,1 and JˆNsp +1,j+1 are placeholder variables for the last
+species Nsp calculated in a similar manner as Eqs. (111) and (112).
+
+3.3. Jacobian matrix sparsity
+    While some discuss the sparsity of analytically evaluated Jacobian matrices for chemical
+kinetics [5, 43], for the governing equations of constant-pressure kinetics using mass fractions
+the Jacobian is actually dense. This results from the partial derivative of density with respect
+to species mass fraction, ∂ρ/∂Yj , that appears in Eq. (49). As a consequence, the partial
+derivatives of all species rate-of-change Ẏk with respect to the jth species’ mass fraction Yj ,
+or Jk+1,j+1 , are potentially nonzero. However, if the constant-volume assumption instead
+holds true, then ∂ρ/∂Yj = 0 and Jacobian matrices exhibit the sparsity shown by Perini et
+al. [43]. In that case, off-diagonal elements of the Jacobian matrix only arise due to direct
+species interactions and falloff/pressure-dependent reactions. Unfortunately, simulations of
+low-speed combustion systems typically rely on the constant-pressure assumption [46].
+    Alternatively, the governing equations can be formulated in terms of species molar con-
+centrations rather than mass fractions [5, 42]. This eliminates the presence of ρ in the
+cross-species Jacobian matrix elements and thus significantly increases matrix sparsity for
+constant-pressure combustion. We plan to explore this approach for future versions of pyJac.
+
+4. Optimization of Jacobian evaluation
+    Algorithm (1) presents pseudocode for a simple implementation of the outlined Jaco-
+bian evaluation approach based on the equations in Section 3.2. Although attractive as a
+straightforward implementation, it neglects potential reuse of computed products and thus
+unnecessarily recomputes terms. Furthermore, this formulation produces source code with
+substantial numbers of lines even for small kinetic models such as GRI-Mech 3.0 [58] (e.g.,
+∼100,000 lines).
+    Without a strategy to enable the reuse of temporary computed products, even reasonably
+modern compilers (e.g., gcc 4.4.7) struggle to compile the resulting code, resulting in long
+compilation times, slow execution, and even occasional crashes of the compiler itself. This
+section lays out a restructuring of Algorithm (1), presented in Algorithm (2), that greatly
+accelerates Jacobian evaluation via reuse of temporary products to reduce computational
+overhead. As a side-benefit of this technique, compilation times are greatly reduced and
+compiler crashes can be avoided.
+
+
+
+
+                                                18
+Algorithm 1 A pseudo-code for simple/naive generation of the chemical Jacobian.
+  for i in 1, . . . , Nsp − 1 do
+     for k in 1, . . . , Nreac do
+         if νi,k 6= 0 then
+                                                                ˙
+             Generate code for reaction k’s contribution to ∂∂TYi
+     for j in 1, . . . , Nsp − 1 do
+        for k in 1, . . . , Nreac do
+           if νj,k 6= 0 then
+                                                                  ˙
+               Generate code for reaction k’s contribution to ∂∂YYkj
+  for i in 1, . . . , Nsp − 1 do
+     Generate code for ∂Y  ∂ Ṫ
+                               i
+
+  Generate code for ∂∂TṪ
+
+
+
+
+Algorithm 2 A restructured pseudo-code to enable efficient chemical Jacobian evaluation.
+ for k in 1, . . . , Nreac do
+    Define reusable products for temperature derivatives
+    for i in 1, . . . , Nsp − 1 do
+        if νi,k 6= 0 then
+                                                               ˙
+            Generate code for reaction k’s contribution to ∂∂TYi
+     Define reusable products for species derivatives
+     for j in 1, . . . , Nsp − 1 do
+        for i in 1, . . . , Nsp − 1 do
+            if νi,k 6= 0 then
+                                      ∂ Y˙i
+                Generate code for ∂Y      j
+
+  for i in 1, . . . , Nsp − 1 do
+     Generate code for ∂Y  ∂ Ṫ
+                               i
+
+  Generate code for ∂∂TṪ
+
+
+
+
+                                              19
+4.1. Accelerating evaluation via reuse of temporary products
+    First, examining Eqs. (111) and (112), we see that large portions of the Jacobian entries
+are constant for a single reaction. For instance, if we define a temporary variable for the ith
+reaction                                                               
+                            1 ∂ci                        ∂Ri Rf,i − Rr,i
+                  Θ∂T,i =          (Rf,i − Rr,i ) + ci      +               ,             (115)
+                            ρ ∂T                         ∂T        T
+then Eq. (111) can be rewritten as
+                                                      N
+                                                      Xreac
+
+                                    Jk+1,1 = Wk                  νki Θ∂T,i .                (116)
+                                                          i=1
+
+Next, instead of summing over all reactions for a single species, we transform Algorithm (1)
+to compute the temporary product for a single reaction i and add to all relevant species:
+
+                          Jk+1,1 += νki Wk Θ∂T,i            k = 1, . . . , Nsp − 1 .        (117)
+
+and—as introduced in Sec. (3.2)—the placeholder variable JˆNsp +1,1 may be updated analo-
+gously to Eq. (117). In doing so, the temporary product Θ∂T,i must only be evaluated once
+for each reaction, rather than once for every species in each reaction with a non-zero net
+production or consumption rate.
+    Similarly, for Eq. (112) we can define similar temporary products, although more care
+must be taken to ensure the correctness for all of the different reaction types. For all reactions
+i, the following temporary product can be defined:
+                                                 Nsp             Nsp
+                                                                          !
+                                      W ci       X               X
+                        Θ∂Y,i,ind = −       Rf,i     νli0 − Rr,i     νli00 .                 (118)
+                                       ρ         l=1             l=1
+
+The Jacobian entries Jk+1,j+1 for a pressure-independent reaction i can then be updated
+with
+                             "                             
+                          Wk                    Wj
+                                                                 kf,i Sj0 − kr,i Sj00
+                                                                                      
+          Jk+1,j+1 += νki      Θ∂Y,i,ind 1 −            + ci
+                          Wj                  WNsp
+                                                          #
+                           Wj                         
+                      −                 0          00
+                                 kf,i SNsp − kr,i SNsp        k, j = 1, . . . , Nsp − 1 , (119)
+                          WNsp
+
+where Sl0 and Sl00 are defined (for l = {j, Nsp }) as
+                                                          Nsp
+                                                  0                    0
+                                                          Y
+                                 Sl0 = νli0 [Xl ]νli −1          [Xn ]νni and               (120)
+                                                          n=1
+                                                          n6=l
+                                                          Nsp
+                                                   00                 00
+                                                          Y
+                                Sl00 = νli00 [Xl ]νli−1         [Xn ]νni .                  (121)
+                                                          n=1
+                                                          n6=l
+
+
+
+
+                                                     20
+and the placeholder variable JˆNsp +1,j+1 may be updated as in Eq. (119). Note that either
+one or both of νji0
+                      and νji
+                            00
+                               can be zero, while νN0 sp i and νN00 sp i are typically both zero if the last
+species is an inert abundant gas, e.g., N2 for air-fed combustion. This means that the added
+Sl0 and Sl00 terms are often zero, and may be omitted in such cases.
+     For third-body enhanced or falloff reactions, the ∂Y         ∂ci
+                                                                      j
+                                                                         term in Eq. (112) is inherently
+dependent on the jth species; however, certain simplifications can still be made. First, for
+any third-body enhanced or falloff reaction where all third-body efficiencies αi,j are unity,
+the derivative ∂Y∂ci
+                    j
+                      is identically zero as seen in Eq. (81), and the updating scheme defined in
+Eq. (119) can be used. Otherwise, the appropriate update schemes described below must be
+employed.
+     For third-body-enhanced reactions, we define
+                                         −W ci
+                 Θ∂Y,i,3rd = Θ∂Y,i,ind +       Ri
+                                            ρ
+                                                 Nsp                 Nsp
+                                                         !                     !!
+                                W ci             X                   X
+                           =−           Rf,i 1 +     νli0 − Rr,i 1 +     νli00    .                  (122)
+                                 ρ                  l=1                      l=1
+
+The Jacobian entries Jk+1,j+1 for a third-body reaction without falloff dependence can then
+be updated with
+                                        "                           
+                                     Wk                       Wj
+                    Jk+1,j+1 += νki       Θ∂Y,i,3rd 1 −
+                                     Wj                      WNsp
+                                                         
+                                                     Wj
+                                  + αij − αiNsp               Ri
+                                                    WNsp
+                                      
+                                  + ci kf,i Sj0 − kr,i Sj00
+                                                            
+
+                                                                         #
+                                      Wj                              
+                                  −         kf,i SN0
+                                                     sp
+                                                        − kr,i SN00
+                                                                    sp
+                                                                                      (123)
+                                     WNsp
+
+for k, j = 1, . . . , Nsp − 1, and the placeholder variable JˆNsp +1,j+1 may be updated using
+Eq. (123).
+    For reactions with falloff dependence, we define a temporary term corresponding to the
+Pr polynomial in Eqs. (83) and (87):
+
+                               if Lindemann falloff or chemically activated reaction,
+              
+              
+                      0
+               1.0
+              
+              
+                               if Troe/SRI falloff reaction, or
+       ΘPr,i = 1.0 + Pr                                                                 (124)
+               −Pr
+              
+              
+                               if Troe/SRI chemically activated reaction.
+              
+              
+                   1.0 + Pr
+
+
+
+
+                                                    21
+Following this, we define a temporary term for the falloff function derivative ∂Y
+                                                                                ∂Fi
+                                                                                  j
+                                                                                    :
+
+                                                                    if Lindemann,
+                   
+                   
+                                          0
+                   
+                             2ATroe      0.14ATroe + BTroe
+                                                                    if Troe, or
+                   
+                     ln Fcent 3
+                   
+            ΘFi =              BTroe log 10(1 + (ATroe /BTroe )2 )2                       (125)
+                                                                
+                   
+                       2 2 log10 Pr,i             −b        −T
+                                                                    if SRI.
+                   
+                   X                 log a · exp    + exp
+                   
+                   
+                            log 10                T           c
+Using the above components, we then define the temporary products for falloff reactions:
+                                                           
+                                                    −W
+        Θ∂Y,i,falloff = Θ∂Y,i,ind + ci ΘPr,i + ΘFi             Ri
+                                                         ρ
+                                        Nsp                Nsp
+                                                 !                  !                  !
+                        −W ci           X                  X
+                                             νli0 − Rr,i       νli00 + Ri ΘPr,i + ΘFi      (126)
+                                                                                      
+                      =           Rf,i                                                   .
+                          ρ              l                  l
+
+   The Jacobian entries Jk+1,j+1 for a falloff dependent reaction i can then be updated as
+                             "                         
+                        Wk                         Wj
+        Jk+1,j+1 += νki        Θ∂Y,i,falloff 1 −
+                        Wj                        WNsp
+                          k0
+                             F
+                                                                             
+                          k∞ i
+                                                                        Wj
+                     +            ΘPr,i + ΘFi δM αij − αiNsp
+                        1 + P ri                                        WNsp
+                                                         
+                                                    Wj
+                     + (1 − δM ) δmj − δmNsp                  Ri
+                                                    WNsp
+                                                                                      #
+                                                    W                               
+                                                       j
+                     + ci kf,i Sj0 − kr,i Sj00 −                  0            00
+                                                                                         (127)
+                                               
+                                                            kf,i SN sp
+                                                                       − kr,i SN  sp
+                                                    WNsp
+
+for k, j = 1, . . . , Nsp − 1, where δM is defined as:
+                                 (
+                                   1 if the mixture acts as third body, or
+                           δM =                                                           (128)
+                                   0 if species m acts as third body.
+
+The placeholder variable JˆNsp +1,j+1 may be updated as in Eq. (127)
+   Finally, all Jacobian entries Jk+1,j+1 and placeholder term JˆNsp +1,j+1 must be finished
+with the addition of the species rate term:
+                                                            
+                                         Wk ω̇k W        Wj
+                          Jk+1,j+1 +=                1−                                (129)
+                                         Wj ρ           WNsp
+                                                               
+                                         WNsp ω̇Nsp W       Wj
+                            ˆ
+                           JNsp +1,1 +=                 1−                             (130)
+                                         Wj       ρ        WNsp
+
+    As with the update scheme used in Eq. (117), the strategy presented in Eqs. (119),
+(123), and (127) reduces the computational overhead of Jacobian evaluation. The bulk
+of the computation is performed once per reaction, and only minor sub-products must be
+computed for each species-species pair for a given reaction.
+
+                                               22
+            Model               Nsp    Nreac   Lind.      Troe   SRI   P-log    Cheb.     Ref.
+            H2 /CO        13           27                  ×                              [65]
+            GRI-Mech. 3.0 53           325       ×         ×                              [58]
+            USC-Mech II   111          784       ×         ×                              [66]
+            iC5 H11 OH    360          2172      ×         ×     ×       ×        ×       [67]
+
+Table 1: Summary of chemical kinetic models used as benchmark test cases. All models contain third-body
+reactions with enhanced third bodies. The “Lind.”, “Troe”, “SRI”, “P-log”, and “Cheb.” columns indicate the
+presence of Lindemann, Troe, and SRI falloff; logarithmic pressure interpolation; and Chebyshev pressure-
+dependent reactions, respectively. Two reactions with photons were removed from the Sarathy et al. [67]
+model since neither Cantera nor pyJac supports such reactions.
+
+
+5. Results and discussion
+    The Python [59] package pyJac implements the methodology for producing analytical
+Jacobian matrices described in the previous sections, which we released openly online [60]
+under the MIT license. pyJac requires the Python module NumPy [61]. The modules used
+to test the correctness and performance of pyJac are included in this release, and addition-
+ally require Cython [62], Cantera [54], PyYAML [63], and Adept [64]; however, these are not
+required for Jacobian/rate subroutine generation. In addition, interpreting Cantera-format
+models [54] requires installing the Cantera module for any purpose, while pyJac includes
+native support for interpreting Chemkin-format models [53].
+    In order to demonstrate the correctness and computational performance of the generated
+analytical Jacobian matrices, we chose four chemical kinetic models as test cases, selected
+to represent a wide spectrum of sizes, classes of fuel species, and types of reaction rate pres-
+sure dependence formulations (e.g., Lindemann/Troe/SRI falloff formulations, Chebyshev,
+pressure-log). Table 1 summarizes the chemical kinetics models used as benchmarks in this
+work, including the H2 /CO model of Burke et al. [65], GRI-Mech 3.0 [58], USC-Mech version
+II [66], and the isopentanol model of Sarathy et al. [67].
+    For both the correctness and performance tests, stochastic partially stirred reactor (PaSR)
+simulations generated thermochemical composition data covering a wide range of tempera-
+tures and species mass fractions. Appendix C contains a detailed description of the PaSR
+methodology and implementation; in addition, the pyJac package contains the PaSR code
+used in the present study. We performed nine premixed PaSR simulations for each fuel, with
+the parameters given in Table 2. Each simulation ran for five (isopentanol) or ten (hydrogen,
+methane, and ethylene) residence times (τres ) to ensure reaching statistical steady state.
+
+5.1. Validation
+    In order to test the correctness of the Jacobian matrices produced by pyJac, we initially
+compared the resulting analytical matrices against numerical approximations based on finite
+differences. However, while these commonly provide numerical approximations to Jacobian
+matrices, potential scaling issues due to large disparities in species mass fractions and as-
+sociated net production rates can cause challenges in selecting appropriate differencing step
+sizes [68]. For example, we encountered large errors in some partial derivatives under certain
+
+
+
+                                                     23
+                            Parameter      H2        CH4     C2 H4      iC5 H11 OH
+                            φ                             1
+                            Tin                 400, 600, and 800 K
+                            p                    1, 10, and 25 atm
+                            Npart                        100
+                            τres           10 ms 5 ms 100 µs 100 µs
+                            τmix           1 ms 1 ms 10 µs 10 µs
+                            τpair          1 ms 1 ms 10 µs 10 µs
+                            Nres           10     10     10      5
+
+Table 2: PaSR parameters used for hydrogen/air, methane/air, ethylene/air, and isopentanol/air premixed
+combustion cases, where φ indicates equivalence ratio, Tin is the temperature of the inflowing particles, p is
+the pressure, Npart is the number of particles, τres is the residence time, τmix is the mixing time, τpair is the
+pairing time, and Nres is the number of residence times simulated.
+
+
+conditions when initially attempting to evaluate derivatives using sixth-order central differ-
+ences with increments calculated similarly to the implicit CVODE integrator [31]. Adjusting
+the relative and absolute tolerances reduced some of these errors, but we could not find con-
+sistent, effective values for all the states considered—in particular, states near equilibrium
+required unreasonably small tolerances (e.g., 1 × 10−20 ), but these same tolerances caused
+larger errors at other states. Note that the discussion of our experiences are not intended
+to imply issues with the numerical Jacobian approach used in CVODE or other implicit in-
+tegrators; such solvers only require approximations to the Jacobian matrix. However, based
+on our experiences, we recommend taking care when attempting to obtain highly accurate
+Jacobian matrices, as in the current effort and for analysis techniques such as computational
+singular perturbation [15, 69–71] and chemical explosive mode analysis [72–74] that rely on
+eigendecomposition of the Jacobian matrix.
+    As a result of the aforementioned difficulties with finite differences, we obtained ac-
+curate Jacobian matrices via automatic differentiation through expression templates using
+the Adept software library [64, 75]. In our experience, numerical Jacobians obtained us-
+ing multiple-term Richardson extrapolants [76–78] are of similar accuracy but have a much
+higher computational cost due to the large number of function evaluations required. We did
+not explore other options for obtaining highly accurate numerical Jacobian approximations
+using, e.g., complex-step derivatives [79–81]. For all test cases, the correctness of the species
+and reaction rate subroutines were established through comparison with Cantera [54].
+    In reporting the discrepancy between the analytical and automatically differentiated Ja-
+cobian matrices, denoted by J and Jˆ respectively, we used the Frobenius norm of the relative
+errors of matrix elements
+                                                Jˆ − J
+                                       Erel =             ,                                 (131)
+                                                   Jˆ            F
+to quantify error. This differs somewhat from the error metric suggested by Anderson et
+al. [82] for use quantifying the error of matrices in LAPACK: the relative error Frobenius
+
+
+
+                                                       24
+                  Model              Sample size     Mean (%)             Maximum (%)
+                  H2 /CO       900,900               3.170 × 10−8         9.828 × 10−4
+                  GRI-Mech 3.0 450,900               2.946 × 10−8         1.240 × 10−4
+                  USC-Mech II 91,800                 9.046 × 10−9         2.356 × 10−4
+                  iC5 H11 OH   450,900               8.686 × 10−10        1.680 × 10−5
+
+Table 3: Summary of Jacobian matrix correctness study results. Error statistics are based on the norm of
+the relative error percentages Erel for each sample. The sample size for each case depends on the number of
+particles and relevant timescales used.
+
+
+norm
+                                                    Jˆ − J
+                                         Enorm =                  F
+                                                                      .                             (132)
+                                                         Jˆ
+                                                              F
+Enorm indicates overall error in the matrix but can be dominated by large elements, so we
+believe the error measure Erel given by Eq. (131) to be more useful in identifying discrepancies
+in both larger and smaller matrix elements.
+    Table 3 presents the correctness testing results for each benchmark case. For certain
+conditions, we observed large relative errors in small nonzero elements (e.g., magnitudes of
+∼10−22 ) likely due to roundoff errors; thus, error statistics comprised only matrix elements
+Jij where |Jij | ≥ kJ kF /1020 . For all benchmark cases, the analytical Jacobian matrices
+match closely with those obtained via automatic differentiation, with the largest discrepancy
+below 1 × 10−3 %.
+    We also initially made comparisons with the TChem package [40, 83] for validation pur-
+poses, using the H2 /CO model. However, while many quantities calculated via TChem agreed
+closely with those from both Cantera and pyJac, we observed discrepancies in the TChem
+species net production rates that correlated with significant errors in the derivative source
+term and Jacobian matrix. These discrepancies occurred mainly for low species production
+rates, where the (larger) rates for other species agreed closely, and in general for near-
+equilibrium states. Furthermore, during our testing it became apparent that TChem v0.2
+is not thread-safe when parallelized with OpenMP. We discuss this issue further in Ap-
+pendix D. As a result, we do not present detailed Jacobian matrix comparisons between
+TChem and pyJac here.
+
+5.2. Performance analysis
+    The performance of pyJac-generated subroutines for CPU and GPU execution was tested
+by evaluating Jacobian matrices for the four kinetic models using the previously discussed
+PaSR thermochemical composition data. In both cases, the performance of pyJac was
+compared with that of a finite-difference-based Jacobian; in addition, the CPU routines
+were compared with TChem [83] for the H2 /CO, GRI-Mech 3.0, and USC-Mech II models.
+The CPU Jacobian subroutines were compiled using gcc 4.8.5 [84], and run on four ten-
+core Intel Xeon E5-4640 v2 processors with 20 MB of L3 cache memory, installed on an Ace
+Powerworks PW8027R-TRF+ with a Supermicro X9QR7-TF+/X9QRi-F+ baseboard. As
+previously mentioned, our tests found that TChem v0.2 is not thread-safe (c.f., Appendix D).
+
+                                                    25
+                                                      102                                         9.7×10 5NR1.8
+             Mean evaluation time / condition (ms)
+                                                      101
+                                                                                                     1.6×10 5NR1.8
+
+                                                                                  2.8×10 4NR1.3
+                                                      100
+
+
+                                                     10 1
+                                                                                                  Finite Difference
+                                                                                                  pyJac
+                                                     10 2
+                                                                                                  TChem
+                                                            0   250   500   750    1000 1250 1500 1750 2000
+                                                                            Number of Reactions
+Figure 1: CPU-based Jacobian matrix evaluation times using finite differences, pyJac, and TChem for the
+four kinetic models. No performance data were available for the isopentanol model using TChem due to
+the presence of unsupported reaction types. The symbols indicate performance data, while the solid lines
+represent least-squares best fits based on the number of reactions NR in the models. Error bars are present,
+but too small to detect. Data, plotting scripts, and the figure file are available under CC-BY [86].
+
+
+Therefore, all CPU performance comparisons between pyJac, TChem, and the finite-difference
+method were carried in a single-threaded manner. Reported mean evaluation times were
+computed from the wall-clock run times of ten individual calculations. The GPU Jacobian
+subroutines were compiled using nvcc 7.5.17 [85] and tested on a single NVIDIA Tesla C2075
+GPU. The mean GPU evaluation times were again computed from ten individual runs. For
+the CPU and GPU finite-difference-based Jacobian calculations, we used a simple first-order
+forward difference adapted from CVODE [31] to give a realistic comparison with a commonly
+used finite-difference technique.
+    Figure 1 shows the performance of the CPU-based pyJac Jacobian matrix evaluations
+for the four kinetic models, compared with the performance of finite difference calculations
+and the TChem package [40]. (TChem does not support pressure-log or Chebyshev pressure-
+dependent reaction expressions, so we could not evaluate its performance with the isopentanol
+model.) Table 4 summarizes the performance ratio between Jacobian matrices calculated
+using pyJac and finite difference/TChem; pyJac-based routines perform approximately 1.1–
+2.2 × faster than TChem on a single-threaded basis, depending on the size of the model.
+However, we again note that TChem’s lack of thread-safety implies that calculation of Jaco-
+bians for many different thermo-chemical states on a multicore CPU may be much faster
+using pyJac as the calculations may be accelerated easily using OpenMP. pyJac also per-
+forms 3–7.5 × faster than the first-order finite difference technique.
+    Figure 1 also shows best-fit lines based on least-squares regressions for the available
+
+
+                                                                                      26
+                          Model              R̄TChem /R̄pyJac   R̄FD /R̄pyJac
+                          H2 /CO       2.16                     4.40
+                          GRI-Mech 3.0 1.49                     6.98
+                          USC-Mech II 1.07                      7.51
+                          iC5 H11 OH   −                        2.96
+
+Table 4: Ratio between CPU-based Jacobian matrix evaluation times of TChem and finite difference (FD),
+and pyJac. R̄ indicates the mean evaluation time.
+
+
+data (the corresponding R2 values were 0.89, 0.57, and 0.99 for the finite difference, pyJac
+and TChem results, respectively). These fits suggest that pyJac and the finite difference
+method scale superlinearly—nearly quadratically—with number of reactions, while TChem
+scales nearly linearly with the number of reactions. This is expected for the finite differ-
+ence approach, but warrants explanation for the analytical Jacobian methods. Lu and Law
+argued [5] that the cost of analytical Jacobian evaluation should scale linearly with the
+number of reactions in a model. However, this argument is predicated on the assumption
+of a sparse Jacobian resulting from a molar-concentration-based system; namely, that only
+changes in species concentrations that participate in a reaction affect the resulting reaction
+rate. As discussed in Section 3.3, the constant-pressure/mass-fraction-based system used in
+pyJac—along with the majority of reactive-flow modeling descriptions—results in a dense
+Jacobian and thus execution times that exhibit a higher-order dependence on the number of
+species/reactions. The current performance, while faster than either a typical finite difference
+approach or TChem, motivates developing a sparse-concentration-based constant-pressure Ja-
+cobian system in future versions of pyJac.
+     Figure 2 demonstrates the performance of the GPU Jacobian matrix implementations.
+Figure 2a shows the mean runtime of the GPU Jacobian matrix evaluations against the num-
+ber of conditions—i.e., the number of thermochemical composition states, with one Jacobian
+matrix evaluated per state. As the number of conditions increases, the GPU becomes fully
+utilized and the growth rate of the evaluation time begins increasing linearly (here displayed
+on a log-log plot). This thread saturation point occurs at nearly the same number of con-
+ditions for each model. We adopted a “per-thread” GPU parallelization model in this work,
+where a single GPU thread evaluates a single Jacobian matrix, rather than a “per-block”
+model where GPU threads in a block cooperate to evaluate a Jacobian. The per-thread
+approach simplifies generation of highly optimized code for SIMD processors and provides a
+higher theoretical bound on the number of Jacobian matrices that can be evaluated in paral-
+lel. However, the choice of GPU parallelization merits further investigation because memory
+bandwidth limits the current per-thread implementation due to small cache sizes available
+on GPU streaming multiprocessors. A per-block implementation might utilize this small
+cache more effectively, but it is unclear if this would increase overall performance. Figure 2b
+shows the longest pyJac and forward finite-difference evaluation times—normalized by the
+number of conditions—for each kinetic model plotted against the number of reactions in the
+model. As with the CPU matrix evaluations shown in Fig. 1, we observed a superlinear
+(but subquadratic) scaling of the performance with number of reactions. The least-squares
+best-fit lines for the pyJac and finite-difference results—with R2 values of 0.98 and 0.82,
+
+                                                 27
+                                                       105
+                       Mean evaluation time (ms)
+                                                       104
+                                                                    iC5H11OH
+                                                       103
+                                                                   USC-Mech II
+                                                       102
+
+                                                                   GRI-Mech 3.0
+                                                       101
+
+                                                                      H2/CO
+                                                       100
+                                                             100          101         102     103      104         105        106
+                                                                                       Number of conditions
+                                                        (a) Mean GPU runtime versus the number of conditions evaluated.
+
+
+
+
+                                                                                                              1.2×10 6NR1.8
+              Mean evaluation time / condition (ms)
+
+
+
+
+                                                       100
+                                                                                                               1.1×10 6NR1.8
+                                                      10 1
+
+
+                                                      10 2
+
+
+                                                      10 3                                                    Finite Difference
+                                                                                                              pyJac (GPU)
+                                                             0      250         500   750   1000 1250 1500 1750 2000
+                                                                                       Number of Reactions
+             (b) Comparison of normalized GPU pyJac and finite difference Jacobian matrix
+             evaluation times versus the number of reactions in the model. Symbols indicate
+             performance data, while solid lines represent least-squares best fits based on the
+             number of reactions NR in the models.
+
+Figure 2: Performance of the GPU-based pyJac. Note the logarithmic scales of the ordinate axes. Error bars
+are present, but too small to detect. Data, plotting scripts, and figure files are available under CC-BY [86].
+
+
+
+                                                                                              28
+                                   Model               R̄FD /R̄pyJac
+                                   H2 /CO       1.72
+                                   GRI-Mech 3.0 1.37
+                                   USC-Mech II 1.56
+                                   iC5 H11 OH   2.73
+
+Table 5: Ratio between finite difference (FD) and pyJac Jacobian matrix evaluation times on the GPU. R̄
+indicates the mean evaluation time.
+
+
+respectively—exhibit similar polynomial orders to the CPU-based Jacobian evaluation, sug-
+gesting dependence on the methods rather than hardware.
+     Table 5 shows the ratios of average evaluation times between finite difference and pyJac
+on the GPU for the longest runtimes (i.e., the full number of conditions for each model).
+Interestingly, pyJac performs noticeably better than the finite-difference technique with
+the isopentanol model (∼3 ×) than the three smaller models (1–2 ×). This likely occurs
+due to the small cache size of the GPU; in this case, the larger model size (360 species
+compared to, e.g., 111 species for USC-Mech II) makes it difficult to store a majority of
+species concentrations in the cache, forcing more loads from global memory. Thus, using
+an analytical Jacobian formulation increases performance for larger models by a factor of
+1.6–2.0 over finite difference methods. A sparse Jacobian formulation would similarly greatly
+benefit GPU evaluation due to the greatly reduced memory traffic requirements (i.e., reduced
+number of global reads and writes).
+     Lastly, Fig. 3 shows the scaling of performance with the number of CPU cores, ranging
+from 1 to 32, and the number of conditions fixed at the value given for each model in
+Table 3. Figure 3a shows the mean evaluation time, which exhibits a power-law dependence
+on the number of cores. The functional relationship between evaluation time and number
+of cores is similar for each model, with an intercept increasing with model size. Figure 3b
+shows the strong scaling efficiency with number of cores. Interestingly, the strong scaling
+efficiency drops most significantly for the smallest and largest models (H2 /CO and iC5 H11 OH,
+respectively) with increasing number of processors. We hypothesize that the reasons for the
+sharp drop in scaling efficiency of these two models actually differ. The cost of evaluation
+H2 /CO is low enough, particularly at increasing numbers of CPU cores, that the relative
+overhead for launching OpenMP threads is larger and thus the efficiency drops. Conversely,
+the much larger size of the iC5 H11 OH model requires frequent accesses of larger amounts of
+memory, and thus possibly also more frequent cache misses.
+     The results presented above raise a number of issues that warrant further study. The
+superlinear scaling of pyJac matrix evaluation time with number of reactions in the ki-
+netic models results from the density of the Jacobian matrix, and suggests the potential
+benefits of a sparse molar-concentration-based Jacobian formulation. However, while pyJac
+outperforms TChem in all cases, the performance ratio between them reduces with increasing
+number of reactions, suggesting that the performance benefit of a hard-coded subroutine may
+decrease with increasing model size. Although it appears from these results that the perfor-
+mance of a hard-coded Jacobian subroutine can surpass that of an interface-based Jacobian
+evaluation, the hard-coded method has additional difficulties due to the size and number
+
+                                                  29
+             Mean evaluation time per condition (ms)    101
+                                                                                         iC5H11OH
+                                                        100
+
+
+                                                       10 1
+                                                                                       USC-Mech II
+
+
+                                                       10 2                            GRI-Mech 3.0
+
+                                                       10 3                               H2/CO
+
+                                                              0         5        10       15        20      25        30        35
+                                                                                      Number of CPU cores
+             (a) Mean CPU runtime versus the number of CPU cores. Error bars are present,
+             but too small to detect. Note the logarithmic scales of the ordinate axis.
+
+
+
+
+                                                       1.00                                                      H2/CO
+                                                                                                                 GRI-Mech 3.0
+                                                       0.95                                                      USC-Mech II
+                                                                                                                 iC5H11OH
+               Parallel scaling efficiency
+
+
+
+
+                                                       0.90
+
+                                                       0.85
+
+                                                       0.80
+
+                                                       0.75
+
+                                                       0.70
+                                                              0         5        10       15        20      25        30        35
+                                                                                      Number of CPU cores
+                                                                  (b) Strong scaling efficiency versus number of CPU cores.
+
+Figure 3: Parallel performance scaling of the CPU-based pyJac, with the number of CPU cores varying and
+the number of states fixed at the value associated with each model given in Table 3. Data, plotting scripts,
+and figure files are available under CC-BY [86].
+
+
+
+                                                                                               30
+of files created. For example, the CPU Jacobian evaluation subroutine for USC-Mech II
+comprises over 360,000 total lines spread across 22 files (not including the supporting files
+for, e.g., species and reaction rate evaluations)—attempting to incorporate the entire matrix
+evaluation in a single file crashed an older version of the gcc compiler (4.4.7). This not
+only causes longer source code compilation times (on the order of ten minutes to an hour
+when using 24 parallel compiler instances), but could cause compiler crashes and inexpli-
+cable behavior, particularly for the less mature nvcc compiler. While we expect a sparse
+Jacobian formulation would significantly alleviate these issues, future work should directly
+compare the performance of comparable hard-coded and interface-based Jacobian evaluation
+approaches.
+
+6. Conclusions
+    This work developed the theory behind an analytical Jacobian matrix evaluation ap-
+proach for constant-pressure chemical kinetics, including new derivations of partial deriva-
+tives with respect to modern pressure-dependent reaction formulations. In addition, we
+detailed strategies for efficient evaluation of the Jacobian matrix, including reordering ma-
+trix element evaluations in order to enable the reuse of temporary products. We implemented
+the presented methodology in the open-source software package pyJac [60], which generates
+custom source code files for evaluating chemical kinetics Jacobian matrices on both CPU and
+GPU systems. We established the correctness of the resulting Jacobian matrices through
+comparison with matrices obtained by automatic differentiation. The results agree within
+0.001 % for kinetic models describing the oxidation of hydrogen, methane, ethylene, and
+isopentanol, with 13 to 360 species (and 27 to 2172 reactions). Finally, we investigated the
+performance of the CPU and GPU matrix evaluation subroutines by evaluating the matrix
+calculation time for the same kinetic models. The pyJac CPU-based Jacobian evaluation
+performs 3–7.5 times faster than a forward-finite-difference approach, while a more modest
+improvement speedup of 1.1–2.2 × was found compared to the existing TChem software on a
+single-threaded basis. We note again that TChem is not thread-safe when parallelized with
+OpenMP, while pyJac is easily parallelized with the same approach; for multicore CPUs
+pyJac is expected to greatly outperform TChem.
+    Planned development work for pyJac includes adding support for the constant-volume
+assumption, and the capability to generate Fortran and Matlab source codes. Further study
+will be performed into the benefits of the current custom source-code, compiled Jacobian
+evaluation subroutine approach versus a loop/branch-based approach, in order to determine
+how to obtain the best performance scaling with kinetic model size. Finally, we will investi-
+gate the performance benefits of converting from a differential system based on species mass
+fractions to molar concentrations, which offers a marked improvement in matrix sparsity.
+
+Acknowledgments
+   This material is based upon work supported by the National Science Foundation under
+grants ACI-1535065 and ACI-1534688. In addition, we thank James Sutherland and Mike
+Hansen of the University of Utah for helpful discussions on appropriate formulation of state
+vectors.
+
+                                             31
+Appendix A. Supplementary material
+    The results for this paper were obtained using pyJac v1.0.2 [60]. The most recent version
+of pyJac can be found at its GitHub repository https://github.com/SLACKHA/pyJac. In
+addition, the repository contains detailed documentation and an issue-tracking system. All
+figures, and the data and plotting scripts necessary to reproduce them, are available openly
+under the CC-BY license [86].
+
+Appendix B. Proof of partial derivative of pressure
+
+
+                                   Nsp                      Nsp
+                                                 !
+                  ∂p     ∂         X                        X   ∂[Xk ]
+                      =       RT         [Xk ]       = RT
+                  ∂Yj   ∂Yj        k=1
+                                                        ∂Yj k=1
+                          Nsp                                              
+                          X                 1       1                     ρ
+                     = RT       −[Xk ]W        −           + δkj − δkNsp
+                          k=1
+                                           Wj    WNsp                      Wk
+                                               Nsp              Nsp
+                                                                     δkj − δkNsp
+                                            X
+                                  1      1                      X
+                     = −RT W        −              [Xk ] + RT ρ
+                                 Wj    WNsp k=1                 k=1
+                                                                         Wk
+                                                                 
+                               1      1                  1      1
+                     = −pW        −          + ρRT          −
+                              Wj    W                  Wj     WNsp
+                                     Nsp          
+                                       1       1
+                     = (−pW + pW )         −
+                                      Wj      WNsp
+                  ∂p
+              ∴       =0.                                                               (B.1)
+                  ∂Yj
+
+Note that this holds without any assumption of constant pressure or volume.
+
+Appendix C. Partially stirred reactor implementation
+    Here, we describe our partially stirred reactor (PaSR) implementation for completeness,
+based on prior descriptions [27, 87–91]. The reactor model consists of an even number Npart
+of particles, each with a time-varying composition φ(t). Unlike the composition vector given
+previously (Eq. (1)), here we use mixture enthalpy and species mass fractions to describe
+the state of a particle:
+                                                                |
+                                                                                       (C.1)
+                                      
+                                  φ = h, Y1 , Y2 , . . . , YNsp   .
+At discrete time steps of size ∆t, events including inflow, outflow, and pairing cause certain
+particles to change composition; between these time steps, mixing and reaction fractional
+steps separated by step size ∆tsub evolve the composition of all particles.
+    Inflow and outflow events at the discrete time steps comprise the inflow stream compo-
+sitions replacing the compositions of Npart ∆t/τres randomly selected particles, where τres is
+the residence time. For premixed combustion cases, the inflow streams consist of a fresh
+fuel/air mixture stream at a specified temperature and equivalence ratio, and a pilot stream
+consisting of the adiabatic equilibrium products of the fresh mixture stream, with the mass
+
+                                                     32
+flow rates of these two streams in a ratio of 0.95 : 0.05. Non-premixed cases consist of three
+inflow streams: air, fuel, and a pilot consisting of the adiabatic equilibrium products of a sto-
+ichiometric fuel/air mixture at the same unburned temperature as the first two streams; the
+mass flow rates of these streams occur in a ratio of 0.85 : 0.05 : 0.1. Following inflow/outflow
+(for both premixed and non-premixed cases), 21 Npart ∆t/τpair pairs of particles (not including
+the inflowing particles) are randomly selected for pairing and then randomly shuffled with
+the inflowing particles to exchange partners, where τpair is the pairing timescale.
+    Although multiple mixing models exist [90], the current mixing fractional step consists
+of a pair of particles φp and φq exchanging compositional information and evolving by
+                                    dφp    φp − φq
+                                        =−           and                                   (C.2)
+                                     dt      τmix
+                                    dφq    φq − φp
+                                        =−         ,                                       (C.3)
+                                     dt      τmix
+where τmix is a characteristic mixing timescale. The analytical solution to this system of
+equations determines the particle compositions φp and φq after a mixture fractional step:
+                            φp = φp0 − α ,                                                 (C.4)
+                            φq = φq0 + α , and                                             (C.5)
+                                 φp0 − φq0
+                                                             
+                                                       −2∆tsub
+                             α=              1 − exp              ,                        (C.6)
+                                     2                  τmix
+where φp0 and φq0 are the particle compositions at the beginning of the mixture fractional
+step and ∆tsub is the mixing sub-time-step size. The reaction fractional step consists of the
+enthalpy evolving by
+                                             Nsp
+                                    dh   −1 X
+                                       =         hk Wk ω̇k                              (C.7)
+                                    dt    ρ k=1
+and the species mass fractions evolving according to Eq. (8). However, in practice our
+implementation handles the reaction fractional step by advancing in time a Cantera [54]
+ReactorNet that contains a IdealGasConstPressureReactor object, rather than integrat-
+ing the above equations directly.
+    The time integration scheme implemented in our approach determines the discrete time
+step between inflow/outflow and pairing events ∆t and the sub-time step size ∆tsub sepa-
+rating mixing/reaction fractional steps, both held constant in the current implementation,
+via
+                                  ∆t = 0.1 min (τres , τpair ) and                         (C.8)
+                                ∆tsub = 0.04 τmix ,                                        (C.9)
+adopted from Pope [27].
+    Figures C.1 and C.2 demonstrate sample results from premixed PaSR combustion of
+methane/air, using GRI-Mech 3.0 [58]; Fig. C.1 shows the mean temperature evolution over
+time, while Fig. C.2 shows the temperature distribution among all particles. Although a large
+number of particles reside near the equilibrium temperature of 2367 K, the wide distribution
+in particle states is evident.
+
+                                               33
+                                     2400
+
+
+              Mean temperature (K)   2300
+
+
+                                     2200
+
+
+                                     2100
+
+
+                                     2000
+
+
+                                     1900
+                                        0.00         0.01     0.02              0.03   0.04   0.05
+                                                                     Time (s)
+Figure C.1: Mean temperature of premixed PaSR combustion for stoichiometric methane/air with an un-
+burned temperature of 600 K and at 1 atm, τres = 5 ms, τmix = τpair = 1 ms, and using 100 particles. Data,
+plotting scripts, and the figure file are available under CC-BY [86].
+
+
+
+                                     0.05
+                                     0.04
+                                     0.03
+                Time (s)
+
+
+
+
+                                     0.02
+                                     0.01
+                                 0.00
+                                    600        800    1000 1200 1400 1600 1800 2000 2200 2400
+                                0.020
+
+                                0.015
+
+                                0.010
+              PDF
+
+
+
+
+                                0.005
+
+                                0.000
+                                    600        800    1000 1200 1400 1600 1800 2000 2200 2400
+                                                              Temperature (K)
+Figure C.2: Scatterplot of temperature over time (top) and probability density function (PDF) of tempera-
+ture (bottom) of premixed PaSR combustion for stoichiometric methane/air with an unburned temperature
+of 600 K and at 1 atm, τres = 5 ms, τmix = τpair = 1 ms, and using 100 particles. Data, plotting scripts, and
+the figure file are available under CC-BY [86].
+
+
+                                                                      34
+Appendix D. Discussion of TChem’s thread-safety
+    During testing, it became evident that TChem v0.2 [83] is not thread-safe for parallelization
+via OpenMP. In other words, when using OpenMP to parallelize the evaluation of multiple
+Jacobian matrices, the results differ from those obtained by evaluating the same matrices in
+serial.
+    To investigate this observed phenomenon further, we created a straightforward test using
+the H2 /CO model of Burke et al. [65] and a subset of the PaSR data discussed elsewhere in
+this paper. In short, the testing program first used TChem to evaluate the Jacobian matrices
+in serial (i.e., in a single-threaded manner) for 100,100 states sampled from the PaSR data
+described in Table 2. Next, this process was repeated, but with OpenMP parallelization of
+the outer loop enabled. To determine whether TChem is thread-safe, the computed Jacobian
+matrices from these two approaches were compared.
+    We found significant error between the Jacobian matrices computed in serial and with
+multiple threads for all cases, demonstrating that the current version of TChem is not thread-
+safe. This self-contained test is available openly [92].
+
+References
+ [1] S. M. Sarathy, C. K. Westbrook, M. Mehl, W. J. Pitz, C. Togbe, P. Dagaut, H. Wang,
+     M. A. Oehlschlaeger, U. Niemann, K. Seshadri, P. S. Veloo, C. Ji, F. N. Egol-
+     fopoulos, T. Lu, Comprehensive chemical kinetic modeling of the oxidation of 2-
+     methylalkanes from C7 to C20 , Combust. Flame 158 (12) (2011) 2338–2357. doi:
+     10.1016/j.combustflame.2011.05.007.
+ [2] M. Mehl, W. J. Pitz, C. K. Westbrook, H. J. Curran, Kinetic modeling of gasoline
+     surrogate components and mixtures under engine conditions, Proc. Combust. Inst. 33 (1)
+     (2011) 193–200. doi:10.1016/j.proci.2010.05.027.
+ [3] M. Mehl, J.-Y. Chen, W. J. Pitz, S. M. Sarathy, C. K. Westbrook, An approach
+     for formulating surrogates for gasoline with application toward a reduced surrogate
+     mechanism for CFD engine modeling, Energy Fuels 25 (11) (2011) 5215–5223. doi:
+     10.1021/ef201099y.
+ [4] O. Herbinet, W. J. Pitz, C. K. Westbrook, Detailed chemical kinetic mechanism for the
+     oxidation of biodiesel fuels blend surrogate, Combust. Flame 157 (5) (2010) 893–908.
+     doi:10.1016/j.combustflame.2009.10.013.
+ [5] T. Lu, C. K. Law, Toward accommodating realistic fuel chemistry in large-scale compu-
+     tations, Prog. Energy Comb. Sci. 35 (2) (2009) 192–215. doi:10.1016/j.pecs.2008.
+     10.002.
+ [6] T. Turányi, A. S. Tomlin, Analysis of Kinetic Reaction Mechanisms, Springer-Verlag,
+     Berlin Heidelberg, 2014. doi:10.1007/978-3-662-44562-4.
+ [7] T. Lu, C. K. Law, Linear time reduction of large kinetic mechanisms with directed
+     relation graph: n-heptane and iso-octane, Combust. Flame 144 (1-2) (2006) 24–36.
+     doi:10.1016/j.combustflame.2005.02.015.
+
+                                               35
+ [8] P. Pepiot-Desjardins, H. Pitsch, An efficient error-propagation-based reduction method
+     for large chemical kinetic mechanisms, Combust. Flame 154 (1–2) (2008) 67–81. doi:
+     10.1016/j.combustflame.2007.10.020.
+
+ [9] V. Hiremath, Z. Ren, S. B. Pope, A greedy algorithm for species selection in dimension
+     reduction of combustion chemistry, Combust. Theor. Model. 14 (5) (2010) 619–652.
+     doi:10.1080/13647830.2010.499964.
+
+[10] K. E. Niemeyer, C. J. Sung, M. P. Raju, Skeletal mechanism generation for surrogate
+     fuels using directed relation graph with error propagation and sensitivity analysis, Com-
+     bust. Flame 157 (9) (2010) 1760–1770. doi:10.1016/j.combustflame.2009.12.022.
+
+[11] T. Lu, C. K. Law, Diffusion coefficient reduction through species bundling, Combust.
+     Flame 148 (3) (2007) 117–126. doi:10.1016/j.combustflame.2006.10.004.
+
+[12] S. S. Ahmed, F. Mauß, G. Moréac, T. Zeuch, A comprehensive and compact n-heptane
+     oxidation model derived using chemical lumping, Phys. Chem. Chem. Phys. 9 (9) (2007)
+     1107–1126. doi:10.1039/b614712g.
+
+[13] P. Pepiot-Desjardins, H. Pitsch, An automatic chemical lumping method for the re-
+     duction of large chemical kinetic mechanisms, Combust. Theor. Model. 12 (6) (2008)
+     1089–1108. doi:10.1080/13647830802245177.
+
+[14] U. Maas, S. B. Pope, Simplifying chemical kinetics: intrinsic low-dimensional manifolds
+     in composition space, Combust. Flame 88 (3-4) (1992) 239–264. doi:10.1016/0010-
+     2180(92)90034-M.
+
+[15] S.-H. Lam, D. A. Goussis, The CSP method for simplying kinetics, Int. J. Chem. Kinet.
+     26 (4) (1994) 461–486. doi:10.1002/kin.550260408.
+
+[16] T. Lu, Y. Ju, C. K. Law, Complex CSP for chemistry reduction and analysis, Combust.
+     Flame 126 (1–2) (2001) 1445–1455. doi:10.1016/S0010-2180(01)00252-8.
+
+[17] X. Gou, W. Sun, Z. Chen, Y. Ju, A dynamic multi-timescale method for combustion
+     modeling with detailed and reduced chemical kinetic mechanisms, Combust. Flame
+     157 (6) (2010) 1111–1121. doi:10.1016/j.combustflame.2010.02.020.
+
+[18] T. Lu, C. K. Law, Strategies for mechanism reduction for large hydrocarbons: n-
+     heptane, Combust. Flame 154 (1–2) (2008) 153–163. doi:10.1016/j.combustflame.
+     2007.11.013.
+
+[19] K. E. Niemeyer, C. J. Sung, Mechanism reduction for multicomponent surrogates: A
+     case study using toluene reference fuels, Combust. Flame 161 (11) (2014) 2752–2764.
+     doi:10.1016/j.combustflame.2014.05.001.
+
+[20] K. E. Niemeyer, C. J. Sung, Reduced chemistry for a gasoline surrogate valid at engine-
+     relevant conditions, Energy Fuels 29 (2) (2015) 1172–1185. doi:10.1021/ef5022126.
+
+
+
+                                             36
+[21] I. Banerjee, M. Ierapetritou, An adaptive reduction scheme to model reactive flow,
+     Combust. Flame 144 (3) (2006) 619–633. doi:10.1016/j.combustflame.2005.10.001.
+
+[22] L. Liang, J. Stevens, J. T. Farrell, A dynamic adaptive chemistry scheme for reactive
+     flow computations, Proc. Combust. Inst. 32 (1) (2009) 527–534. doi:10.1016/j.proci.
+     2008.05.073.
+
+[23] Y. Shi, L. Liang, H.-W. Ge, R. D. Reitz, Acceleration of the chemistry solver for model-
+     ing DI engine combustion using dynamic adaptive chemistry (DAC) schemes, Combust.
+     Theor. Model. 14 (1) (2010) 69–89. doi:10.1080/13647830903548834.
+
+[24] X. Gou, Z. Chen, W. Sun, Y. Ju, A dynamic adaptive chemistry scheme with error
+     control for combustion modeling with a large detailed mechanism, Combust. Flame
+     160 (2) (2013) 225–231. doi:10.1080/13647830.2012.733825.
+
+[25] H. Yang, Z. Ren, T. Lu, G. M. Goldin, Dynamic adaptive chemistry for turbulent flame
+     simulations, Combust. Theor. Model. 17 (1) (2013) 167–183. doi:10.1080/13647830.
+     2012.733825.
+
+[26] N. J. Curtis, K. E. Niemeyer, C. J. Sung, An automated target species selection method
+     for dynamic adaptive chemistry simulations, Combust. Flame 162 (2015) 1358–1374.
+     doi:10.1016/j.combustflame.2014.11.004.
+
+[27] S. B. Pope, Computationally efficient implementation of combustion chemistry using in
+     situ adaptive tabulation, Combust. Theor. Model. 1 (1) (1997) 41–63. doi:10.1080/
+     713665229.
+
+[28] C. F. Curtiss, J. O. Hirschfelder, Integration of stiff equations, PNAS 38 (3) (1952)
+     235–243.
+
+[29] G. D. Byrne, A. C. Hindmarsh, Stiff ODE solvers: a review of current and coming
+     attractions, J. Comput. Phys. 70 (1) (1987) 1–62. doi:10.1016/0021-9991(87)90001-
+     5.
+
+[30] P. N. Brown, G. D. Byrne, A. C. Hindmarsh, VODE: a variable-coefficient ODE solver,
+     SIAM J. Sci. Stat. Comput. 10 (5) (1989) 1038–1051. doi:10.1137/0910062.
+
+[31] A. C. Hindmarsh, P. N. Brown, K. E. Grant, S. L. Lee, R. Serban, D. E. Shumaker, C. S.
+     Woodward, SUNDIALS: Suite of nonlinear and differential/algebraic equation solvers,
+     ACM T. Math. Software 31 (3) (2005) 363–396. doi:10.1145/1089014.1089020.
+
+[32] E. S. Oran, J. P. Boris, Numerical Simulation of Reactive Flow, 2nd Edition, Cambridge
+     University Press, Cambridge, 2001.
+
+[33] K. Spafford, J. Meredith, J. Vetter, J. Chen, R. Grout, R. Sankaran, Accelerating
+     S3D: A GPGPU case study, in: Euro-Par 2009 Parallel Processing Workshops, LNCS
+     6043, Springer-Verlag, Berlin, Heidelberg, 2010, pp. 122–131. doi:10.1007/978-3-
+     642-14122-5_16.
+
+
+                                             37
+[34] Y. Shi, W. H. G. Jr, H.-W. Wong, O. O. Oluwole, Redesigning combustion modeling
+     algorithms for the graphics processing unit (GPU): Chemical kinetic rate evaluation
+     and ordinary differential equation integration, Combust. Flame 158 (5) (2011) 836–847.
+     doi:10.1016/j.combustflame.2011.01.024.
+
+[35] K. E. Niemeyer, C. J. Sung, C. G. Fotache, J. C. Lee, Turbulence-chemistry closure
+     method using graphics processing units: a preliminary test, in: 7th Fall Technical
+     Meeting of the Eastern States Section of the Combustion Institute, 2011. doi:10.
+     6084/m9.figshare.3384964.v1.
+
+[36] Y. Shi, W. H. Green, H.-W. Wong, O. O. Oluwole, Accelerating multi-dimensional com-
+     bustion simulations using GPU and hybrid explicit/implicit ODE integration, Combust.
+     Flame 159 (7) (2012) 2388–2397. doi:10.1016/j.combustflame.2012.02.016.
+
+[37] C. P. Stone, R. L. Davis, Techniques for solving stiff chemical kinetics on graphical
+     processing units, J. Propul. Power 29 (4) (2013) 764–773. doi:10.2514/1.B34874.
+
+[38] K. E. Niemeyer, C. J. Sung, Accelerating moderately stiff chemical kinetics in reactive-
+     flow simulations using GPUs, J. Comput. Phys. 256 (2014) 854–871. doi:10.1016/j.
+     jcp.2013.09.025.
+
+[39] K. E. Niemeyer, C. J. Sung, Recent progress and challenges in exploiting graphics
+     processors in computational fluid dynamics, J. Supercomput. 67 (2) (2014) 528–564.
+     doi:10.1007/s11227-013-1015-7.
+
+[40] C. Safta, H. N. Najm, O. M. Knio, TChem - a software toolkit for the analysis of complex
+     kinetic models, Tech. Rep. SAND2011-3282, Sandia National Laboratories (May 2011).
+
+[41] M. R. Youssefi, Development of analytic tools for computational flame diagnostics,
+     Master’s thesis, University of Connecticut, http://digitalcommons.uconn.edu/gs_
+     theses/145/ (Aug. 2011).
+
+[42] F. Bisetti, Integration of large chemical kinetic mechanisms via exponential methods
+     with Krylov approximations to Jacobian matrix functions, Combust. Theor. Model.
+     16 (3) (2012) 387–418. doi:10.1080/13647830.2011.631032.
+
+[43] F. Perini, E. Galligani, R. D. Reitz, An analytical Jacobian approach to sparse re-
+     action kinetics for computationally efficient combustion modeling with large reaction
+     mechanisms, Energy Fuels 26 (8) (2012) 4804–4822. doi:10.1021/ef300747n.
+
+[44] T. Dijkmans, C. M. Schietekat, K. M. Van Geem, G. B. Marin, GPU based simulation of
+     reactive mixtures with detailed chemistry in combination with tabulation and an analyt-
+     ical Jacobian, Comput. Chem. Eng. 71 (2014) 521–531. doi:10.1016/j.compchemeng.
+     2014.09.016.
+
+[45] J. Nickolls, I. Buck, M. Garland, K. Skadron, Scalable parallel programming with
+     CUDA, Queue 6 (2) (2008) 40–53. doi:10.1145/1365490.1365500.
+
+[46] C. K. Law, Combustion Physics, Cambridge University Press, New York, 2006.
+
+                                             38
+[47] J. Warnatz, U. Maas, R. W. Dibble, Combustion, 4th Edition, Physical and Chemical
+     Fundamentals, Modeling and Simulation, Exeriments, Pollutant Formation, Springer,
+     Berlin Heidelberg, 2006.
+
+[48] I. Glassman, R. A. Yetter, Combustion, 4th Edition, Academic Press, Burlington, MA,
+     2008.
+
+[49] S. Gordon, B. J. McBride, Computer program for calculation of complex chemical equi-
+     librium compositions, rocket performance, incident and reflected shocks, and Chapman-
+     Jouguet detonations, Tech. Rep. NASA-SP-273, NASA Lewis Research Center (Mar.
+     1976).
+
+[50] F. A. Lindemann, S. Arrhenius, I. Langmuir, N. R. Dhar, J. Perrin, W. C. McC Lewis,
+     Discussion on “the radiation theory of chemical action”, Trans. Faraday Soc. 17 (1922)
+     598–606. doi:10.1039/TF9221700598.
+
+[51] R. G. Gilbert, K. Luther, J. Troe, Theory of thermal unimolecular reactions in the fall-
+     off range. II. Weak collision rate constants, Ber. Bunsenges. Phys. Chem. 87 (2) (1983)
+     169–177. doi:10.1002/bbpc.19830870218.
+
+[52] P. H. Stewart, C. W. Larson, D. M. Golden, Pressure and temperature dependence
+     of reactions proceeding via a bound complex. 2. Application to 2CH3 → C2 H5 + H,
+     Combust. Flame 75 (1) (1989) 25–31. doi:10.1016/0010-2180(89)90084-9.
+
+[53] Reaction Design: San Diego, CHEMKIN-PRO 15113 (2012).
+     URL http://www.ansys.com/Products/Fluids/ANSYS-Chemkin-Pro
+
+[54] D. G. Goodwin, H. K. Moffat, R. L. Speth, Cantera: An object-oriented software toolkit
+     for chemical kinetics, thermodynamics, and transport processes, http://www.cantera.
+     org, version 2.3.0 (2017). doi:10.5281/zenodo.170284.
+
+[55] P. K. Venkatesh, A. M. Dean, M. H. Cohen, R. W. Carr, Chebyshev expansions and
+     sensitivity analysis for approximating the temperature- and pressure-dependence of
+     chemically-activated reactions, Rev. Chem. Eng. 13 (1) (1997) 1–67. doi:10.1515/
+     REVCE.1997.13.1.1.
+
+[56] P. K. Venkatesh, A. Y. Chang, A. M. Dean, M. H. Cohen, R. W. Carr, Parameterization
+     of pressure- and temperature-dependent kinetics in multiple well reactions, AICHe J.
+     43 (5) (1997) 1331–1340. doi:10.1002/aic.690430522.
+
+[57] P. K. Venkatesh, Damped pseudospectral functional forms of the falloff behavior of
+     unimolecular reactions, J. Phys. Chem. A 104 (2) (2000) 280–287. doi:10.1021/
+     jp991458u.
+
+[58] G. P. Smith, D. M. Golden, M. Frenklach, N. W. Moriarty, B. Eiteneer, M. Goldenberg,
+     C. T. Bowman, R. K. Hanson, S. Song, W. C. Gardiner, V. V. Lissianski, Z. Qin,
+     GRI-Mech 3.0, http://www.me.berkeley.edu/gri_mech/.
+
+
+
+                                             39
+[59] Python Software Foundation, Python language reference, version 2.7.10, Available at
+     http://www.python.org (2015).
+
+[60] K. E. Niemeyer, N. J. Curtis, pyJac v1.0.2 (Jan. 2017). doi:10.5281/zenodo.251144.
+
+[61] S. van der Walt, S. C. Colbert, G. Varoquaux, The NumPy array: A structure for
+     efficient numerical computation, Comput. Sci. Eng. 13 (2011) 22–30. doi:10.1109/
+     MCSE.2011.37.
+
+[62] S. Behnel, R. Bradshaw, C. Citro, L. Dalcin, D. S. Seljebotn, K. Smith, Cython: The
+     best of both worlds, Comput. Sci. Eng. 13 (2011) 31–39. doi:10.1109/MCSE.2010.118.
+
+[63] K. Simonov, PyYAML version 3.11, Available at http://pyyaml.org (Mar. 2014).
+
+[64] R. J. Hogan, Adept v1.1, Available at https://github.com/rjhogan/Adept (Jun.
+     2015).
+
+[65] M. P. Burke, M. Chaos, Y. Ju, F. L. Dryer, S. J. Klippenstein, Comprehensive H2 /O2
+     kinetic model for high-pressure combustion, Int. J. Chem. Kinet. 44 (7) (2011) 444–474.
+     doi:10.1002/kin.20603.
+
+[66] H. Wang, X. You, A. V. Joshi, S. G. Davis, A. Laskin, F. Egolfopoulos, C. K. Law,
+     USC Mech Version II. High-temperature combustion reaction model of H2 /CO/C1 –C4
+     compounds, http://ignis.usc.edu/USC_Mech_II.htm (May 2007).
+
+[67] S. M. Sarathy, S. Park, B. W. Weber, W. Wang, P. S. Veloo, A. C. Davis, C. Togbe,
+     C. K. Westbrook, O. Park, G. Dayma, Z. Luo, M. A. Oehlschlaeger, F. N. Egolfopoulos,
+     T. Lu, W. J. Pitz, C. J. Sung, P. Dagaut, A comprehensive experimental and modeling
+     study of iso-pentanol combustion, Combust. Flame 160 (12) (2013) 2712–2728. doi:
+     10.1016/j.combustflame.2013.06.022.
+
+[68] L. F. Shampine, Numerical Solution of Ordinary Differential Equations, Chapman &
+     Hall, New York, 1994.
+
+[69] S.-H. Lam, D. A. Goussis, Understanding complex chemical kinetics with computational
+     singular perturbation, Symp. (Int.) Combust. 22 (1988) 931–941. doi:10.1016/S0082-
+     0784(89)80102-X.
+
+[70] S.-H. Lam, Using CSP to understand complex chemical kinetics, Combust. Sci. Technol.
+     89 (5-6) (1993) 375–404. doi:10.1080/00102209308924120.
+
+[71] S.-H. Lam, Reduced chemistry-diffusion coupling, Combust. Sci. Technol. 179 (4) (2007)
+     767–786. doi:10.1080/00102200601093498.
+
+[72] T. Lu, C. S. Yoo, J. H. Chen, C. K. Law, Three-dimensional direct numerical simulation
+     of a turbulent lifted hydrogen jet flame in heated coflow: a chemical explosive mode
+     analysis, J. Fluid Mech. 652 (2010) 45–64. doi:10.1017/S002211201000039X.
+
+
+
+                                            40
+[73] Z. Luo, C. S. Yoo, E. S. Richardson, J. H. Chen, C. K. Law, T. Lu, Chemical explosive
+     mode analysis for a turbulent lifted ethylene jet flame in highly-heated coflow, Combust.
+     Flame 159 (1) (2012) 265–274. doi:10.1016/j.combustflame.2011.05.023.
+[74] R. Shan, C. S. Yoo, J. H. Chen, T. Lu, Computational diagnostics for n-heptane flames
+     with chemical explosive mode analysis, Combust. Flame 159 (10) (2012) 3119–3127.
+     doi:10.1016/j.combustflame.2012.05.012.
+[75] R. J. Hogan, Fast reverse-mode automatic differentiation using expression templates in
+     C++, ACM Trans. Math. Software 40 (4) (2014) 26. doi:10.1145/2560359.
+[76] L. F. Richardson, The approximate arithmetical solution by finite differences of phys-
+     ical problems involving differential equations, with an application to the stresses in a
+     masonry dam, Phil. Trans. R. Soc. A 210 (1911) 307–357.
+[77] J. N. Lyness, C. B. Moler, Van der Monde systems and numerical differentiation, Numer.
+     Math. 8 (5) (1966) 458–464. doi:10.1007/BF02166671.
+[78] J. N. Lyness, C. B. Moler, Generalized Romberg methods for integrals of derivatives,
+     Numer. Math. 14 (1) (1969) 1–13. doi:10.1007/BF02165095.
+[79] J. R. R. A. Martins, P. Sturdza, J. J. Alonso, The complex-step derivative approxima-
+     tion, ACM Trans. Math. Software 29 (3) (2003) 245–262. doi:10.1145/838250.838251.
+[80] L. F. Shampine, Accurate numerical derivatives in MATLAB, ACM T. Math. Software
+     33 (4) (2007) 26. doi:10.1145/1268776.1268781.
+[81] M. S. Ridout, Statistical applications of the complex-step method of numerical differ-
+     entiation, Am. Stat. 63 (1) (2009) 66–74. doi:10.1198/tast.2009.0013.
+[82] E. Anderson, Z. Bai, C. Bischof, S. Blackford, J. Demmel, J. Dongarra, J. Du Croz,
+     A. Greenbaum, S. Hammarling, A. McKenney, D. Sorensen, LAPACK Users’ Guide,
+     3rd Edition, SIAM, Philadelphia, PA, 1999.
+[83] C. Safta, H. N. Najm, O. M. Knio, TChem v0.2, Available at http://www.sandia.gov/
+     tchem/index.html (2011).
+[84] Free Software Foundation, gcc-4.8.5, Available at https://gcc.gnu.org/onlinedocs/
+     gcc-4.8.5/gcc/ (Jun. 2015).
+[85] NVIDIA, CUDA Toolkit 7.5, Available at https://developer.nvidia.com/cuda-
+     downloads (Sep. 2015).
+[86] K. E. Niemeyer, N. J. Curtis, C. J. Sung, Data, plotting scripts, and figures for “pyJac:
+     analytical Jacobian generator for chemical kinetics”, figshare, CC-BY license (2017).
+     doi:10.6084/m9.figshare.4578010.v1.
+[87] S. M. Correa, Turbulence-chemistry interactions in the intermediate regime of premixed
+     combustion, Combust. Flame 93 (1–2) (1993) 41–60. doi:10.1016/0010-2180(93)
+     90083-F.
+
+                                             41
+[88] J.-Y. Chen, Stochastic modeling of partially stirred reactors, Combust. Sci. Technol.
+     122 (1–6) (1997) 63–94. doi:10.1080/00102209708935605.
+
+[89] A. Bhave, M. Kraft, Partially stirred reactor model: Analytical solutions and numerical
+     convergence study of a PDF/Monte Carlo method, SIAM J. Sci. Comput. 25 (5) (2004)
+     1798–1823. doi:10.1137/S1064827502411328.
+
+[90] Z. Ren, S. B. Pope, An investigation of the performance of turbulent mixing models,
+     Combust. Flame 136 (1-2) (2004) 208–216. doi:10.1016/j.combustflame.2003.09.
+     014.
+
+[91] Z. Ren, Y. Liu, T. Lu, L. Lu, O. O. Oluwole, G. M. Goldin, The use of dynamic adaptive
+     chemistry and tabulation in reactive flow simulations, Combust. Flame 161 (1) (2014)
+     127–137. doi:10.1016/j.combustflame.2013.08.018.
+
+[92] N. J. Curtis, K. E. Niemeyer, Fileset for testing thread-safety of TChem, figshare (Jan.
+     2017). doi:10.6084/m9.figshare.4563982.v1.
+
+
+
+
+                                             42
+
